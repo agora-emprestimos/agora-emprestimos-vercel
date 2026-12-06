@@ -1,0 +1,1191 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Agora Empréstimos — Empréstimos de R$ 10 a R$ 500, sob análise de crédito</title>
+<meta name="description" content="Agora Empréstimos: empréstimos de R$ 10 a R$ 500 pelo navegador, sob análise de crédito, com parcelas diárias e pagamento por Pix ou boleto. Peça pelo Chrome, no celular ou no computador, sem instalar aplicativo.">
+<meta name="theme-color" content="#0b7a3e">
+<meta property="og:title" content="Agora Empréstimos">
+<meta property="og:description" content="Empréstimos de R$ 10 a R$ 500, sob análise de crédito, com parcelas diárias e pagamento por Pix ou boleto.">
+<meta property="og:type" content="website">
+<link rel="manifest" href="/manifest.webmanifest">
+<link rel="icon" href="/icon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="/icon.svg">
+<style>
+:root{--green:#0b7a3e;--green-d:#075c2e;--gold:#f2b705;--bg:#f4f7f5;--card:#fff;--text:#14201a;--muted:#5b6b62;--border:#dfe7e1;--red:#c0392b;--blue:#2563eb}
+*{box-sizing:border-box}
+body{margin:0;font-family:system-ui,-apple-system,"Segoe UI",Roboto,Arial,sans-serif;background:var(--bg);color:var(--text)}
+a{color:var(--green)}
+button{cursor:pointer}
+input,select,textarea{width:100%;padding:10px;border:1px solid var(--border);border-radius:8px;font-size:15px;background:#fff}
+label{display:block;font-size:13px;font-weight:600;margin:12px 0 4px}
+h1,h2,h3{margin:0 0 8px}
+.small{font-size:13px;color:var(--muted)}
+.err{background:#fdecea;color:var(--red);border:1px solid #f5c6c0;padding:10px;border-radius:8px;margin:10px 0}
+.ok{background:#e7f6ec;color:var(--green-d);border:1px solid #bfe6cc;padding:10px;border-radius:8px;margin:10px 0}
+.btn{background:var(--green);color:#fff;border:0;border-radius:8px;padding:11px 16px;font-size:15px;font-weight:700}
+.btn:hover{background:var(--green-d)}
+.btn.gold{background:var(--gold);color:#3a2d00}
+.btn.ghost{background:#fff;color:var(--green);border:1px solid var(--green)}
+.btn.danger{background:var(--red)}
+.btn.sm{padding:7px 10px;font-size:13px}
+.card{background:var(--card);border:1px solid var(--border);border-radius:12px;padding:16px;margin:12px 0}
+.row{display:flex;gap:10px;flex-wrap:wrap;align-items:center}
+.grid2{display:grid;grid-template-columns:1fr 1fr;gap:12px}
+@media(max-width:640px){.grid2{grid-template-columns:1fr}}
+.tabs{display:flex;gap:6px;flex-wrap:wrap;margin:12px 0}
+.tabs button{background:#fff;border:1px solid var(--border);border-radius:999px;padding:8px 14px;font-weight:600}
+.tabs button.active{background:var(--green);color:#fff;border-color:var(--green)}
+.badge{display:inline-block;background:var(--gold);color:#3a2d00;border-radius:999px;padding:2px 8px;font-size:12px;font-weight:700}
+.badge.live{background:#e53935;color:#fff}
+.badge.new{background:var(--gold)}
+.badge.pending{background:#fff3cd;color:#7a5b00}
+.badge.synced{background:#e7f6ec;color:var(--green-d)}
+.badge.failed{background:#fdecea;color:var(--red)}
+header.top{background:var(--green);color:#fff;padding:12px 16px;display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap}
+header.top .brand{display:flex;align-items:center;gap:10px;font-weight:800;font-size:18px}
+header.top .brand small{display:block;font-weight:400;font-size:11px;letter-spacing:2px;opacity:.9}
+main{max-width:980px;margin:0 auto;padding:16px}
+table{width:100%;border-collapse:collapse;font-size:14px}
+th,td{padding:8px;border-bottom:1px solid var(--border);text-align:left}
+.kpi{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px}
+.kpi .card{margin:0;text-align:center}
+.kpi .v{font-size:24px;font-weight:800;color:var(--green)}
+.modal{position:fixed;inset:0;background:rgba(0,0,0,.55);display:none;align-items:flex-start;justify-content:center;padding:20px;overflow:auto;z-index:50}
+.modal.open{display:flex}
+.modal .box{background:#fff;border-radius:12px;max-width:760px;width:100%;padding:18px}
+.modal .box.full{max-width:1000px}
+code.pix{background:#f1f5f2;border:1px solid var(--border);border-radius:8px;padding:10px;display:block;word-break:break-all;font-size:12px}
+#splash{position:fixed;inset:0;background:var(--green);color:#fff;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:14px;z-index:100;transition:opacity .4s}
+#splash.hide{opacity:0;pointer-events:none}
+#splash .bar{width:200px;height:6px;background:rgba(255,255,255,.3);border-radius:99px;overflow:hidden}
+#splash .bar i{display:block;height:100%;width:40%;background:var(--gold);border-radius:99px;animation:load 1.2s infinite ease-in-out}
+@keyframes load{0%{margin-left:0}50%{margin-left:60%}100%{margin-left:0}}
+.proof-viewer{width:100%;border:1px solid var(--border);border-radius:8px;min-height:300px}
+.hidden{display:none!important}
+</style>
+</head>
+<body>
+<div id="splash">
+  <svg width="96" height="96" viewBox="0 0 96 96" aria-label="Agora Empréstimos"><rect x="4" y="4" width="88" height="88" rx="22" fill="#fff"/><text x="48" y="64" font-size="52" font-weight="800" text-anchor="middle" fill="#0b7a3e" font-family="Arial,sans-serif">A</text><circle cx="72" cy="26" r="7" fill="#f2b705"/></svg>
+  <div style="font-size:26px;font-weight:800">Agora</div>
+  <div style="letter-spacing:4px;font-size:13px">EMPRÉSTIMOS</div>
+  <div class="bar"><i></i></div>
+  <div class="small" style="color:#d8efe0">Carregando…</div>
+</div>
+
+<header class="top" id="topbar" style="display:none">
+  <div class="brand">
+    <svg width="38" height="38" viewBox="0 0 96 96"><rect x="4" y="4" width="88" height="88" rx="22" fill="#fff"/><text x="48" y="64" font-size="52" font-weight="800" text-anchor="middle" fill="#0b7a3e" font-family="Arial,sans-serif">A</text><circle cx="72" cy="26" r="7" fill="#f2b705"/></svg>
+    <span>Agora<small>EMPRÉSTIMOS</small></span>
+  </div>
+  <div class="row">
+    <span id="whoami" class="small" style="color:#fff"></span>
+    <button class="btn gold sm" id="btn-logout">Sair</button>
+  </div>
+</header>
+
+<main id="app"></main>
+
+<div class="modal" id="modal"><div class="box" id="modal-box"></div></div>
+
+<script>
+'use strict';
+// ------------------------------------------------------------------ estado
+const state = { token: localStorage.getItem('ae_token') || '', role: '', name: '', hasAdmin: null, adminTab: 'hoje', clientTab: 'solicitar', cashPeriod: 'all', apps: [], lastAppsAt: null, seenAppIds: new Set(), summary: null, loans: [], clients: [], asaas: null, asaasCustomerCpf: '', chatMessages: [], supportTopics: [] };
+const $ = (s, el) => (el || document).querySelector(s);
+const $$ = (s, el) => Array.from((el || document).querySelectorAll(s));
+const BRL = (n) => Number(n || 0).toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' });
+const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const onlyDigits = (s) => String(s || '').replace(/\D/g, '');
+function fmtCPF(v) { const d = onlyDigits(v); return d.length === 11 ? `${d.slice(0,3)}.${d.slice(3,6)}.${d.slice(6,9)}-${d.slice(9)}` : v; }
+function installmentOf(amount, n) { return Math.round((amount / n + 0.07 * amount) * 100) / 100; }
+// Parcelas permitidas na aprovação: 5, 10, 13, 15, 20, 25 ou 30 (máximo 30).
+const APPROVAL_INSTALLMENTS = [5, 10, 13, 15, 20, 25, 30];
+function defaultApprovalInstallments(requested) {
+  const n = Number(requested);
+  if (APPROVAL_INSTALLMENTS.includes(n)) return n;
+  const below = APPROVAL_INSTALLMENTS.filter((x) => x <= n);
+  return below.length ? below[below.length - 1] : APPROVAL_INSTALLMENTS[0];
+}
+function showErr(msg) { const el = $('#msg'); if (el) el.innerHTML = `<div class="err">${esc(msg)}</div>`; }
+function showOk(msg) { const el = $('#msg'); if (el) el.innerHTML = `<div class="ok">${esc(msg)}</div>`; }
+
+async function api(path, opts) {
+  const res = await fetch(path, {
+    ...(opts || {}),
+    headers: { 'Content-Type': 'application/json', ...(state.token ? { Authorization: 'Bearer ' + state.token } : {}), ...((opts && opts.headers) || {}) },
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error || ('Erro ' + res.status));
+  return data;
+}
+function saveToken(t) { state.token = t || ''; if (t) localStorage.setItem('ae_token', t); else localStorage.removeItem('ae_token'); }
+function openModal(html, full) { $('#modal-box').innerHTML = html; $('#modal-box').classList.toggle('full', !!full); $('#modal').classList.add('open'); }
+function closeModal() { $('#modal').classList.remove('open'); }
+$('#modal').addEventListener('click', (e) => { if (e.target.id === 'modal') closeModal(); });
+$('#btn-logout').addEventListener('click', async () => {
+  try { await api('/api/logout', { method: 'POST', body: '{}' }); } catch {}
+  saveToken(''); state.role = ''; render();
+});
+</script>
+
+<script>
+// -------------------------------------------------------------- render raiz
+async function boot() {
+  try {
+    const s = await api('/api/auth-status');
+    state.hasAdmin = s.hasAdmin;
+    if (state.token) {
+      try {
+        const sess = await api('/api/session');
+        if (sess.session) { state.role = sess.session.role; state.name = sess.session.name; }
+        else saveToken('');
+      } catch { saveToken(''); }
+    }
+  } catch (e) { state.hasAdmin = false; }
+  $('#splash').classList.add('hide');
+  setTimeout(() => $('#splash').remove(), 500);
+  render();
+}
+function render() {
+  $('#topbar').style.display = state.role ? 'flex' : 'none';
+  $('#whoami').textContent = state.role ? `${state.name} · ${state.role === 'admin' ? 'Administrador' : 'Cliente'}` : '';
+  const app = $('#app');
+  if (!state.role) return renderAuth(app);
+  if (state.role === 'admin') return renderAdmin(app);
+  return renderClient(app);
+}
+
+// -------------------------------------------------------------- acesso
+function renderAuth(app) {
+  if (state.hasAdmin === false) {
+    app.innerHTML = `
+    <div class="card" style="max-width:520px;margin:20px auto">
+      <h1>Primeiro acesso — criar o administrador</h1>
+      <p class="small">Este é o primeiro acesso. Cadastre o administrador do Agora Empréstimos. Guarde bem a senha: só ela autoriza a conexão com o Asaas e a troca de configurações.</p>
+      <div id="msg"></div>
+      <form id="f-setup">
+        <label>Nome completo</label><input name="name" required>
+        <label>E-mail do administrador</label><input name="email" type="email" required>
+        <label>CPF</label><input name="cpf" required placeholder="000.000.000-00">
+        <label>Criar senha (mín. 6 caracteres)</label><input name="password" type="password" required minlength="6">
+        <div style="margin-top:14px"><button class="btn" type="submit">Criar administrador e entrar</button></div>
+      </form>
+    </div>`;
+    $('#f-setup').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const fd = new FormData(e.target);
+      try {
+        const r = await api('/api/setup-admin', { method: 'POST', body: JSON.stringify(Object.fromEntries(fd)) });
+        saveToken(r.token); state.role = 'admin'; state.name = r.name; render();
+      } catch (err) { showErr(err.message); }
+    });
+    return;
+  }
+  app.innerHTML = `
+  <div class="card" style="max-width:520px;margin:20px auto">
+    <h1>Entrar no Agora Empréstimos</h1>
+    <p class="small">Empréstimos de <strong>R$ 10 a R$ 500, sob análise de crédito</strong>. Parcelas diárias, juros de 7% sobre o valor total em cada parcela. Exemplo: R$ 100,00 em 5x = R$ 27,00 por parcela, total R$ 135,00.</p>
+    <div id="msg"></div>
+    <form id="f-login">
+      <label>E-mail</label><input name="email" type="email" required>
+      <label>CPF</label><input name="cpf" required placeholder="000.000.000-00">
+      <label>Senha</label><input name="password" type="password" required>
+      <div style="margin-top:14px"><button class="btn" type="submit" style="width:100%">Entrar</button></div>
+    </form>
+    <div class="row" style="margin-top:12px;justify-content:space-between">
+      <button class="btn ghost sm" id="lnk-register">Criar conta de cliente</button>
+      <button class="btn ghost sm" id="lnk-forgot">Esqueci minha senha</button>
+      <button class="btn ghost sm" id="lnk-phone">Troquei meu número</button>
+    </div>
+    <div id="auth-extra"></div>
+  </div>
+  <div class="card" style="max-width:520px;margin:0 auto">
+    <h3>Simular empréstimo</h3>
+    <label>Valor (R$ 10 a R$ 500)</label>
+    <input id="sim-amount" type="number" min="10" max="500" value="100">
+    <label>Nº de parcelas diárias (5 a 60)</label>
+    <input id="sim-inst" type="number" min="5" max="60" value="5">
+    <p id="sim-out" style="font-weight:700"></p>
+  </div>`;
+  const sim = () => {
+    const a = Math.min(500, Math.max(10, Number($('#sim-amount').value) || 0));
+    const n = Math.min(60, Math.max(5, Number($('#sim-inst').value) || 5));
+    const p = installmentOf(a, n);
+    $('#sim-out').textContent = `${n}x de ${BRL(p)} — total ${BRL(p * n)}`;
+  };
+  $('#sim-amount').addEventListener('input', sim); $('#sim-inst').addEventListener('input', sim); sim();
+  $('#f-login').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const fd = new FormData(e.target);
+    try {
+      const r = await api('/api/login', { method: 'POST', body: JSON.stringify(Object.fromEntries(fd)) });
+      saveToken(r.token); state.role = r.role; state.name = r.name; render();
+    } catch (err) { showErr(err.message); }
+  });
+  $('#lnk-register').onclick = () => {
+    $('#auth-extra').innerHTML = `
+    <form id="f-reg" style="margin-top:14px">
+      <h3>Criar conta de cliente</h3>
+      <label>Nome completo</label><input name="name" required>
+      <label>CPF</label><input name="cpf" required>
+      <label>E-mail</label><input name="email" type="email" required>
+      <label>Telefone com DDD</label><input name="phone" required>
+      <label>Senha (mín. 6 caracteres)</label><input name="password" type="password" required minlength="6">
+      <div style="margin-top:10px"><button class="btn" type="submit">Criar minha conta</button></div>
+    </form>`;
+    $('#f-reg').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const fd = new FormData(e.target);
+      try {
+        const r = await api('/api/client-register', { method: 'POST', body: JSON.stringify(Object.fromEntries(fd)) });
+        saveToken(r.token); state.role = 'client'; state.name = r.client.name; render();
+      } catch (err) { showErr(err.message); }
+    });
+  };
+  $('#lnk-forgot').onclick = () => {
+    $('#auth-extra').innerHTML = `
+    <form id="f-rec" style="margin-top:14px">
+      <h3>Esqueci minha senha</h3>
+      <p class="small">CPF, e-mail e telefone precisam conferir com o mesmo cadastro.</p>
+      <label>CPF</label><input name="cpf" required>
+      <label>E-mail</label><input name="email" type="email" required>
+      <label>Telefone</label><input name="phone" required>
+      <label>Nova senha</label><input name="newPassword" type="password" required minlength="6">
+      <div style="margin-top:10px"><button class="btn" type="submit">Trocar senha e entrar</button></div>
+    </form>`;
+    $('#f-rec').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const fd = new FormData(e.target);
+      try {
+        const r = await api('/api/recover-password', { method: 'POST', body: JSON.stringify(Object.fromEntries(fd)) });
+        saveToken(r.token); state.role = 'client'; render();
+      } catch (err) { showErr(err.message); }
+    });
+  };
+  $('#lnk-phone').onclick = () => {
+    $('#auth-extra').innerHTML = `
+    <form id="f-ph" style="margin-top:14px">
+      <h3>Troquei meu número de telefone</h3>
+      <label>E-mail</label><input name="email" type="email" required>
+      <label>CPF</label><input name="cpf" required>
+      <label>Senha</label><input name="password" type="password" required>
+      <label>Novo telefone com DDD</label><input name="newPhone" required>
+      <div style="margin-top:10px"><button class="btn" type="submit">Alterar número e entrar</button></div>
+    </form>`;
+    $('#f-ph').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const fd = new FormData(e.target);
+      try {
+        const r = await api('/api/recover-phone', { method: 'POST', body: JSON.stringify(Object.fromEntries(fd)) });
+        saveToken(r.token); state.role = 'client'; render();
+      } catch (err) { showErr(err.message); }
+    });
+  };
+}
+
+// -------------------------------------------------------------- cliente
+let myData = null;
+async function renderClient(app) {
+  clearInterval(clientTimer);
+  try { myData = await api('/api/my-account'); } catch (e) { saveToken(''); state.role = ''; render(); return; }
+  try { state.pendingAcceptance = (await api('/api/client/notifications')).notifications || []; } catch { state.pendingAcceptance = []; }
+  const pendingCount = (state.pendingAcceptance || []).length;
+  const tabs = [['solicitar', 'Solicitar'], ['acompanhar', 'Acompanhar'], ['meus-dados', 'Meus dados'], ['atendimento', 'Atendimento ao cliente'], ['minha-conta', 'Minha conta']];
+  app.innerHTML = `
+  <div id="msg"></div>
+  <h1>Olá, ${esc(myData.account.name)}</h1>
+  <p class="small">Empréstimos de R$ 10 a R$ 500, sob análise de crédito. ${myData.limit ? (myData.limit.approved === 'approved' ? `Seu limite aprovado: <strong>${BRL(myData.limit.amount)}</strong>.` : myData.limit.approved === 'not_approved' ? 'Sua análise de crédito não foi aprovada para novos empréstimos.' : 'Sua análise de crédito está em andamento.') : 'Sua análise de crédito está em andamento.'}</p>
+  <div class="tabs">${tabs.map(([k, l]) => `<button data-t="${k}" class="${state.clientTab === k ? 'active' : ''}">${l}${k === 'acompanhar' && pendingCount ? ` <span class="badge">${pendingCount}</span>` : ''}</button>`).join('')}</div>
+  <div id="client-body"></div>`;
+  $$('.tabs button', app).forEach((b) => b.onclick = () => { state.clientTab = b.dataset.t; renderClient(app); });
+  const body = $('#client-body');
+  if (state.clientTab === 'solicitar') renderClientRequest(body);
+  else if (state.clientTab === 'acompanhar') renderClientTrack(body);
+  else if (state.clientTab === 'meus-dados') renderClientProfile(body);
+  else if (state.clientTab === 'atendimento') renderClientSupport(body);
+  else renderClientAccount(body);
+  // Atualização automática na aba Acompanhar: a notificação de aceite
+  // aparece para o cliente na hora, sem ele precisar recarregar.
+  if (state.clientTab === 'acompanhar') {
+    clientTimer = setInterval(async () => {
+      try {
+        myData = await api('/api/my-account');
+        state.pendingAcceptance = (await api('/api/client/notifications')).notifications || [];
+        if (state.clientTab === 'acompanhar' && $('#client-body')) renderClientTrack($('#client-body'));
+      } catch {}
+    }, 5000);
+  }
+}
+
+function proofInputHTML() {
+  return `<label>Comprovante de endereço (foto ou PDF) ${myData.profile && myData.profile.hasProof ? '— já existe um comprovante salvo, só envie outro se quiser trocar' : ''}</label>
+  <input type="file" id="f-proof" accept="image/*,.pdf">`;
+}
+async function readProofFile(input) {
+  if (!input.files || !input.files[0]) return null;
+  const f = input.files[0];
+  const b64 = await new Promise((res, rej) => {
+    const r = new FileReader();
+    r.onload = () => res(String(r.result).split(',')[1]);
+    r.onerror = rej;
+    r.readAsDataURL(f);
+  });
+  return { dataBase64: b64, mimeType: f.type, fileName: f.name };
+}
+
+function renderClientRequest(body) {
+  const p = myData.profile || {};
+  body.innerHTML = `
+  <div class="card">
+    <h2>Solicitar empréstimo</h2>
+    <p class="small">De R$ 10,00 a R$ 500,00, sob análise de crédito. ${myData.limit && myData.limit.amount ? `Seu limite aprovado é ${BRL(myData.limit.amount)}.` : ''}</p>
+    <div id="msg2"></div>
+    <form id="f-req">
+      <div class="grid2">
+        <div><label>Valor (R$)</label><input name="amount" type="number" min="10" max="500" step="0.01" required value="100"></div>
+        <div><label>Nº de parcelas diárias (5 a 60)</label><input name="installments" type="number" min="5" max="60" required value="5"></div>
+      </div>
+      <p id="req-sim" style="font-weight:700"></p>
+      <div class="grid2">
+        <div><label>Nome completo</label><input name="fullName" required value="${esc(myData.account.name)}"></div>
+        <div><label>CPF</label><input name="cpf" required value="${esc(fmtCPF(myData.account.cpf))}"></div>
+        <div><label>E-mail</label><input name="email" type="email" required value="${esc(myData.account.email)}"></div>
+        <div><label>Telefone</label><input name="phone" required value="${esc(myData.account.phone)}"></div>
+        <div><label>CEP</label><input name="addressCep" required value="${esc(p.addressCep || '')}"></div>
+        <div><label>Rua</label><input name="addressStreet" required value="${esc(p.addressStreet || '')}"></div>
+        <div><label>Número</label><input name="addressNumber" required value="${esc(p.addressNumber || '')}"></div>
+        <div><label>Complemento</label><input name="addressComplement" value="${esc(p.addressComplement || '')}"></div>
+        <div><label>Bairro</label><input name="addressNeighborhood" required value="${esc(p.addressNeighborhood || '')}"></div>
+        <div><label>Cidade</label><input name="addressCity" required value="${esc(p.addressCity || '')}"></div>
+        <div><label>Estado (UF)</label><input name="addressState" required maxlength="2" value="${esc(p.addressState || '')}"></div>
+        <div><label>Banco</label><input name="bankName" required value="${esc(p.bankName || '')}"></div>
+        <div><label>Agência</label><input name="bankAgency" required value="${esc(p.bankAgency || '')}"></div>
+        <div><label>Conta</label><input name="bankAccount" required value="${esc(p.bankAccount || '')}"></div>
+        <div><label>Tipo da conta</label><select name="bankAccountType"><option value="corrente" ${p.bankAccountType !== 'poupanca' ? 'selected' : ''}>Corrente</option><option value="poupanca" ${p.bankAccountType === 'poupanca' ? 'selected' : ''}>Poupança</option></select></div>
+        <div><label>Chave Pix para o depósito</label><input name="pixKey" value="${esc(p.pixKey || '')}"></div>
+      </div>
+      ${proofInputHTML()}
+      <div style="margin-top:14px"><button class="btn" type="submit">Enviar para análise</button></div>
+    </form>
+  </div>`;
+  const f = $('#f-req');
+  const sim = () => {
+    const a = Number(f.amount.value) || 0;
+    const n = Number(f.installments.value) || 5;
+    if (a >= 10 && a <= 500 && n >= 5 && n <= 60) {
+      const v = installmentOf(a, n);
+      $('#req-sim').textContent = `Simulação: ${n}x de ${BRL(v)} — total ${BRL(v * n)} (7% sobre o valor total em cada parcela)`;
+    } else $('#req-sim').textContent = '';
+  };
+  f.amount.addEventListener('input', sim); f.installments.addEventListener('input', sim); sim();
+  f.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const fd = Object.fromEntries(new FormData(f));
+    fd.amount = Number(fd.amount); fd.installments = Number(fd.installments);
+    const proof = await readProofFile($('#f-proof'));
+    if (proof) fd.proof = proof;
+    try {
+      const r = await api('/api/submit-application', { method: 'POST', body: JSON.stringify(fd) });
+      showOk(`Pedido enviado para análise! Parcela de ${BRL(r.installmentAmount)}, total ${BRL(r.totalToPay)}.`);
+      myData = await api('/api/my-account');
+      state.clientTab = 'acompanhar'; renderClient($('#app'));
+    } catch (err) { const m = $('#msg2'); m.innerHTML = `<div class="err">${esc(err.message)}</div>`; }
+  });
+}
+
+function renderClientTrack(body) {
+  const apps = myData.applications || [];
+  const loans = myData.loans || [];
+  const awaiting = apps.filter((a) => a.status === 'awaiting_acceptance');
+  body.innerHTML = `
+  ${awaiting.map((a) => {
+    const approved = a.proposedAmount || a.approvedAmount;
+    const approvedN = a.approvedInstallments || a.installments;
+    const pApproved = installmentOf(approved, approvedN);
+    const pRequested = installmentOf(a.amount, a.installments);
+    return `<div class="card" style="border:2px solid #2e7d32;background:#f1f8f1">
+    <h2>⚠ Seu pedido foi aprovado por ${BRL(approved)} (você pediu ${BRL(a.amount)})</h2>
+    <p>Escolha o valor que você quer receber no pedido #${a.id}:</p>
+    <p class="small">Valor aprovado: ${BRL(approved)} em ${approvedN}x de ${BRL(pApproved)} — total ${BRL(pApproved * approvedN)}</p>
+    <p class="small">Valor pedido: ${BRL(a.amount)} em ${a.installments}x de ${BRL(pRequested)} — total ${BRL(pRequested * a.installments)}</p>
+    <div class="row">
+      <button class="btn" data-accept="${a.id}:approved">Aceitar ${BRL(approved)} em ${approvedN}x (valor aprovado)</button>
+      <button class="btn ghost" data-accept="${a.id}:requested">Manter ${BRL(a.amount)} em ${a.installments}x (valor pedido)</button>
+    </div>
+    <p class="small">O empréstimo só é criado e o valor só é enviado depois da sua escolha.</p>
+  </div>`;
+  }).join('')}
+  <div class="card"><h2>Minhas solicitações</h2>
+  ${apps.length === 0 ? '<p class="small">Nenhuma solicitação ainda.</p>' : apps.map((a) => `
+    <div class="card">
+      <div class="row" style="justify-content:space-between">
+        <div><strong>Pedido #${a.id}</strong> — solicitado ${BRL(a.amount)} em ${a.installments}x</div>
+        <span class="badge ${a.status === 'approved' ? 'synced' : a.status === 'rejected' ? 'failed' : 'pending'}">${a.status === 'approved' ? 'Aprovado' : a.status === 'rejected' ? 'Recusado' : a.status === 'awaiting_acceptance' ? 'Aguardando seu aceite' : 'Em análise'}</span>
+      </div>
+      ${a.status === 'awaiting_acceptance' ? `<p><strong>Aprovado por ${BRL(a.proposedAmount || a.approvedAmount)}</strong> — escolha o valor que você quer receber no cartão acima.</p>` : ''}
+      ${a.status === 'approved' && a.acceptanceChoice ? `<p>Você escolheu receber <strong>${BRL(a.approvedAmount)}</strong> em ${a.acceptanceChoice === 'approved' ? (a.approvedInstallments || a.installments) : a.installments}x (${a.acceptanceChoice === 'approved' ? 'valor aprovado' : 'valor pedido'})</p>` : ''}
+      ${a.status === 'approved' && a.approvedAmount !== null && a.approvedAmount !== undefined && a.approvedAmount !== a.amount
+        ? `<p>Valor solicitado: <strong>${BRL(a.amount)}</strong> em ${a.installments}x · Valor aprovado: <strong>${BRL(a.approvedAmount)}</strong> em ${a.approvedInstallments || a.installments}x</p>`
+        : a.status === 'approved' ? `<p>Valor aprovado: <strong>${BRL(a.approvedAmount ?? a.amount)}</strong> em ${a.approvedInstallments || a.installments}x</p>` : ''}
+      <p class="small">Parcela de ${BRL(a.installmentAmount)} · total ${BRL(a.totalToPay)} · enviado em ${new Date(a.createdAt).toLocaleString('pt-BR')}</p>
+    </div>`).join('')}
+  </div>
+  <div class="card"><h2>Meus empréstimos</h2>
+  ${loans.length === 0 ? '<p class="small">Nenhum empréstimo ainda.</p>' : loans.map((l) => `
+    <div class="card">
+      <div class="row" style="justify-content:space-between">
+        <div><strong>Empréstimo #${l.id}</strong> — ${BRL(l.amount)} em ${l.installments}x de ${BRL(l.installment_amount)}</div>
+        <span class="badge ${l.status === 'paid' ? 'synced' : l.status === 'cancelled' ? 'failed' : 'pending'}">${l.status === 'paid' ? 'Quitado' : l.status === 'cancelled' ? 'Cancelado' : 'Ativo'}</span>
+      </div>
+      <p class="small">Pago ${BRL(l.paid)} · restante ${BRL(l.remaining)} · total ${BRL(l.total_to_pay)}</p>
+      <table><tr><th>Parcela</th><th>Vencimento</th><th>Valor</th><th>Status</th><th></th></tr>
+      ${l.installmentsDetail.map((x) => `<tr>
+        <td>${x.installment}</td><td>${x.dueDate.split('-').reverse().join('/')}</td><td>${BRL(x.amount)}</td>
+        <td>${x.status === 'paid' ? 'Paga' : x.status === 'overdue' ? 'Atrasada' : 'A vencer'}</td>
+        <td>${x.status === 'paid' ? '' : `<button class="btn sm" data-pay="${l.id}:${x.installment}">Pagar via Pix</button>`}</td>
+      </tr>`).join('')}
+      </table>
+    </div>`).join('')}
+  </div>`;
+  $$('[data-accept]', body).forEach((b) => b.onclick = async () => {
+    const [appId, choice] = b.dataset.accept.split(':');
+    if (!confirm(choice === 'approved' ? 'Confirmar que você quer receber o valor aprovado?' : 'Confirmar que você quer manter o valor pedido?')) return;
+    try {
+      const r = await api(`/api/client/applications/${appId}/respond-acceptance`, { method: 'POST', body: JSON.stringify({ choice }) });
+      showOk(`Você escolheu receber ${BRL(r.chosenAmount)}. Empréstimo #${r.loanId} criado.`);
+      myData = await api('/api/my-account');
+      state.pendingAcceptance = (await api('/api/client/notifications')).notifications || [];
+      renderClient($('#app'));
+    } catch (err) { showErr(err.message); }
+  });
+  $$('[data-pay]', body).forEach((b) => b.onclick = async () => {
+    const [loanId, inst] = b.dataset.pay.split(':');
+    try {
+      const r = await api('/api/generate-charge', { method: 'POST', body: JSON.stringify({ loanId: Number(loanId), installment: Number(inst), method: 'pix', today: new Date().toISOString().slice(0, 10) }) });
+      openModal(`<h3>Pix da parcela ${inst} — ${BRL(r.amount)}</h3>
+        <p class="small">Vencimento ${r.dueDate.split('-').reverse().join('/')} · ${r.provider === 'asaas' ? 'Cobrança real do Asaas' : 'Código gerado pelo app'}</p>
+        ${r.pixQrImage ? `<p><img src="data:image/png;base64,${r.pixQrImage}" alt="QR Code Pix" style="max-width:220px"></p>` : ''}
+        <p>Pix copia e cola:</p><code class="pix">${esc(r.code || '')}</code>
+        <div class="row" style="margin-top:10px"><button class="btn" onclick="navigator.clipboard.writeText(${JSON.stringify(r.code || '')});this.textContent='Copiado!'">Copiar código</button><button class="btn ghost" onclick="document.querySelector('#modal').classList.remove('open')">Fechar</button></div>
+        <p class="small">Depois do pagamento, a baixa acontece pela sincronização do Asaas ou pelo registro do administrador.</p>`);
+    } catch (err) { showErr(err.message); }
+  });
+}
+
+async function renderClientSupport(body) {
+  body.innerHTML = `
+  <div class="card"><h2>Atendimento ao cliente</h2>
+    <p class="small">Atendimento automático: escolha um assunto ou escreva sua dúvida. As respostas usam as regras do Agora Empréstimos e sua conversa fica salva aqui.</p>
+    <div id="chat-box" style="border:1px solid var(--border);border-radius:8px;padding:10px;max-height:360px;overflow:auto;background:#fbfdfc"></div>
+    <div class="row" id="chat-topics" style="margin-top:10px"></div>
+    <form id="f-chat" class="row" style="margin-top:10px">
+      <input id="chat-input" placeholder="Escreva sua dúvida…" style="flex:1" maxlength="500">
+      <button class="btn" type="submit">Enviar</button>
+    </form>
+  </div>`;
+  const draw = () => {
+    const box = $('#chat-box');
+    const msgs = state.chatMessages || [];
+    box.innerHTML = msgs.length === 0
+      ? '<p class="small">Olá! Sou o atendimento automático do Agora Empréstimos. Escolha um assunto abaixo ou escreva sua dúvida.</p>'
+      : msgs.map((m) => `<p style="margin:8px 0"><strong>${m.role === 'user' ? 'Você' : 'Atendimento'}:</strong> ${esc(m.text)}</p>`).join('');
+    box.scrollTop = box.scrollHeight;
+    $('#chat-topics').innerHTML = (state.supportTopics || []).map((t) => `<button class="btn ghost sm" data-topic="${esc(t.key)}">${esc(t.topic)}</button>`).join('');
+    $$('#chat-topics [data-topic]').forEach((b) => b.onclick = async () => {
+      try {
+        const r = await api('/api/support/message', { method: 'POST', body: JSON.stringify({ topic: b.dataset.topic }) });
+        state.chatMessages = r.messages; draw();
+      } catch (err) { showErr(err.message); }
+    });
+  };
+  try {
+    const r = await api('/api/support/chat');
+    state.chatMessages = r.messages; state.supportTopics = r.topics;
+  } catch (err) { state.chatMessages = []; state.supportTopics = []; }
+  draw();
+  $('#f-chat').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const input = $('#chat-input');
+    const text = input.value.trim();
+    if (!text) return;
+    input.value = '';
+    try {
+      const r = await api('/api/support/message', { method: 'POST', body: JSON.stringify({ message: text }) });
+      state.chatMessages = r.messages; draw();
+    } catch (err) { showErr(err.message); }
+  });
+}
+
+function renderClientProfile(body) {
+  const p = myData.profile || {};
+  const sync = myData.asaasSync;
+  body.innerHTML = `
+  <div class="card"><h2>Meus dados</h2>
+    <p class="small">Estes dados ficam salvos e já vêm preenchidos na próxima solicitação. O comprovante salvo é reutilizado sem precisar enviar de novo.</p>
+    ${sync ? `<p>Sincronização com o Asaas: <span class="badge ${sync.status === 'synced' ? 'synced' : sync.status === 'failed' ? 'failed' : 'pending'}">${sync.status === 'synced' ? 'Sincronizado' : sync.status === 'failed' ? 'Falhou' : 'Pendente'}</span> ${sync.errorMessage ? esc(sync.errorMessage) : ''}</p>` : '<p class="small">Ainda não sincronizado com o Asaas.</p>'}
+    <div class="row"><button class="btn sm" id="btn-sync-me">Sincronizar com o Asaas</button></div>
+    <div id="msg2"></div>
+    <form id="f-prof">
+      <div class="grid2">
+        <div><label>CEP</label><input name="addressCep" value="${esc(p.addressCep || '')}"></div>
+        <div><label>Rua</label><input name="addressStreet" value="${esc(p.addressStreet || '')}"></div>
+        <div><label>Número</label><input name="addressNumber" value="${esc(p.addressNumber || '')}"></div>
+        <div><label>Complemento</label><input name="addressComplement" value="${esc(p.addressComplement || '')}"></div>
+        <div><label>Bairro</label><input name="addressNeighborhood" value="${esc(p.addressNeighborhood || '')}"></div>
+        <div><label>Cidade</label><input name="addressCity" value="${esc(p.addressCity || '')}"></div>
+        <div><label>Estado (UF)</label><input name="addressState" maxlength="2" value="${esc(p.addressState || '')}"></div>
+        <div><label>Banco</label><input name="bankName" value="${esc(p.bankName || '')}"></div>
+        <div><label>Agência</label><input name="bankAgency" value="${esc(p.bankAgency || '')}"></div>
+        <div><label>Conta</label><input name="bankAccount" value="${esc(p.bankAccount || '')}"></div>
+        <div><label>Tipo da conta</label><select name="bankAccountType"><option value="corrente" ${p.bankAccountType !== 'poupanca' ? 'selected' : ''}>Corrente</option><option value="poupanca" ${p.bankAccountType === 'poupanca' ? 'selected' : ''}>Poupança</option></select></div>
+        <div><label>Chave Pix</label><input name="pixKey" value="${esc(p.pixKey || '')}"></div>
+      </div>
+      ${p.hasProof ? `<p class="small">Comprovante salvo: ${esc(p.proofFileName || '')} — <button type="button" class="btn ghost sm" id="btn-view-proof">Ver comprovante</button></p>` : '<p class="small">Nenhum comprovante salvo.</p>'}
+      ${proofInputHTML()}
+      <div style="margin-top:14px"><button class="btn" type="submit">Salvar meus dados</button></div>
+    </form>
+  </div>`;
+  $('#btn-sync-me').onclick = async () => {
+    try { const r = await api('/api/sync-my-asaas', { method: 'POST', body: '{}' }); showOk(r.ok ? 'Sincronizado com o Asaas.' : 'Não foi possível sincronizar agora.'); myData = await api('/api/my-account'); renderClient($('#app')); }
+    catch (err) { showErr(err.message); }
+  };
+  const vp = $('#btn-view-proof');
+  if (vp) vp.onclick = () => openModal(`<h3>Comprovante salvo</h3>${(p.proofFileName || '').toLowerCase().endsWith('.pdf') ? `<iframe class="proof-viewer" src="/api/my-proof"></iframe>` : `<img class="proof-viewer" src="/api/my-proof" alt="Comprovante">`}<div class="row" style="margin-top:10px"><button class="btn" onclick="window.open('/api/my-proof','_blank')">Abrir em tela cheia</button><button class="btn ghost" onclick="document.querySelector('#modal').classList.remove('open')">Fechar</button></div>`, true);
+  $('#f-prof').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const fd = Object.fromEntries(new FormData(e.target));
+    const proof = await readProofFile($('#f-proof'));
+    if (proof) fd.proof = proof;
+    try { await api('/api/update-client-profile', { method: 'POST', body: JSON.stringify(fd) }); showOk('Dados salvos.'); myData = await api('/api/my-account'); }
+    catch (err) { const m = $('#msg2'); m.innerHTML = `<div class="err">${esc(err.message)}</div>`; }
+  });
+}
+
+function renderClientAccount(body) {
+  body.innerHTML = `
+  <div class="card"><h2>Minha conta</h2><div id="msg2"></div>
+    <form id="f-acc">
+      <label>Nome</label><input name="name" value="${esc(myData.account.name)}">
+      <label>Telefone</label><input name="phone" value="${esc(myData.account.phone)}">
+      <label>Senha atual (só para trocar a senha)</label><input name="currentPassword" type="password">
+      <label>Nova senha</label><input name="newPassword" type="password" minlength="6">
+      <div style="margin-top:14px"><button class="btn" type="submit">Salvar alterações</button></div>
+    </form>
+  </div>`;
+  $('#f-acc').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const fd = Object.fromEntries(new FormData(e.target));
+    try { await api('/api/update-client-account', { method: 'POST', body: JSON.stringify(fd) }); showOk('Conta atualizada.'); myData = await api('/api/my-account'); renderClient($('#app')); }
+    catch (err) { const m = $('#msg2'); m.innerHTML = `<div class="err">${esc(err.message)}</div>`; }
+  });
+}
+</script>
+
+<script>
+// -------------------------------------------------------------- administrador
+let adminTimer = null;
+let clientTimer = null;
+async function renderAdmin(app) {
+  const tabs = [['hoje', 'Hoje'], ['pedidos', 'Pedidos'], ['emprestimos', 'Empréstimos'], ['caixa', 'Caixa'], ['clientes', 'Clientes'], ['asaas', 'Asaas'], ['atendimento', 'Atendimento'], ['minha-conta', 'Minha conta']];
+  app.innerHTML = `
+  <div id="msg"></div>
+  <h1>Painel do administrador</h1>
+  <div class="tabs">${tabs.map(([k, l]) => `<button data-t="${k}" class="${state.adminTab === k ? 'active' : ''}">${l}${k === 'pedidos' && state.summary ? ` <span class="badge">${state.summary.pending}</span>` : ''}</button>`).join('')}</div>
+  <div id="admin-body"></div>`;
+  $$('.tabs button', app).forEach((b) => b.onclick = () => { state.adminTab = b.dataset.t; clearInterval(adminTimer); renderAdmin(app); });
+  const body = $('#admin-body');
+  try { state.summary = await api('/api/summary'); } catch {}
+  if (state.adminTab === 'hoje') renderAdminHoje(body);
+  else if (state.adminTab === 'pedidos') renderAdminPedidos(body);
+  else if (state.adminTab === 'emprestimos') renderAdminLoans(body);
+  else if (state.adminTab === 'caixa') renderAdminCash(body);
+  else if (state.adminTab === 'clientes') renderAdminClients(body);
+  else if (state.adminTab === 'asaas') renderAdminAsaas(body);
+  else if (state.adminTab === 'atendimento') renderAdminSupport(body);
+  else renderAdminAccount(body);
+}
+
+function renderAdminHoje(body) {
+  const s = state.summary || {};
+  body.innerHTML = `
+  <div class="kpi">
+    <div class="card"><div class="small">A receber hoje</div><div class="v">${BRL(s.dueToday || 0)}</div></div>
+    <div class="card"><div class="small">Recebido hoje</div><div class="v">${BRL(s.receivedToday || 0)}</div></div>
+    <div class="card"><div class="small">Total em aberto</div><div class="v">${BRL(s.open || 0)}</div></div>
+    <div class="card"><div class="small">Em atraso</div><div class="v">${BRL(s.overdue || 0)}</div></div>
+  </div>
+  ${s.pending ? `<div class="card"><strong>${s.pending} pedido(s) aguardando análise.</strong> <button class="btn sm" id="go-pedidos">Ver Pedidos</button></div>` : ''}
+  <div class="card"><h2>Empréstimos ativos</h2>
+  ${(s.loans || []).length === 0 ? '<p class="small">Nenhum empréstimo ativo.</p>' : (s.loans || []).map((l) => `
+    <p><strong>${esc(l.client_name)}</strong> — ${BRL(l.amount)} em ${l.installments}x de ${BRL(l.installment_amount)} · restante ${BRL(l.remaining)} ${l.overdue > 0 ? `· <span class="badge failed">atraso ${BRL(l.overdue)}</span>` : ''}</p>`).join('')}
+  </div>`;
+  const g = $('#go-pedidos');
+  if (g) g.onclick = () => { state.adminTab = 'pedidos'; renderAdmin($('#app')); };
+}
+
+async function loadApps() {
+  const r = await api('/api/applications');
+  const now = new Date();
+  r.applications.forEach((a) => { if (!state.seenAppIds.has(a.id)) state.seenAppIds.add(a.id); });
+  state.apps = r.applications;
+  state.lastAppsAt = now;
+  return r.applications;
+}
+
+async function renderAdminPedidos(body) {
+  body.innerHTML = `
+  <div class="card">
+    <div class="row" style="justify-content:space-between">
+      <h2>Pedidos <span class="badge live">Ao vivo</span></h2>
+      <div class="row"><span class="small" id="apps-updated"></span><button class="btn ghost sm" id="btn-refresh-apps">Atualizar agora</button></div>
+    </div>
+    <div id="apps-list"><p class="small">Carregando pedidos…</p></div>
+  </div>`;
+  const draw = () => {
+    const pending = state.apps.filter((a) => a.status === 'pending');
+    $('#apps-updated').textContent = state.lastAppsAt ? `Última atualização: ${state.lastAppsAt.toLocaleTimeString('pt-BR')}` : '';
+    $('#apps-list').innerHTML = state.apps.length === 0 ? '<p class="small">Nenhum pedido ainda.</p>' : state.apps.map((a) => {
+      const isNew = a.status === 'pending' && (Date.now() - new Date(a.createdAt).getTime()) < 60000;
+      return `<div class="card">
+      <div class="row" style="justify-content:space-between">
+        <div><strong>Pedido #${a.id}</strong> — ${esc(a.full_name)} ${isNew ? '<span class="badge new">NOVO</span>' : ''}</div>
+        <span class="badge ${a.status === 'approved' ? 'synced' : a.status === 'rejected' ? 'failed' : 'pending'}">${a.status === 'approved' ? 'Aprovado' : a.status === 'rejected' ? 'Recusado' : a.status === 'awaiting_acceptance' ? 'Aguardando aceite' : 'Aguardando análise'}</span>
+      </div>
+      <p><strong>${BRL(a.amount)}</strong> em ${a.installments}x de ${BRL(a.installmentAmount)} · total ${BRL(a.totalToPay)}</p>
+      <p class="small">CPF ${esc(fmtCPF(a.cpf))} · Tel ${esc(a.phone)} · ${esc(a.email)}</p>
+      <p class="small">${esc(a.address_street)}, ${esc(a.address_number)} — ${esc(a.address_neighborhood)}, ${esc(a.address_city)}/${esc(a.address_state)} · CEP ${esc(a.address_cep)}</p>
+      <p class="small">Comprovante: ${a.hasProof ? esc(a.proof_mimetype || '') + ' · ' + esc(a.proof_filename || '') : 'não enviado'} · Depósito: ${esc(a.bank_name)} · Ag. ${esc(a.bank_agency)} · Conta ${esc(a.bank_account)} (${esc(a.bank_account_type)}) ${a.pix_key ? '· Pix ' + esc(a.pix_key) : ''}</p>
+      <div class="row"><button class="btn sm" data-detail="${a.id}">Ver detalhes</button></div>
+    </div>`;
+    }).join('');
+    $$('[data-detail]', body).forEach((b) => b.onclick = () => openApplicationDetail(Number(b.dataset.detail)));
+  };
+  $('#btn-refresh-apps').onclick = async () => { await loadApps(); draw(); };
+  await loadApps(); draw();
+  adminTimer = setInterval(async () => { try { await loadApps(); draw(); } catch {} }, 4000);
+}
+
+async function openApplicationDetail(id) {
+  const r = await api('/api/application/' + id);
+  const a = r.application;
+  const isPdf = (a.proof_mimetype || '').includes('pdf');
+  openModal(`
+  <h2>Pedido #${a.id} — ${esc(a.full_name)}</h2>
+  <p><strong>Valor solicitado: ${BRL(a.amount)}</strong> em ${a.installments}x de ${BRL(a.installmentAmount)} · total ${BRL(a.totalToPay)}</p>
+  ${a.approved_amount ? `<p>Valor aprovado: <strong>${BRL(a.approved_amount)}</strong> em ${a.approvedInstallments || a.installments}x</p>` : ''}
+  ${a.status === 'awaiting_acceptance' ? `<div class="card" style="border:2px solid #2e7d32;background:#f1f8f1"><strong>Aguardando aceite do cliente.</strong><br>Você aprovou ${BRL(a.proposed_amount || a.approved_amount)} em ${a.approvedInstallments || a.installments}x (pedido ${BRL(a.amount)} em ${a.installments}x). O empréstimo ainda não foi criado e o valor ainda não foi enviado — o cliente vai escolher entre o valor aprovado e o valor pedido na área dele.</div>` : ''}
+  ${a.status === 'approved' && a.acceptance_choice ? `<p><strong>Escolha do cliente:</strong> recebeu ${BRL(a.approved_amount)} em ${a.acceptance_choice === 'approved' ? (a.approvedInstallments || a.installments) : a.installments}x (${a.acceptance_choice === 'approved' ? 'aceitou o valor aprovado' : 'manteve o valor pedido'})${a.acceptance_responded_at ? ' em ' + new Date(a.acceptance_responded_at).toLocaleString('pt-BR') : ''}.</p>` : ''}
+  <p class="small">CPF ${esc(fmtCPF(a.cpf))} · Tel ${esc(a.phone)} · ${esc(a.email)}</p>
+  <p class="small">Endereço: ${esc(a.address_street)}, ${esc(a.address_number)}${a.address_complement ? ' — ' + esc(a.address_complement) : ''} — ${esc(a.address_neighborhood)}, ${esc(a.address_city)}/${esc(a.address_state)} · CEP ${esc(a.address_cep)}</p>
+  <p class="small">Depósito: ${esc(a.bank_name)} · Ag. ${esc(a.bank_agency)} · Conta ${esc(a.bank_account)} (${esc(a.bank_account_type)}) ${a.pix_key ? '· Pix ' + esc(a.pix_key) : ''}</p>
+  <div class="row" style="margin:10px 0"><button class="btn ghost sm" id="btn-view-asaas">Ver cadastro no Asaas</button></div>
+  ${a.hasProof ? `<h3>Comprovante (${esc(a.proof_filename || '')})</h3>${isPdf ? `<iframe class="proof-viewer" src="/api/application/${a.id}/proof"></iframe>` : `<img class="proof-viewer" src="/api/application/${a.id}/proof" alt="Comprovante">`}<div class="row" style="margin-top:8px"><button class="btn ghost sm" onclick="window.open('/api/application/${a.id}/proof','_blank')">Abrir em tela cheia</button></div>` : '<p class="small">Sem comprovante.</p>'}
+  ${(r.transfers || []).length ? `<h3>Envios do valor</h3>${r.transfers.map((t) => `<p class="small">${BRL(t.amount)} · ${esc(t.destination)} · ${esc(t.status)}${t.provider_transfer_id ? ' · Asaas ' + esc(t.provider_transfer_id) : ''}${t.error_message ? ' · ' + esc(t.error_message) : ''}</p>`).join('')}` : ''}
+  <div id="review-msg"></div>
+  ${a.status === 'pending' ? `
+  <h3>Aprovar com valor e parcelas diferentes?</h3>
+  <p class="small">Você pode aprovar um valor maior ou menor que o solicitado, de R$ 10,00 a R$ 500,00, e alterar a quantidade de parcelas: só 5, 10, 13, 15, 20, 25 ou 30 parcelas (30 é o máximo). As parcelas são recalculadas com a mesma regra de 7% sobre o valor total. Se o valor aprovado for maior que o pedido, o cliente recebe uma notificação e escolhe entre o valor aprovado (com as novas parcelas) e o valor pedido (com as parcelas pedidas) — o empréstimo só é criado depois da escolha dele.</p>
+  <label>Valor aprovado (R$)</label>
+  <input id="approved-amount" type="number" min="10" max="500" step="0.01" value="${a.amount}">
+  <label>Quantidade de parcelas</label>
+  <select id="approved-installments">${APPROVAL_INSTALLMENTS.map((n) => `<option value="${n}" ${n === defaultApprovalInstallments(a.installments) ? 'selected' : ''}>${n} parcelas</option>`).join('')}</select>
+  <p id="approved-sim" style="font-weight:700"></p>
+  <div class="row" style="margin-top:12px">
+    <button class="btn" id="btn-approve">Aprovar com este valor</button>
+    <button class="btn danger" id="btn-refuse">Recusar pedido</button>
+    <button class="btn ghost" onclick="document.querySelector('#modal').classList.remove('open')">Fechar</button>
+  </div>` : `<p><strong>Status: ${a.status === 'approved' ? 'Aprovado' : a.status === 'awaiting_acceptance' ? 'Aguardando aceite do cliente' : 'Recusado'}</strong></p><button class="btn ghost" onclick="document.querySelector('#modal').classList.remove('open')">Fechar</button>`}
+  `, true);
+  $('#btn-view-asaas').onclick = () => {
+    closeModal();
+    state.asaasCustomerCpf = a.cpf;
+    state.adminTab = 'asaas';
+    clearInterval(adminTimer);
+    renderAdmin($('#app'));
+  };
+  if (a.status !== 'pending') return;
+  const recalc = () => {
+    const v = Number($('#approved-amount').value) || 0;
+    const n = Number($('#approved-installments').value) || a.installments;
+    if (v >= 10 && v <= 500) {
+      const p = installmentOf(v, n);
+      $('#approved-sim').textContent = `${n}x de ${BRL(p)} — total ${BRL(p * n)} · o cliente receberá ${BRL(v)}`;
+    } else $('#approved-sim').textContent = 'O valor aprovado vai de R$ 10,00 a R$ 500,00.';
+  };
+  $('#approved-amount').addEventListener('input', recalc); $('#approved-installments').addEventListener('change', recalc); recalc();
+  $('#btn-approve').onclick = async () => {
+    const v = Number($('#approved-amount').value);
+    const n = Number($('#approved-installments').value);
+    try {
+      const r2 = await api('/api/review-application', { method: 'POST', body: JSON.stringify({ id: a.id, approve: true, approvedAmount: v, approvedInstallments: n }) });
+      closeModal();
+      if (r2.status === 'awaiting_acceptance') {
+        showOk(`Pedido aprovado por ${BRL(r2.approvedAmount)} em ${r2.approvedInstallments}x — maior que o pedido de ${BRL(r2.requestedAmount)} em ${r2.requestedInstallments}x. O cliente foi notificado e vai escolher o valor; o empréstimo só será criado depois da escolha dele.`);
+      } else {
+        showOk(`Pedido aprovado com ${BRL(r2.approvedAmount)} em ${r2.approvedInstallments}x. Empréstimo #${r2.loanId} criado.${r2.disbursement && r2.disbursement.ok ? ' Envio ao cliente feito pelo Asaas.' : ' Envio ao cliente ficou pendente — veja a aba Asaas.'}`);
+      }
+      renderAdmin($('#app'));
+    } catch (err) { $('#review-msg').innerHTML = `<div class="err">${esc(err.message)}</div>`; }
+  };
+  $('#btn-refuse').onclick = async () => {
+    try {
+      await api('/api/review-application', { method: 'POST', body: JSON.stringify({ id: a.id, approve: false }) });
+      closeModal(); showOk('Pedido recusado.'); renderAdmin($('#app'));
+    } catch (err) { $('#review-msg').innerHTML = `<div class="err">${esc(err.message)}</div>`; }
+  };
+}
+
+async function renderAdminLoans(body) {
+  const r = await api('/api/loans');
+  state.loans = r.loans;
+  const audit = await api('/api/admin-audit').catch(() => ({ audit: [] }));
+  body.innerHTML = `
+  <div class="card"><h2>Empréstimos</h2>
+  <div class="row" style="margin-bottom:10px"><button class="btn sm" id="btn-new-loan">Criar empréstimo (operador)</button><button class="btn danger sm" id="btn-del-cancelled">Excluir todos os empréstimos cancelados</button></div>
+  <div id="loan-extra"></div>
+  ${r.loans.length === 0 ? '<p class="small">Nenhum empréstimo ainda.</p>' : r.loans.map((l) => `
+    <div class="card">
+      <div class="row" style="justify-content:space-between">
+        <div><strong>#${l.id} — ${esc(l.client_name)}</strong> · ${BRL(l.amount)} em ${l.installments}x de ${BRL(l.installment_amount)} ${l.model === 'operator' ? '· (operador)' : ''}</div>
+        <span class="badge ${l.status === 'paid' ? 'synced' : l.status === 'cancelled' ? 'failed' : 'pending'}">${l.status === 'paid' ? 'Quitado' : l.status === 'cancelled' ? 'Cancelado' : 'Ativo'}</span>
+      </div>
+      <p class="small">Pago ${BRL(l.paid)} · restante ${BRL(l.remaining)} · total ${BRL(l.total_to_pay)}</p>
+      <div class="row"><button class="btn sm" data-loan="${l.id}">Detalhes e pagamentos</button>
+        ${l.status === 'active' ? `<button class="btn ghost sm" data-cancel-loan="${l.id}">Cancelar empréstimo</button>` : ''}
+        <button class="btn danger sm" data-delete-loan="${l.id}">Excluir empréstimo</button></div>
+    </div>`).join('')}
+  </div>
+  <div class="card"><h3>Histórico de cancelamentos e exclusões</h3>
+  ${(audit.audit || []).length === 0 ? '<p class="small">Nenhum cancelamento ou exclusão registrado.</p>' : audit.audit.map((x) => `<p class="small">${new Date(x.created_at).toLocaleString('pt-BR')} · ${esc(x.adminName || 'Cliente')} · ${{ cancel_loan: 'Cancelou', delete_loan: 'Excluiu', approval_awaiting_acceptance: 'Aprovou aguardando aceite do cliente', client_acceptance: 'Cliente aceitou o valor' }[x.action] || x.action} ${x.target_loan_id ? 'o empréstimo #' + x.target_loan_id : ''} (${BRL(x.amount || 0)})${x.details ? ' · ' + esc(x.details) : ''}</p>`).join('')}
+  </div>`;
+  $$('[data-loan]', body).forEach((b) => b.onclick = () => openLoanDetail(Number(b.dataset.loan)));
+  $$('[data-cancel-loan]', body).forEach((b) => b.onclick = async () => {
+    if (!confirm('Cancelar este empréstimo? As cobranças futuras param, mas o registro fica no histórico.')) return;
+    try { await api('/api/cancel-loan', { method: 'POST', body: JSON.stringify({ loanId: Number(b.dataset.cancelLoan) }) }); showOk('Empréstimo cancelado.'); renderAdmin($('#app')); }
+    catch (err) { showErr(err.message); }
+  });
+  $$('[data-delete-loan]', body).forEach((b) => b.onclick = () => openDeleteLoanModal(Number(b.dataset.deleteLoan)));
+  $('#btn-del-cancelled').onclick = () => openDeleteLoanModal(null);
+  $('#btn-new-loan').onclick = async () => {
+    const clients = await api('/api/clients');
+    $('#loan-extra').innerHTML = `
+    <form id="f-op-loan" class="card">
+      <h3>Novo empréstimo do operador</h3>
+      <p class="small">Modelo do operador: diária + 7% por parcela.</p>
+      <label>Cliente</label><select name="clientId">${clients.clients.map((c) => `<option value="${c.id}">${esc(c.name)} — ${esc(fmtCPF(c.cpf))}</option>`).join('')}</select>
+      <div class="grid2">
+        <div><label>Valor da diária (R$)</label><input name="dailyAmount" type="number" step="0.01" required></div>
+        <div><label>Nº de diárias</label><input name="installments" type="number" min="1" required></div>
+        <div><label>Data da primeira parcela</label><input name="startDate" type="date" value="${new Date().toISOString().slice(0, 10)}"></div>
+      </div>
+      <div style="margin-top:10px"><button class="btn" type="submit">Criar empréstimo</button></div>
+    </form>`;
+    $('#f-op-loan').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const fd = Object.fromEntries(new FormData(e.target));
+      fd.clientId = Number(fd.clientId); fd.dailyAmount = Number(fd.dailyAmount); fd.installments = Number(fd.installments);
+      try { await api('/api/create-loan', { method: 'POST', body: JSON.stringify(fd) }); showOk('Empréstimo criado.'); renderAdmin($('#app')); }
+      catch (err) { showErr(err.message); }
+    });
+  };
+}
+
+async function openLoanDetail(id) {
+  const r = await api('/api/loan/' + id);
+  const l = r.loan;
+  openModal(`
+  <h2>Empréstimo #${l.id} — ${esc(l.client_name)}</h2>
+  <p>${BRL(l.amount)} em ${l.installments}x de ${BRL(l.installment_amount)} · total ${BRL(l.total_to_pay)} · pago ${BRL(l.paid)} · restante ${BRL(l.remaining)}</p>
+  <h3>Parcelas</h3>
+  <table><tr><th>#</th><th>Vencimento</th><th>Valor</th><th>Status</th><th>Ações</th></tr>
+  ${l.installmentsDetail.map((x) => `<tr><td>${x.installment}</td><td>${x.dueDate.split('-').reverse().join('/')}</td><td>${BRL(x.amount)}</td><td>${x.status === 'paid' ? 'Paga' : x.status === 'overdue' ? 'Atrasada' : 'A vencer'}</td>
+  <td>${x.status === 'paid' ? '' : `<button class="btn sm" data-charge="${l.id}:${x.installment}">Gerar Pix</button> <button class="btn ghost sm" data-pay="${l.id}:${x.installment}">Registrar pagamento</button>`}</td></tr>`).join('')}
+  </table>
+  <h3>Pagamentos</h3>
+  ${(r.payments || []).length === 0 ? '<p class="small">Nenhum pagamento registrado.</p>' : r.payments.map((p) => `<p class="small">Parcela ${p.installment} — ${BRL(p.amount)} · ${esc(p.method)} · ${new Date(p.paid_at).toLocaleString('pt-BR')} · <button class="btn ghost sm" data-receipt="${p.id}">Recibo</button></p>`).join('')}
+  ${(r.transfers || []).length ? `<h3>Envios</h3>${r.transfers.map((t) => `<p class="small">${BRL(t.amount)} · ${esc(t.destination)} · ${esc(t.status)}${t.error_message ? ' · ' + esc(t.error_message) : ''}</p>`).join('')}` : ''}
+  <div id="loan-msg"></div>
+  <div class="row" style="margin-top:10px">
+    ${l.status === 'active' ? '<button class="btn ghost" id="btn-cancel-loan">Cancelar empréstimo</button>' : ''}
+    <button class="btn danger" id="btn-delete-loan">Excluir empréstimo</button>
+    <button class="btn ghost" onclick="document.querySelector('#modal').classList.remove('open')">Fechar</button>
+  </div>
+  `, true);
+  const btnCancelLoan = $('#btn-cancel-loan');
+  if (btnCancelLoan) btnCancelLoan.onclick = async () => {
+    if (!confirm('Cancelar este empréstimo? As cobranças futuras param, mas o registro fica no histórico.')) return;
+    try { await api('/api/cancel-loan', { method: 'POST', body: JSON.stringify({ loanId: l.id }) }); closeModal(); showOk('Empréstimo cancelado.'); renderAdmin($('#app')); }
+    catch (err) { $('#loan-msg').innerHTML = `<div class="err">${esc(err.message)}</div>`; }
+  };
+  const btnDeleteLoan = $('#btn-delete-loan');
+  if (btnDeleteLoan) btnDeleteLoan.onclick = () => { closeModal(); openDeleteLoanModal(l.id); };
+  $$('[data-charge]').forEach((b) => b.onclick = async () => {
+    const [loanId, inst] = b.dataset.charge.split(':');
+    try {
+      const c = await api('/api/generate-charge', { method: 'POST', body: JSON.stringify({ loanId: Number(loanId), installment: Number(inst), method: 'pix', today: new Date().toISOString().slice(0, 10) }) });
+      $('#loan-msg').innerHTML = `<p class="ok">Pix gerado (${c.provider === 'asaas' ? 'Asaas' : 'app'}):</p><code class="pix">${esc(c.code || '')}</code><div class="row" style="margin-top:8px"><button class="btn sm" onclick="navigator.clipboard.writeText(${JSON.stringify(c.code || '')});this.textContent='Copiado!'">Copiar código</button></div>`;
+    } catch (err) { $('#loan-msg').innerHTML = `<div class="err">${esc(err.message)}</div>`; }
+  });
+  $$('[data-pay]').forEach((b) => b.onclick = async () => {
+    const [loanId, inst] = b.dataset.pay.split(':');
+    const amount = prompt('Valor do pagamento (R$):');
+    if (!amount) return;
+    const method = prompt('Forma de pagamento (Pix, Dinheiro, Cartão, Transferência, Outro):', 'Pix') || 'Pix';
+    try {
+      const p = await api('/api/record-payment', { method: 'POST', body: JSON.stringify({ loanId: Number(loanId), installment: Number(inst), amount: Number(amount), method }) });
+      $('#loan-msg').innerHTML = `<div class="ok">Pagamento registrado. Restante: ${BRL(p.remaining)}.${p.settled ? ' Empréstimo quitado!' : ''}</div>`;
+      openLoanDetail(id);
+    } catch (err) { $('#loan-msg').innerHTML = `<div class="err">${esc(err.message)}</div>`; }
+  });
+  $$('[data-receipt]').forEach((b) => b.onclick = async () => {
+    const rc = await api('/api/receipt/' + b.dataset.receipt);
+    const p = rc.receipt;
+    openModal(`<h3>Recibo — pagamento #${p.payment.id}</h3>
+    <p>Cliente: ${esc(p.clientName)} · CPF ${esc(fmtCPF(p.clientCpf))}</p>
+    <p>Parcela ${p.payment.installment} — ${BRL(p.payment.amount)} · ${esc(p.payment.method)} · ${new Date(p.payment.paid_at).toLocaleString('pt-BR')}</p>
+    <p>Saldo restante do empréstimo: ${BRL(p.remaining)} · Situação: ${esc(p.status)}</p>
+    <div class="row"><button class="btn" onclick="navigator.clipboard.writeText('Recibo Agora Empréstimos — ${esc(p.clientName)} — parcela ${p.payment.installment} — ${BRL(p.payment.amount)} — ${esc(p.payment.method)}');this.textContent='Copiado!'">Copiar recibo</button><button class="btn ghost" onclick="document.querySelector('#modal').classList.remove('open')">Fechar</button></div>`);
+  });
+}
+
+function openDeleteLoanModal(loanId) {
+  const bulk = loanId === null;
+  openModal(`
+  <h2>${bulk ? 'Excluir todos os empréstimos cancelados' : 'Excluir empréstimo #' + loanId}</h2>
+  <p><strong>Atenção: esta ação é permanente e não pode ser desfeita.</strong></p>
+  <p class="small">${bulk ? 'Todos os empréstimos cancelados serão apagados com todos os dados: parcelas, cobranças Pix, pagamentos, envios e lançamentos de caixa. O registro fica na auditoria.' : 'O empréstimo será apagado com todos os dados: parcelas, cobranças Pix, pagamentos, envios e lançamentos de caixa. O pedido aprovado ligado a ele também é apagado. O registro fica na auditoria.'}</p>
+  <label>Digite <strong>EXCLUIR</strong> para confirmar</label>
+  <input id="del-confirm" placeholder="EXCLUIR">
+  <div id="del-msg"></div>
+  <div class="row" style="margin-top:12px">
+    <button class="btn danger" id="btn-confirm-del">Excluir definitivamente</button>
+    <button class="btn ghost" onclick="document.querySelector('#modal').classList.remove('open')">Voltar</button>
+  </div>`);
+  $('#btn-confirm-del').onclick = async () => {
+    const conf = $('#del-confirm').value.trim();
+    try {
+      if (bulk) {
+        const r = await api('/api/delete-cancelled-loans', { method: 'POST', body: JSON.stringify({ confirmation: conf }) });
+        closeModal(); showOk(`${r.deleted} empréstimo(s) cancelado(s) excluído(s).`); renderAdmin($('#app'));
+      } else {
+        await api('/api/delete-loan', { method: 'POST', body: JSON.stringify({ loanId, confirmation: conf }) });
+        closeModal(); showOk('Empréstimo excluído com todos os dados.'); renderAdmin($('#app'));
+      }
+    } catch (err) { $('#del-msg').innerHTML = `<div class="err">${esc(err.message)}</div>`; }
+  };
+}
+
+async function renderAdminSupport(body) {
+  const chats = await api('/api/admin/support-chats');
+  const ans = await api('/api/admin/support-answers');
+  body.innerHTML = `
+  <div class="card"><h2>Atendimento ao cliente — conversas</h2>
+    <p class="small">O atendimento é automático: o cliente conversa com o bot e as conversas aparecem aqui só para leitura.</p>
+    ${chats.chats.length === 0 ? '<p class="small">Nenhuma conversa ainda.</p>' : chats.chats.map((c) => `
+    <div class="card">
+      <strong>${esc(c.clientName)}</strong> · CPF ${esc(fmtCPF(c.clientCpf))} · atualizado em ${new Date(c.updatedAt).toLocaleString('pt-BR')}
+      <div style="max-height:220px;overflow:auto;margin-top:8px">${c.messages.map((m) => `<p class="small" style="margin:6px 0"><strong>${m.role === 'user' ? 'Cliente' : 'Atendimento'}:</strong> ${esc(m.text)}</p>`).join('')}</div>
+    </div>`).join('')}
+  </div>
+  <div class="card"><h2>Respostas pré-definidas</h2>
+    <p class="small">Edite as respostas do atendimento automático. As mudanças valem na hora, sem precisar publicar de novo.</p>
+    <div id="ans-msg"></div>
+    ${ans.answers.map((a) => `
+    <form class="card" data-ans="${esc(a.key)}">
+      <label>Assunto</label><input name="topic" value="${esc(a.topic)}" required>
+      <label>Palavras-chave (separadas por vírgula)</label><input name="keywords" value="${esc(a.keywords)}">
+      <label>Resposta</label><textarea name="answer" rows="4" required>${esc(a.answer)}</textarea>
+      <div class="row" style="margin-top:8px">
+        <button class="btn sm" type="submit">Salvar resposta</button>
+        <button class="btn danger sm" type="button" data-del-ans="${esc(a.key)}">Excluir resposta</button>
+      </div>
+    </form>`).join('')}
+    <form id="f-new-ans" class="card">
+      <h3>Nova resposta</h3>
+      <label>Identificador (letras e números, sem espaço)</label><input name="key" required placeholder="ex.: horarios">
+      <label>Assunto</label><input name="topic" required>
+      <label>Palavras-chave (separadas por vírgula)</label><input name="keywords" placeholder="ex.: horario,funcionamento">
+      <label>Resposta</label><textarea name="answer" rows="4" required></textarea>
+      <div style="margin-top:8px"><button class="btn sm" type="submit">Adicionar resposta</button></div>
+    </form>
+  </div>`;
+  $$('[data-ans]', body).forEach((f) => f.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const fd = Object.fromEntries(new FormData(f));
+    try { await api('/api/admin/support-answers', { method: 'POST', body: JSON.stringify({ key: f.dataset.ans, topic: fd.topic, keywords: fd.keywords, answer: fd.answer }) }); showOk('Resposta salva.'); }
+    catch (err) { const m = $('#ans-msg'); m.innerHTML = `<div class="err">${esc(err.message)}</div>`; }
+  }));
+  $$('[data-del-ans]', body).forEach((b) => b.onclick = async () => {
+    if (!confirm('Excluir esta resposta pré-definida?')) return;
+    await api('/api/admin/support-answer/' + b.dataset.delAns, { method: 'DELETE' }); renderAdmin($('#app'));
+  });
+  $('#f-new-ans').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const fd = Object.fromEntries(new FormData(e.target));
+    try { await api('/api/admin/support-answers', { method: 'POST', body: JSON.stringify(fd) }); showOk('Resposta adicionada.'); renderAdmin($('#app')); }
+    catch (err) { const m = $('#ans-msg'); m.innerHTML = `<div class="err">${esc(err.message)}</div>`; }
+  });
+}
+
+async function renderAdminCash(body) {
+  const r = await api('/api/cashflow?period=' + state.cashPeriod);
+  body.innerHTML = `
+  <div class="card"><h2>Caixa</h2>
+    <div class="tabs">${[['today', 'Hoje'], ['7', '7 dias'], ['30', '30 dias'], ['all', 'Tudo']].map(([k, l]) => `<button data-p="${k}" class="${state.cashPeriod === k ? 'active' : ''}">${l}</button>`).join('')}</div>
+    <div class="kpi">
+      <div class="card"><div class="small">Entradas</div><div class="v">${BRL(r.inTotal)}</div></div>
+      <div class="card"><div class="small">Saídas</div><div class="v">${BRL(r.outTotal)}</div></div>
+      <div class="card"><div class="small">Resultado</div><div class="v">${BRL(r.result)}</div></div>
+      <div class="card"><div class="small">Saldo atual</div><div class="v">${BRL(r.balance)}</div></div>
+    </div>
+    <h3>Por forma de pagamento</h3>
+    ${Object.entries(r.byMethod).map(([m, v]) => `<p class="small">${esc(m)}: entradas ${BRL(v.in)} · saídas ${BRL(v.out)}</p>`).join('') || '<p class="small">Sem lançamentos no período.</p>'}
+    <h3>Lançamento manual</h3>
+    <form id="f-cash" class="row">
+      <select name="type" style="width:auto"><option value="in">Entrada</option><option value="out">Saída</option></select>
+      <input name="amount" type="number" step="0.01" placeholder="Valor (R$)" style="width:140px" required>
+      <select name="method" style="width:auto"><option>Pix</option><option>Dinheiro</option><option>Cartão</option><option>Transferência</option><option>Outro</option></select>
+      <input name="description" placeholder="Descrição" style="flex:1">
+      <button class="btn sm" type="submit">Lançar</button>
+    </form>
+    <h3>Resumo por dia</h3>
+    ${Object.entries(r.daily).sort().reverse().slice(0, 14).map(([d, v]) => `<p class="small">${d.split('-').reverse().join('/')}: entradas ${BRL(v.in)} · saídas ${BRL(v.out)}</p>`).join('')}
+    <h3>Lançamentos</h3>
+    ${(r.entries || []).slice(0, 50).map((e) => `<p class="small">${e.date} · ${e.type === 'in' ? 'Entrada' : 'Saída'} · ${BRL(e.amount)} · ${esc(e.method)} · ${esc(e.description || '')} <button class="btn ghost sm" data-del-cash="${e.id}">Excluir</button></p>`).join('') || '<p class="small">Sem lançamentos.</p>'}
+  </div>`;
+  $$('[data-p]', body).forEach((b) => b.onclick = () => { state.cashPeriod = b.dataset.p; renderAdminCash(body); });
+  $$('[data-del-cash]', body).forEach((b) => b.onclick = async () => { await api('/api/cash-entry/' + b.dataset.delCash, { method: 'DELETE' }); renderAdminCash(body); });
+  $('#f-cash').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const fd = Object.fromEntries(new FormData(e.target));
+    fd.amount = Number(fd.amount);
+    try { await api('/api/cash-entry', { method: 'POST', body: JSON.stringify(fd) }); renderAdminCash(body); }
+    catch (err) { showErr(err.message); }
+  });
+}
+
+async function renderAdminClients(body) {
+  const r = await api('/api/clients');
+  body.innerHTML = `
+  <div class="card"><h2>Clientes</h2>
+  <form id="f-new-client" class="row">
+    <input name="name" placeholder="Nome completo" required style="flex:1">
+    <input name="cpf" placeholder="CPF" required style="width:160px">
+    <input name="email" placeholder="E-mail" style="flex:1">
+    <input name="phone" placeholder="Telefone" style="width:160px">
+    <button class="btn sm" type="submit">Cadastrar cliente</button>
+  </form>
+  <div id="msg2"></div>
+  ${r.clients.length === 0 ? '<p class="small">Nenhum cliente ainda.</p>' : r.clients.map((c) => `
+    <div class="card">
+      <div class="row" style="justify-content:space-between">
+        <div><strong>${esc(c.name)}</strong> · CPF ${esc(fmtCPF(c.cpf))} · ${esc(c.email || '')} · ${esc(c.phone || '')}</div>
+        <span class="badge ${c.approved_status === 'approved' ? 'synced' : c.approved_status === 'not_approved' ? 'failed' : 'pending'}">${c.approved_status === 'approved' ? 'Aprovado' : c.approved_status === 'not_approved' ? 'Não aprovado' : 'Em análise'}</span>
+      </div>
+      <p class="small">Empréstimos ativos: ${c.activeLoans} · ainda deve: ${BRL(c.remaining)} · limite: ${c.limit_amount ? BRL(c.limit_amount) : 'não definido'}</p>
+      <div class="row">
+        <input type="number" min="10" max="500" step="0.01" placeholder="Limite R$ 10–500" id="lim-${c.id}" value="${c.limit_amount || ''}" style="width:170px">
+        <button class="btn sm" data-limit="${c.id}">Definir limite</button>
+        <button class="btn ghost sm" data-notapp="${c.id}">Marcar não aprovado</button>
+        <button class="btn ghost sm" data-del="${c.id}">Excluir</button>
+      </div>
+    </div>`).join('')}
+  </div>`;
+  $('#f-new-client').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const fd = Object.fromEntries(new FormData(e.target));
+    try { await api('/api/create-client', { method: 'POST', body: JSON.stringify(fd) }); renderAdminClients(body); }
+    catch (err) { const m = $('#msg2'); m.innerHTML = `<div class="err">${esc(err.message)}</div>`; }
+  });
+  $$('[data-limit]', body).forEach((b) => b.onclick = async () => {
+    const v = Number($('#lim-' + b.dataset.limit).value);
+    try { await api('/api/set-client-limit', { method: 'POST', body: JSON.stringify({ clientId: Number(b.dataset.limit), limit: v }) }); showOk('Limite definido.'); renderAdminClients(body); }
+    catch (err) { showErr(err.message); }
+  });
+  $$('[data-notapp]', body).forEach((b) => b.onclick = async () => {
+    try { await api('/api/set-client-limit', { method: 'POST', body: JSON.stringify({ clientId: Number(b.dataset.notapp), limit: null, approved: false }) }); renderAdminClients(body); }
+    catch (err) { showErr(err.message); }
+  });
+  $$('[data-del]', body).forEach((b) => b.onclick = async () => {
+    if (!confirm('Excluir este cliente e todo o histórico?')) return;
+    await api('/api/client/' + b.dataset.del, { method: 'DELETE' }); renderAdminClients(body);
+  });
+}
+
+// Cadastro consolidado do cliente: perfil do Agora, registro no Asaas,
+// inadimplência (app + Asaas), pedidos, empréstimos, totais e limite.
+async function openCustomerOverview(cpf) {
+  let ov;
+  try { ov = await api('/api/admin/customers/' + encodeURIComponent(cpf) + '/overview'); }
+  catch (err) { showErr(err.message); return; }
+  const p = ov.profile, d = ov.delinquency, as = ov.asaas, lim = ov.limit;
+  const fmtDate = (iso) => iso ? iso.split('-').reverse().join('/') : '—';
+  const addr = [p.addressStreet ? `${p.addressStreet}, ${p.addressNumber || ''}` : '', p.addressNeighborhood, p.addressCity && p.addressState ? `${p.addressCity}/${p.addressState}` : '', p.addressCep ? 'CEP ' + p.addressCep : ''].filter(Boolean).join(' — ');
+  openModal(`
+  <h2>${esc(p.name)}</h2>
+  <p><span class="badge ${d.delinquent ? 'failed' : 'synced'}">${d.delinquent ? 'Inadimplente' : 'Adimplente'}</span> · CPF ${esc(fmtCPF(p.cpf))} · ${esc(p.email || '')} · ${esc(p.phone || '')}</p>
+  <div id="ov-msg"></div>
+  <h3>Cadastro no Agora</h3>
+  <p class="small">${esc(addr) || 'Endereço não informado.'}</p>
+  <p class="small">Depósito: ${esc(p.bankName || '')} · Ag. ${esc(p.bankAgency || '')} · Conta ${esc(p.bankAccount || '')}${p.bankAccountType ? ' (' + esc(p.bankAccountType) + ')' : ''}${p.pixKey ? ' · Pix ' + esc(p.pixKey) : ''}</p>
+  <p class="small">Comprovante de endereço: ${p.hasProof ? esc(p.proofFileName || 'enviado') : 'não enviado'}</p>
+  <h3>Cadastro no Asaas</h3>
+  ${as.connected
+    ? `<p class="small">Ambiente: ${esc(as.environment)}${as.accountName ? ' · ' + esc(as.accountName) : ''}</p>
+       <p class="small">Cliente Asaas: ${as.customerId ? esc(as.customerId) : 'ainda sem cadastro no Asaas'} · <span class="badge ${as.status === 'synced' ? 'synced' : as.status === 'failed' ? 'failed' : 'pending'}">${as.status === 'synced' ? 'Sincronizado' : as.status === 'failed' ? 'Falhou' : 'Pendente'}</span>${as.syncedAt ? ' · última sincronização: ' + new Date(as.syncedAt).toLocaleString('pt-BR') : ''}${as.errorMessage && as.status !== 'synced' ? ' · ' + esc(as.errorMessage) : ''}</p>
+       <div class="row"><button class="btn sm" id="btn-ov-sync">Sincronizar agora</button></div>`
+    : '<p class="small"><span class="badge failed">Asaas não conectado</span> Conecte o Asaas no topo da aba Asaas para sincronizar este cliente e conferir as cobranças em atraso dele.</p>'}
+  <h3>Inadimplência</h3>
+  <p>${d.delinquent ? `<strong>${d.overdueCount} parcela(s) em atraso no app · ${BRL(d.overdueTotal)}</strong>${d.oldestOverdueDate ? ' · mais antiga: ' + fmtDate(d.oldestOverdueDate) : ''}${d.asaasOverdueCount ? ` · + ${d.asaasOverdueCount} cobrança(s) em atraso no Asaas (${BRL(d.asaasOverdueTotal)})` : ''}` : 'Sem parcelas em atraso no app e sem cobranças em atraso no Asaas.'}</p>
+  ${d.overdueInstallments.length ? `<h3>Parcelas em atraso (app)</h3>${d.overdueInstallments.map((x) => `<p class="small">Empréstimo #${x.loanId} · parcela ${x.installment} · venc. ${fmtDate(x.dueDate)} · restante ${BRL(x.amount)} (de ${BRL(x.fullAmount)}, pago ${BRL(x.paid)})${x.asaasStatus ? ' · Asaas: ' + esc(x.asaasStatus) : ''}</p>`).join('')}` : ''}
+  ${d.asaasOverduePayments.length ? `<h3>Cobranças em atraso (Asaas)</h3>${d.asaasOverduePayments.map((x) => `<p class="small">${esc(x.asaasPaymentId)} · venc. ${fmtDate(x.dueDate)} · ${BRL(x.amount)} · ${esc(x.status)}${x.description ? ' · ' + esc(x.description) : ''}</p>`).join('')}` : ''}
+  ${d.asaasOverdueError ? `<p class="small">Não foi possível conferir as cobranças do Asaas: ${esc(d.asaasOverdueError)}</p>` : ''}
+  ${!d.asaasChecked && as.connected ? '<p class="small">Cobranças do Asaas não conferidas: este cliente ainda não tem cadastro sincronizado no Asaas.</p>' : ''}
+  <h3>Pedidos</h3>
+  ${ov.applications.length === 0 ? '<p class="small">Nenhum pedido.</p>' : ov.applications.map((a) => `<p class="small">Pedido #${a.id} · ${BRL(a.amount)} em ${a.installments}x${a.approvedAmount ? ' · aprovado ' + BRL(a.approvedAmount) + ' em ' + (a.approvedInstallments || a.installments) + 'x' : ''} · ${a.status === 'approved' ? 'Aprovado' : a.status === 'rejected' ? 'Recusado' : 'Aguardando análise'} · ${new Date(a.createdAt).toLocaleDateString('pt-BR')}</p>`).join('')}
+  <h3>Empréstimos</h3>
+  ${ov.loans.length === 0 ? '<p class="small">Nenhum empréstimo.</p>' : ov.loans.map((l) => `<p class="small">Empréstimo #${l.id} · ${BRL(l.amount)} em ${l.installments}x de ${BRL(l.installment_amount)} · pago ${BRL(l.paid)} · restante ${BRL(l.remaining)} · ${l.status === 'paid' ? 'Quitado' : l.status === 'cancelled' ? 'Cancelado' : 'Ativo'}</p>`).join('')}
+  <p><strong>Total emprestado: ${BRL(ov.totals.totalBorrowed)} · total pago: ${BRL(ov.totals.totalPaid)} · ainda deve: ${BRL(ov.totals.totalRemaining)}</strong></p>
+  <h3>Limite de crédito</h3>
+  <p class="small">Limite atual: ${lim && lim.amount ? BRL(lim.amount) : 'não definido'} · análise: ${lim ? (lim.approvedStatus === 'approved' ? 'Aprovado' : lim.approvedStatus === 'not_approved' ? 'Não aprovado' : 'Em análise') : 'Em análise'}</p>
+  <div class="row">
+    <input type="number" min="10" max="500" step="0.01" placeholder="Limite R$ 10–500" id="ov-limit" value="${lim && lim.amount ? lim.amount : ''}" style="width:170px">
+    <select id="ov-approved" style="width:170px">
+      <option value="approved" ${lim && lim.approvedStatus === 'approved' ? 'selected' : ''}>Crédito aprovado</option>
+      <option value="not_approved" ${lim && lim.approvedStatus === 'not_approved' ? 'selected' : ''}>Não aprovado</option>
+      <option value="pending" ${!lim || lim.approvedStatus === 'pending' ? 'selected' : ''}>Em análise</option>
+    </select>
+    <button class="btn sm" id="btn-ov-limit">Salvar limite</button>
+  </div>
+  <div class="row" style="margin-top:12px"><button class="btn ghost" onclick="document.querySelector('#modal').classList.remove('open')">Fechar</button></div>
+  `, true);
+  const bs = $('#btn-ov-sync');
+  if (bs) bs.onclick = async () => {
+    try { await api('/api/sync-asaas-customer', { method: 'POST', body: JSON.stringify({ cpf: ov.cpf }) }); showOk('Cliente sincronizado.'); openCustomerOverview(ov.cpf); }
+    catch (err) { const m = $('#ov-msg'); if (m) m.innerHTML = `<div class="err">${esc(err.message)}</div>`; }
+  };
+  $('#btn-ov-limit').onclick = async () => {
+    const v = Number($('#ov-limit').value);
+    const st = $('#ov-approved').value;
+    const m = $('#ov-msg');
+    if (st === 'approved' && (!v || v < 10 || v > 500)) {
+      if (m) m.innerHTML = '<div class="err">Informe o limite (R$ 10,00 a R$ 500,00) para aprovar o crédito.</div>';
+      return;
+    }
+    try {
+      await api('/api/set-client-limit', { method: 'POST', body: JSON.stringify({ cpf: ov.cpf, limit: st === 'approved' ? v : null, approved: st === 'not_approved' ? false : undefined }) });
+      showOk('Limite atualizado.');
+      openCustomerOverview(ov.cpf);
+    } catch (err) { if (m) m.innerHTML = `<div class="err">${esc(err.message)}</div>`; }
+  };
+}
+
+async function renderAdminAsaas(body) {
+  const s = await api('/api/asaas-settings');
+  const st = s.settings;
+  const transfers = await api('/api/asaas-transfers');
+  const charges = await api('/api/asaas-charges');
+  const customers = await api('/api/asaas-customers');
+  // Filtro vindo da análise de um pedido ("Ver cadastro no Asaas").
+  const filterCpf = state.asaasCustomerCpf || '';
+  const shownCustomers = filterCpf ? customers.customers.filter((c) => c.cpf === filterCpf) : customers.customers;
+  body.innerHTML = `
+  <div class="card"><h2>Asaas</h2>
+    <p class="small">A integração usa a chave de API do Asaas (cabeçalho <code>access_token</code>), nunca o CPF e a senha do Asaas. Comece pelo ambiente de Testes (Sandbox) e só depois mude para Produção.</p>
+    <div id="msg2"></div>
+    <p>Status: ${st.configured ? `<span class="badge synced">Conectado — ${esc(st.environment)}</span> ${esc(st.accountName || '')} · chave ${esc(st.maskedKey || '')} · CPF ${esc(fmtCPF(st.accountCpf))}` : '<span class="badge failed">Não conectado</span>'}</p>
+    <form id="f-asaas">
+      <label>CPF do titular da conta Asaas</label><input name="accountCpf" required value="${esc(st.accountCpf || '')}">
+      <label>Ambiente</label><select name="environment"><option value="sandbox" ${st.environment !== 'production' ? 'selected' : ''}>Testes (Sandbox)</option><option value="production" ${st.environment === 'production' ? 'selected' : ''}>Produção</option></select>
+      <label>Chave de API do Asaas</label><input name="apiKey" required placeholder="Começa com $aact_">
+      <label>Sua senha de administrador do Agora (para autorizar)</label><input name="adminPassword" type="password" required>
+      <div class="row" style="margin-top:12px">
+        <button class="btn" type="submit">Conectar / salvar chave</button>
+        <button class="btn ghost" type="button" id="btn-test-asaas">Testar conexão</button>
+        ${st.configured ? '<button class="btn danger" type="button" id="btn-disc-asaas">Desconectar</button>' : ''}
+      </div>
+    </form>
+  </div>
+  <div class="card"><h3>Envios aos clientes (após aprovação)</h3>
+    <div class="row" style="margin-bottom:8px"><button class="btn sm" id="btn-sync-tr">Sincronizar envios</button></div>
+    ${transfers.transfers.length === 0 ? '<p class="small">Nenhum envio ainda.</p>' : transfers.transfers.slice(0, 20).map((t) => `<p class="small">${esc(t.clientName)} — ${BRL(t.amount)} · ${esc(t.destination)} · ${esc(t.status)}${t.provider_transfer_id ? ' · Asaas ' + esc(t.provider_transfer_id) : ''}${t.error_message ? ' · ' + esc(t.error_message) : ''} ${t.status !== 'done' ? `<button class="btn ghost sm" data-retry-tr="${t.loan_id}">Tentar de novo</button>` : ''}</p>`).join('')}
+  </div>
+  <div class="card"><h3>Cobranças Pix (parcelas)</h3>
+    <div class="row" style="margin-bottom:8px"><button class="btn sm" id="btn-sync-pay">Sincronizar recebimentos</button></div>
+    ${charges.charges.length === 0 ? '<p class="small">Nenhuma cobrança Pix do Asaas ainda.</p>' : charges.charges.slice(0, 20).map((c) => `<p class="small">${esc(c.clientName)} — parcela ${c.installment} · ${BRL(c.amount)} · venc. ${c.due_date} · ${esc(c.provider_status || '')}</p>`).join('')}
+  </div>
+  <div class="card"><h3>Clientes no Asaas</h3>
+    ${filterCpf ? `<p class="small">Mostrando o cadastro de <strong>${esc((shownCustomers[0] && shownCustomers[0].name) || fmtCPF(filterCpf))}</strong>, aberto a partir da análise do pedido. <button class="btn ghost sm" id="btn-clear-asaas-filter">Mostrar todos os clientes</button></p>` : ''}
+    <div class="row" style="margin-bottom:8px"><button class="btn sm" id="btn-sync-all">Sincronizar todos</button></div>
+    ${shownCustomers.length === 0 ? '<p class="small">Nenhum cliente ainda.</p>' : shownCustomers.map((c) => {
+      const d = c.delinquency || {};
+      const delinq = !!d.delinquent;
+      return `<div class="card">
+      <div class="row" style="justify-content:space-between">
+        <div><strong>${esc(c.name)}</strong> · CPF ${esc(fmtCPF(c.cpf))}${c.city ? ' · ' + esc(c.city) + '/' + esc(c.state || '') : ''}</div>
+        <span class="badge ${delinq ? 'failed' : 'synced'}">${delinq ? 'Inadimplente' : 'Adimplente'}</span>
+      </div>
+      <p class="small">Asaas: <span class="badge ${c.status === 'synced' ? 'synced' : c.status === 'failed' ? 'failed' : 'pending'}">${c.status === 'synced' ? 'Sincronizado' : c.status === 'failed' ? 'Falhou' : 'Pendente'}</span> ${c.asaasCustomerId ? '· ' + esc(c.asaasCustomerId) : ''} ${c.errorMessage && c.status !== 'synced' ? '· ' + esc(c.errorMessage) : ''}</p>
+      <p class="small">${delinq ? `${d.overdueCount} parcela(s) em atraso no app · ${BRL(d.overdueTotal)}${d.asaasOverdueCount ? ` · + ${d.asaasOverdueCount} cobrança(s) em atraso no Asaas (${BRL(d.asaasOverdueTotal)})` : ''}${d.oldestOverdueDate ? ' · mais antiga: ' + d.oldestOverdueDate.split('-').reverse().join('/') : ''}` : 'Sem parcelas em atraso.'}</p>
+      <div class="row"><button class="btn sm" data-overview-cpf="${c.cpf}">Ver cadastro completo</button><button class="btn ghost sm" data-sync-cust="${c.cpf}">Sincronizar</button></div>
+    </div>`;
+    }).join('')}
+  </div>`;
+  $('#f-asaas').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const fd = Object.fromEntries(new FormData(e.target));
+    try { await api('/api/asaas-settings', { method: 'POST', body: JSON.stringify(fd) }); showOk('Asaas conectado.'); renderAdmin($('#app')); }
+    catch (err) { const m = $('#msg2'); m.innerHTML = `<div class="err">${esc(err.message)}</div>`; }
+  });
+  const bt = $('#btn-test-asaas');
+  if (bt) bt.onclick = async () => { try { await api('/api/test-asaas', { method: 'POST', body: '{}' }); showOk('Conexão com o Asaas válida.'); } catch (err) { showErr(err.message); } };
+  const bd = $('#btn-disc-asaas');
+  if (bd) bd.onclick = async () => {
+    const pw = prompt('Digite sua senha de administrador do Agora para desconectar o Asaas:');
+    if (!pw) return;
+    try { await api('/api/disconnect-asaas', { method: 'POST', body: JSON.stringify({ adminPassword: pw }) }); showOk('Asaas desconectado.'); renderAdmin($('#app')); }
+    catch (err) { showErr(err.message); }
+  };
+  $('#btn-sync-tr').onclick = async () => { const r = await api('/api/sync-asaas-transfers', { method: 'POST', body: '{}' }); showOk(`Envios conferidos: ${r.checked}, concluídos: ${r.done}.`); };
+  $('#btn-sync-pay').onclick = async () => { const r = await api('/api/sync-asaas-payments', { method: 'POST', body: '{}' }); showOk(`Cobranças conferidas, baixas feitas: ${r.done}.`); };
+  $('#btn-sync-all').onclick = async () => { const r = await api('/api/sync-all-asaas-customers', { method: 'POST', body: '{}' }); showOk(`Clientes sincronizados: ${r.done}, falhas: ${r.failed}.`); renderAdmin($('#app')); };
+  $$('[data-retry-tr]').forEach((b) => b.onclick = async () => {
+    try { await api('/api/send-transfer', { method: 'POST', body: JSON.stringify({ loanId: Number(b.dataset.retryTr) }) }); showOk('Envio tentado de novo.'); renderAdmin($('#app')); }
+    catch (err) { showErr(err.message); }
+  });
+  $$('[data-sync-cust]').forEach((b) => b.onclick = async () => {
+    try { await api('/api/sync-asaas-customer', { method: 'POST', body: JSON.stringify({ cpf: b.dataset.syncCust }) }); showOk('Cliente sincronizado.'); renderAdmin($('#app')); }
+    catch (err) { showErr(err.message); }
+  });
+  $$('[data-overview-cpf]').forEach((b) => b.onclick = () => openCustomerOverview(b.dataset.overviewCpf));
+  const bcf = $('#btn-clear-asaas-filter');
+  if (bcf) bcf.onclick = () => { state.asaasCustomerCpf = ''; renderAdmin($('#app')); };
+  // Chegou da análise de um pedido: abre direto o cadastro completo do cliente.
+  if (filterCpf && shownCustomers.length) openCustomerOverview(filterCpf);
+}
+
+function renderAdminAccount(body) {
+  body.innerHTML = `
+  <div class="card"><h2>Minha conta (administrador)</h2><div id="msg2"></div>
+    <form id="f-admin-acc">
+      <label>Nome</label><input name="name" value="${esc(state.name)}">
+      <label>Senha atual (só para trocar a senha)</label><input name="currentPassword" type="password">
+      <label>Nova senha</label><input name="newPassword" type="password" minlength="6">
+      <div style="margin-top:14px"><button class="btn" type="submit">Salvar alterações</button></div>
+    </form>
+  </div>`;
+  $('#f-admin-acc').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const fd = Object.fromEntries(new FormData(e.target));
+    try { await api('/api/update-admin-account', { method: 'POST', body: JSON.stringify(fd) }); showOk('Conta atualizada.'); }
+    catch (err) { const m = $('#msg2'); m.innerHTML = `<div class="err">${esc(err.message)}</div>`; }
+  });
+}
+
+boot();
+</script>
+</body>
+</html>

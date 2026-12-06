@@ -122,6 +122,39 @@ async function api(path, opts) {
   return data;
 }
 function saveToken(t) { state.token = t || ''; if (t) localStorage.setItem('ae_token', t); else localStorage.removeItem('ae_token'); }
+// Baixa um arquivo da API com o token de sessão e devolve uma URL de blob
+// para exibir. É necessário porque <img src>, <iframe src> e window.open()
+// NÃO enviam o cabeçalho Authorization (o token vive no localStorage):
+// antes, o navegador pedia o documento sem o token, o servidor respondia
+// 401 e a imagem/iframe ficava quebrada — o administrador não conseguia
+// visualizar comprovante nem documento de identificação.
+// As URLs de blob são do mesmo site e valem até fechar a página.
+async function authFileURL(path) {
+  const res = await fetch(path, { headers: { ...(state.token ? { Authorization: 'Bearer ' + state.token } : {}) } });
+  if (!res.ok) {
+    let msg = 'Não foi possível carregar o arquivo.';
+    try { const d = await res.json(); if (d && d.error) msg = d.error; } catch {}
+    throw new Error(msg);
+  }
+  const blob = await res.blob();
+  const cd = res.headers.get('content-disposition') || '';
+  const m = cd.match(/filename="([^"]+)"/);
+  return { url: URL.createObjectURL(blob), type: blob.type || '', name: m ? m[1] : 'arquivo' };
+}
+// Exibe um documento (imagem ou PDF) dentro de um elemento, carregando com
+// o token. Usado na análise do pedido, na ficha do cliente e em Meus dados.
+async function viewDocument(path, containerId, title) {
+  const box = document.getElementById(containerId);
+  if (!box) return;
+  box.innerHTML = '<p class="small">Carregando documento…</p>';
+  try {
+    const f = await authFileURL(path);
+    const isPdf = (f.type || '').includes('pdf') || (f.name || '').toLowerCase().endsWith('.pdf');
+    box.innerHTML = `${isPdf ? `<iframe class="proof-viewer" src="${f.url}"></iframe>` : `<img class="proof-viewer" src="${f.url}" alt="${esc(title || 'Documento')}">`}<div class="row" style="margin-top:8px"><button class="btn ghost sm" onclick="window.open('${f.url}','_blank')">Abrir em tela cheia</button></div>`;
+  } catch (err) {
+    box.innerHTML = `<p class="err">${esc(err.message)}</p>`;
+  }
+}
 function openModal(html, full) { $('#modal-box').innerHTML = html; $('#modal-box').classList.toggle('full', !!full); $('#modal').classList.add('open'); }
 function closeModal() { $('#modal').classList.remove('open'); }
 $('#modal').addEventListener('click', (e) => { if (e.target.id === 'modal') closeModal(); });
@@ -419,17 +452,17 @@ function renderClientTrack(body) {
     const pRequested = installmentOf(a.amount, a.installments);
     return `<div class="card" style="border:2px solid #2e7d32;background:#f1f8f1">
     <h2>⚠ Seu pedido foi aprovado por ${BRL(approved)} (você pediu ${BRL(a.amount)})</h2>
-    <p>Escolha o valor que você quer receber no pedido #${a.id}:</p>
+    <p>O administrador fez uma contraproposta no pedido #${a.id}. Você pode aceitar o valor aprovado ou recusar a contraproposta:</p>
     <p class="small">Valor aprovado: ${BRL(approved)} em ${approvedN}x de ${BRL(pApproved)} — total ${BRL(pApproved * approvedN)}</p>
     <p class="small">Valor pedido: ${BRL(a.amount)} em ${a.installments}x de ${BRL(pRequested)} — total ${BRL(pRequested * a.installments)}</p>
-    <label>Quantidade de parcelas para o valor que você escolher</label>
+    <label>Quantidade de parcelas (vale se você aceitar o valor aprovado)</label>
     <select data-accept-installments="${a.id}">${APPROVAL_INSTALLMENTS.map((n) => `<option value="${n}" ${n === approvedN ? 'selected' : ''}>${n} parcelas</option>`).join('')}</select>
     <p class="small" id="accept-sim-${a.id}"></p>
     <div class="row">
       <button class="btn" data-accept="${a.id}:approved">Aceitar ${BRL(approved)} (valor aprovado)</button>
-      <button class="btn ghost" data-accept="${a.id}:requested">Manter ${BRL(a.amount)} (valor pedido)</button>
+      <button class="btn danger" data-accept="${a.id}:declined">Recusar a contraproposta</button>
     </div>
-    <p class="small">O empréstimo só é criado e o valor só é enviado depois da sua escolha.</p>
+    <p class="small">Se você aceitar, o empréstimo é criado com o valor aprovado e o valor é enviado. Se recusar, o pedido é cancelado e nenhum valor é enviado.</p>
   </div>`;
   }).join('')}
   <div class="card"><h2>Minhas solicitações</h2>
@@ -439,14 +472,16 @@ function renderClientTrack(body) {
         <div><strong>Pedido #${a.id}</strong> — solicitado ${BRL(a.amount)} em ${a.installments}x</div>
         <span class="badge ${a.status === 'approved' ? 'synced' : a.status === 'rejected' ? 'failed' : 'pending'}">${a.status === 'approved' ? 'Aprovado' : a.status === 'rejected' ? 'Recusado' : a.status === 'awaiting_acceptance' ? 'Aguardando seu aceite' : 'Em análise'}</span>
       </div>
-      ${a.status === 'awaiting_acceptance' ? `<p><strong>Aprovado por ${BRL(a.proposedAmount || a.approvedAmount)}</strong> — escolha o valor que você quer receber no cartão acima.</p>` : ''}
-      ${a.status === 'approved' && a.acceptanceChoice ? `<p>Você escolheu receber <strong>${BRL(a.approvedAmount)}</strong> em ${a.approvedInstallments || a.installments}x (${a.acceptanceChoice === 'approved' ? 'valor aprovado' : 'valor pedido'})</p>` : ''}
+      ${a.status === 'awaiting_acceptance' ? `<p><strong>Aprovado por ${BRL(a.proposedAmount || a.approvedAmount)}</strong> — aceite o valor aprovado ou recuse a contraproposta no cartão acima.</p>` : ''}
+      ${a.status === 'approved' && a.acceptanceChoice ? `<p>Você escolheu receber <strong>${BRL(a.approvedAmount)}</strong> em ${a.approvedInstallments || a.installments}x (${a.acceptanceChoice === 'approved' ? 'aceitou o valor aprovado' : 'manteve o valor pedido'})</p>` : ''}
+      ${a.status === 'rejected' && a.acceptanceChoice === 'declined' ? `<p><strong>Você recusou a contraproposta</strong> — o pedido foi cancelado e nenhum valor foi enviado.</p>` : ''}
       ${a.status === 'approved' && a.approvedAmount !== null && a.approvedAmount !== undefined && a.approvedAmount !== a.amount
         ? `<p>Valor solicitado: <strong>${BRL(a.amount)}</strong> em ${a.installments}x · Valor aprovado: <strong>${BRL(a.approvedAmount)}</strong> em ${a.approvedInstallments || a.installments}x</p>`
         : a.status === 'approved' ? `<p>Valor aprovado: <strong>${BRL(a.approvedAmount ?? a.amount)}</strong> em ${a.approvedInstallments || a.installments}x</p>` : ''}
       <p class="small">Parcela de ${BRL(a.installmentAmount)} · total ${BRL(a.totalToPay)} · enviado em ${new Date(a.createdAt).toLocaleString('pt-BR')}</p>
     </div>`).join('')}
   </div>
+  <div class="card"><h2>Minhas devoluções</h2><div id="track-refunds-list"><p class="small">Carregando…</p></div></div>
   <div class="card"><h2>Meus empréstimos</h2>
   ${loans.length === 0 ? '<p class="small">Nenhum empréstimo ainda.</p>' : loans.map((l) => `
     <div class="card">
@@ -458,8 +493,8 @@ function renderClientTrack(body) {
       <table><tr><th>Parcela</th><th>Vencimento</th><th>Valor</th><th>Status</th><th></th></tr>
       ${l.installmentsDetail.map((x) => `<tr>
         <td>${x.installment}</td><td>${x.dueDate.split('-').reverse().join('/')}</td><td>${BRL(x.amount)}</td>
-        <td>${x.status === 'paid' ? 'Paga' : x.status === 'overdue' ? 'Atrasada' : 'A vencer'}</td>
-        <td>${x.status === 'paid' ? '' : `<button class="btn sm" data-pay="${l.id}:${x.installment}">Pagar via Pix</button>`}</td>
+        <td>${x.status === 'paid' ? 'Paga' : x.status === 'refunded' ? 'Estornada' : x.status === 'overdue' ? 'Atrasada' : 'A vencer'}</td>
+        <td>${x.status === 'paid' || x.status === 'refunded' ? '' : `<button class="btn sm" data-pay="${l.id}:${x.installment}">Pagar via Pix</button>`}</td>
       </tr>`).join('')}
       </table>
     </div>`).join('')}
@@ -472,9 +507,8 @@ function renderClientTrack(body) {
     const update = () => {
       const n = Number(sel.value);
       const pA = installmentOf(approved, n);
-      const pR = installmentOf(a.amount, n);
       const el = document.getElementById('accept-sim-' + appId);
-      if (el) el.textContent = `Com ${n} parcelas: valor aprovado ${BRL(approved)} em ${n}x de ${BRL(pA)} (total ${BRL(pA * n)}) · valor pedido ${BRL(a.amount)} em ${n}x de ${BRL(pR)} (total ${BRL(pR * n)})`;
+      if (el) el.textContent = `Com ${n} parcelas: valor aprovado ${BRL(approved)} em ${n}x de ${BRL(pA)} (total ${BRL(pA * n)})`;
     };
     sel.onchange = update; update();
   });
@@ -482,10 +516,11 @@ function renderClientTrack(body) {
     const [appId, choice] = b.dataset.accept.split(':');
     const sel = document.querySelector(`[data-accept-installments="${appId}"]`);
     const installments = sel ? Number(sel.value) : undefined;
-    if (!confirm(choice === 'approved' ? 'Confirmar que você quer receber o valor aprovado?' : 'Confirmar que você quer manter o valor pedido?')) return;
+    if (!confirm(choice === 'approved' ? 'Confirmar que você quer receber o valor aprovado?' : 'Recusar a contraproposta? O pedido será cancelado e nenhum valor será enviado.')) return;
     try {
       const r = await api(`/api/client/applications/${appId}/respond-acceptance`, { method: 'POST', body: JSON.stringify({ choice, installments }) });
-      showOk(`Você escolheu receber ${BRL(r.chosenAmount)} em ${r.chosenInstallments}x. Empréstimo #${r.loanId} criado.`);
+      if (r.status === 'rejected') showOk('Você recusou a contraproposta. O pedido foi cancelado e nenhum valor será enviado.');
+      else showOk(`Você escolheu receber ${BRL(r.chosenAmount)} em ${r.chosenInstallments}x. Empréstimo #${r.loanId} criado.`);
       myData = await api('/api/my-account');
       state.pendingAcceptance = (await api('/api/client/notifications')).notifications || [];
       renderClient($('#app'));
@@ -503,6 +538,13 @@ function renderClientTrack(body) {
         <p class="small">Depois do pagamento, a baixa acontece pela sincronização do Asaas ou pelo registro do administrador.</p>`);
     } catch (err) { showErr(err.message); }
   });
+  // Pedidos de devolução do cliente (estado: pendente, estornado, recusado ou erro).
+  api('/api/support/refunds').then((rr) => {
+    const el = $('#track-refunds-list'); if (!el) return;
+    const list = rr.refunds || [];
+    el.innerHTML = list.length === 0 ? '<p class="small">Nenhum pedido de devolução.</p>' : list.map((x) => `
+      <p><strong>Devolução #${x.id}</strong> — parcela ${x.installment} do empréstimo #${x.loanId} · ${BRL(x.amount)} · <strong>${x.status === 'refunded' ? 'Estornado' : x.status === 'rejected' ? 'Recusado pelo administrador' : x.status === 'failed' ? 'Erro no estorno' : 'Pendente — aguardando o administrador'}</strong>${x.status === 'failed' && x.errorMessage ? ` · ${esc(x.errorMessage)}` : ''}</p>`).join('');
+  }).catch(() => { const el = $('#track-refunds-list'); if (el) el.innerHTML = '<p class="small">Não foi possível carregar as devoluções.</p>'; });
 }
 
 async function renderClientSupport(body) {
@@ -510,12 +552,106 @@ async function renderClientSupport(body) {
   <div class="card"><h2>Atendimento ao cliente</h2>
     <p class="small">Atendimento automático: escolha um assunto ou escreva sua dúvida. As respostas usam as regras do Agora Empréstimos e sua conversa fica salva aqui.</p>
     <div id="chat-box" style="border:1px solid var(--border);border-radius:8px;padding:10px;max-height:360px;overflow:auto;background:#fbfdfc"></div>
+    <div id="chat-action" style="margin-top:10px"></div>
     <div class="row" id="chat-topics" style="margin-top:10px"></div>
     <form id="f-chat" class="row" style="margin-top:10px">
       <input id="chat-input" placeholder="Escreva sua dúvida…" style="flex:1" maxlength="500">
       <button class="btn" type="submit">Enviar</button>
     </form>
-  </div>`;
+  </div>
+  <div class="card"><h2>Minhas devoluções</h2><div id="refunds-list"><p class="small">Carregando…</p></div></div>`;
+  const drawAction = () => {
+    const el = $('#chat-action');
+    if (!el) return;
+    const act = state.supportAction;
+    if (!act) { el.innerHTML = ''; return; }
+    if (act.type === 'cancel-loan') {
+      el.innerHTML = `<div class="card" style="border:2px solid #b00020;background:#fff5f5"><h3>Cancelar empréstimo</h3>
+      ${act.loans.length === 0 ? '<p class="small">Você não tem empréstimos ativos para cancelar.</p>' : `<p class="small">Escolha o empréstimo ativo que você quer cancelar. O cancelamento para as cobranças futuras — inclusive as cobranças Pix pendentes no Asaas — e o administrador é avisado na hora.</p>` + act.loans.map((l) => `
+        <div class="row" style="justify-content:space-between"><div><strong>Empréstimo #${l.id}</strong> — ${BRL(l.amount)} em ${l.installments}x de ${BRL(l.installmentAmount)} · pago ${BRL(l.paid)} · restante ${BRL(l.remaining)}</div>
+        <button class="btn danger sm" data-chat-cancel="${l.id}">Cancelar empréstimo</button></div>`).join('')}
+      </div>`;
+      $$('[data-chat-cancel]', el).forEach((b) => b.onclick = async () => {
+        if (!confirm('Cancelar este empréstimo? As cobranças futuras param e o registro fica no histórico.')) return;
+        try {
+          const r = await api('/api/support/cancel-loan', { method: 'POST', body: JSON.stringify({ loanId: Number(b.dataset.chatCancel) }) });
+          state.supportAction = null; drawAction();
+          const chat = await api('/api/support/chat'); state.chatMessages = chat.messages; draw();
+          showOk(`Empréstimo #${r.loanId} cancelado.${r.asaasFailures && r.asaasFailures.length ? ' Atenção: ' + r.asaasFailures.length + ' cobrança(s) no Asaas não pôde(ram) ser cancelada(s) — o administrador foi avisado.' : ''}`);
+          loadRefunds();
+        } catch (err) { showErr(err.message); }
+      });
+    } else if (act.type === 'refund') {
+      el.innerHTML = `<div class="card" style="border:2px solid #2e7d32;background:#f1f8f1"><h3>Devolução de valores / estorno</h3>
+      ${act.paidInstallments.length === 0 ? '<p class="small">Você não tem parcelas pagas para pedir devolução.</p>' : `<p class="small">Escolha a parcela paga e informe o motivo. O pedido fica pendente para o administrador analisar — nada é estornado sozinho.</p>` + act.paidInstallments.map((p) => `
+        <div class="card">
+          <div><strong>Parcela ${p.installment} do empréstimo #${p.loanId}</strong> — ${BRL(p.amount)} · vencimento ${p.dueDate.split('-').reverse().join('/')}</div>
+          ${p.hasPendingRefund ? '<p class="small"><strong>Pedido de devolução já pendente para esta parcela.</strong></p>' : `
+          <div class="row" style="margin-top:8px"><input id="refund-reason-${p.loanId}-${p.installment}" placeholder="Motivo da devolução (opcional)" style="flex:1" maxlength="300">
+          <button class="btn sm" data-chat-refund="${p.loanId}:${p.installment}">Pedir devolução</button></div>`}
+        </div>`).join('')}
+      </div>`;
+      $$('[data-chat-refund]', el).forEach((b) => b.onclick = async () => {
+        const [loanId, inst] = b.dataset.chatRefund.split(':');
+        const reasonEl = document.getElementById(`refund-reason-${loanId}-${inst}`);
+        try {
+          const r = await api('/api/support/refund-request', { method: 'POST', body: JSON.stringify({ loanId: Number(loanId), installment: Number(inst), reason: reasonEl ? reasonEl.value : '' }) });
+          state.supportAction = null; drawAction();
+          const chat = await api('/api/support/chat'); state.chatMessages = chat.messages; draw();
+          showOk(`Pedido de devolução #${r.id} registrado (${BRL(r.amount)}). Aguardando análise do administrador.`);
+          loadRefunds();
+        } catch (err) { showErr(err.message); }
+      });
+    } else if (act.type === 'order') {
+      if (!act.profileComplete) {
+        el.innerHTML = `<div class="card" style="border:2px solid #b26a00;background:#fff8e1"><h3>Fazer um pedido</h3>
+        <p class="small">Para pedir pelo chat, complete seus dados primeiro: falta ${esc(act.missing.join(', '))}. Vá em “Meus dados”.</p></div>`;
+      } else {
+        el.innerHTML = `<div class="card" style="border:2px solid #2e7d32;background:#f1f8f1"><h3>Fazer um pedido</h3>
+        <p class="small">O pedido usa os dados, o comprovante e a chave Pix já salvos no seu cadastro. O administrador é avisado e faz a análise.</p>
+        <div class="grid2">
+          <div><label>Valor (R$ 10 a R$ 500)</label><input id="chat-order-amount" type="number" min="10" max="500" step="0.01" value="100"></div>
+          <div><label>Parcelas</label><select id="chat-order-installments">${APPROVAL_INSTALLMENTS.map((n) => `<option value="${n}" ${n === 5 ? 'selected' : ''}>${n} parcelas</option>`).join('')}</select></div>
+        </div>
+        <p id="chat-order-sim" style="font-weight:700"></p>
+        <button class="btn" id="btn-chat-order">Enviar pedido</button></div>`;
+        const sim = () => {
+          const a = Number($('#chat-order-amount').value) || 0;
+          const n = Number($('#chat-order-installments').value) || 5;
+          const el2 = $('#chat-order-sim');
+          if (a >= 10 && a <= 500) { const p = installmentOf(a, n); el2.textContent = `Prévia: ${n}x de ${BRL(p)} — total ${BRL(p * n)} (7% sobre o valor total em cada parcela)`; }
+          else el2.textContent = 'O valor vai de R$ 10,00 a R$ 500,00.';
+        };
+        $('#chat-order-amount').addEventListener('input', sim); $('#chat-order-installments').addEventListener('change', sim); sim();
+        $('#btn-chat-order').onclick = async () => {
+          try {
+            const r = await api('/api/support/order', { method: 'POST', body: JSON.stringify({ amount: Number($('#chat-order-amount').value), installments: Number($('#chat-order-installments').value) }) });
+            state.supportAction = null; drawAction();
+            const chat = await api('/api/support/chat'); state.chatMessages = chat.messages; draw();
+            showOk(`Pedido #${r.id} criado pelo chat! Parcela de ${BRL(r.installmentAmount)}, total ${BRL(r.totalToPay)}.`);
+            myData = await api('/api/my-account');
+          } catch (err) { showErr(err.message); }
+        };
+      }
+    }
+  };
+  const loadRefunds = async () => {
+    const el = $('#refunds-list');
+    if (!el) return;
+    try {
+      const rr = await api('/api/support/refunds');
+      const list = rr.refunds || [];
+      el.innerHTML = list.length === 0 ? '<p class="small">Nenhum pedido de devolução.</p>' : list.map((x) => `
+        <div class="card"><div class="row" style="justify-content:space-between">
+          <div><strong>Devolução #${x.id}</strong> — parcela ${x.installment} do empréstimo #${x.loanId} · <strong>${BRL(x.amount)}</strong></div>
+          <span class="badge ${x.status === 'refunded' ? 'synced' : x.status === 'rejected' ? 'failed' : x.status === 'failed' ? 'failed' : 'pending'}">${x.status === 'refunded' ? 'Estornado' : x.status === 'rejected' ? 'Recusado' : x.status === 'failed' ? 'Erro no estorno' : 'Pendente'}</span>
+        </div>
+        ${x.reason ? `<p class="small">Motivo: ${esc(x.reason)}</p>` : ''}
+        <p class="small">Pedido em ${new Date(x.requestedAt).toLocaleString('pt-BR')}${x.reviewedAt ? ` · analisado em ${new Date(x.reviewedAt).toLocaleString('pt-BR')}` : ''}</p>
+        ${x.status === 'failed' && x.errorMessage ? `<p class="small" style="color:#b00020"><strong>Erro:</strong> ${esc(x.errorMessage)}</p>` : ''}
+        </div>`).join('');
+    } catch { el.innerHTML = '<p class="small">Não foi possível carregar as devoluções.</p>'; }
+  };
   const draw = () => {
     const box = $('#chat-box');
     const msgs = state.chatMessages || [];
@@ -527,7 +663,7 @@ async function renderClientSupport(body) {
     $$('#chat-topics [data-topic]').forEach((b) => b.onclick = async () => {
       try {
         const r = await api('/api/support/message', { method: 'POST', body: JSON.stringify({ topic: b.dataset.topic }) });
-        state.chatMessages = r.messages; draw();
+        state.chatMessages = r.messages; state.supportAction = r.action || null; draw(); drawAction();
       } catch (err) { showErr(err.message); }
     });
   };
@@ -535,7 +671,7 @@ async function renderClientSupport(body) {
     const r = await api('/api/support/chat');
     state.chatMessages = r.messages; state.supportTopics = r.topics;
   } catch (err) { state.chatMessages = []; state.supportTopics = []; }
-  draw();
+  draw(); drawAction(); loadRefunds();
   $('#f-chat').addEventListener('submit', async (e) => {
     e.preventDefault();
     const input = $('#chat-input');
@@ -544,7 +680,7 @@ async function renderClientSupport(body) {
     input.value = '';
     try {
       const r = await api('/api/support/message', { method: 'POST', body: JSON.stringify({ message: text }) });
-      state.chatMessages = r.messages; draw();
+      state.chatMessages = r.messages; state.supportAction = r.action || null; draw(); drawAction();
     } catch (err) { showErr(err.message); }
   });
 }
@@ -581,9 +717,20 @@ function renderClientProfile(body) {
     catch (err) { showErr(err.message); }
   };
   const vp = $('#btn-view-proof');
-  if (vp) vp.onclick = () => openModal(`<h3>Comprovante salvo</h3>${(p.proofFileName || '').toLowerCase().endsWith('.pdf') ? `<iframe class="proof-viewer" src="/api/my-proof"></iframe>` : `<img class="proof-viewer" src="/api/my-proof" alt="Comprovante">`}<div class="row" style="margin-top:10px"><button class="btn" onclick="window.open('/api/my-proof','_blank')">Abrir em tela cheia</button><button class="btn ghost" onclick="document.querySelector('#modal').classList.remove('open')">Fechar</button></div>`, true);
+  if (vp) vp.onclick = async () => {
+    try {
+      const f = await authFileURL('/api/my-proof');
+      const isPdf = (f.type || '').includes('pdf') || (p.proofFileName || '').toLowerCase().endsWith('.pdf');
+      openModal(`<h3>Comprovante salvo</h3>${isPdf ? `<iframe class="proof-viewer" src="${f.url}"></iframe>` : `<img class="proof-viewer" src="${f.url}" alt="Comprovante">`}<div class="row" style="margin-top:10px"><button class="btn" onclick="window.open('${f.url}','_blank')">Abrir em tela cheia</button><button class="btn ghost" onclick="document.querySelector('#modal').classList.remove('open')">Fechar</button></div>`, true);
+    } catch (err) { showErr(err.message); }
+  };
   const vid = $('#btn-view-id-document');
-  if (vid) vid.onclick = () => openModal(`<h3>Documento de identificação salvo</h3><img class="proof-viewer" src="/api/my-id-document" alt="Documento de identificação"><div class="row" style="margin-top:10px"><button class="btn" onclick="window.open('/api/my-id-document','_blank')">Abrir em tela cheia</button><button class="btn ghost" onclick="document.querySelector('#modal').classList.remove('open')">Fechar</button></div>`, true);
+  if (vid) vid.onclick = async () => {
+    try {
+      const f = await authFileURL('/api/my-id-document');
+      openModal(`<h3>Documento de identificação salvo</h3><img class="proof-viewer" src="${f.url}" alt="Documento de identificação"><div class="row" style="margin-top:10px"><button class="btn" onclick="window.open('${f.url}','_blank')">Abrir em tela cheia</button><button class="btn ghost" onclick="document.querySelector('#modal').classList.remove('open')">Fechar</button></div>`, true);
+    } catch (err) { showErr(err.message); }
+  };
   $('#f-prof').addEventListener('submit', async (e) => {
     e.preventDefault();
     const fd = Object.fromEntries(new FormData(e.target));
@@ -625,7 +772,7 @@ async function renderAdmin(app) {
   app.innerHTML = `
   <div id="msg"></div>
   <h1>Painel do administrador</h1>
-  <div class="tabs">${tabs.map(([k, l]) => `<button data-t="${k}" class="${state.adminTab === k ? 'active' : ''}">${l}${k === 'pedidos' && state.summary ? ` <span class="badge">${state.summary.pending}</span>` : ''}</button>`).join('')}</div>
+  <div class="tabs">${tabs.map(([k, l]) => `<button data-t="${k}" class="${state.adminTab === k ? 'active' : ''}">${l}${k === 'pedidos' && state.summary ? ` <span class="badge" id="tab-badge-pedidos">${state.summary.unseenPending ? `⚠ ${state.summary.unseenPending} novo(s)` : state.summary.pending}</span>` : ''}${k === 'atendimento' && state.summary ? ` <span class="badge" id="tab-badge-atendimento" style="${state.summary.pendingRefunds ? '' : 'display:none'}">⚠ ${state.summary.pendingRefunds} devolução(ões)</span>` : ''}</button>`).join('')}</div>
   <div id="admin-body"></div>`;
   $$('.tabs button', app).forEach((b) => b.onclick = () => { state.adminTab = b.dataset.t; clearInterval(adminTimer); renderAdmin(app); });
   const body = $('#admin-body');
@@ -649,13 +796,17 @@ function renderAdminHoje(body) {
     <div class="card"><div class="small">Total em aberto</div><div class="v">${BRL(s.open || 0)}</div></div>
     <div class="card"><div class="small">Em atraso</div><div class="v">${BRL(s.overdue || 0)}</div></div>
   </div>
-  ${s.pending ? `<div class="card"><strong>${s.pending} pedido(s) aguardando análise.</strong> <button class="btn sm" id="go-pedidos">Ver Pedidos</button></div>` : ''}
+  ${s.unseenPending ? `<div class="card" style="border:2px solid #b26a00;background:#fff8e1"><strong>⚠ ${s.unseenPending} pedido(s) novo(s) não visto(s)${s.unseenChatOrders ? ` — ${s.unseenChatOrders} feito(s) pelo chat` : ''}.</strong> <button class="btn sm" id="go-pedidos">Ver Pedidos</button></div>` : ''}
+  ${s.pendingRefunds ? `<div class="card" style="border:2px solid #b26a00;background:#fff8e1"><strong>⚠ ${s.pendingRefunds} pedido(s) de devolução aguardando análise.</strong> <button class="btn sm" id="go-refunds">Ver devoluções</button></div>` : ''}
+  ${s.pending && !s.unseenPending ? `<div class="card"><strong>${s.pending} pedido(s) aguardando análise.</strong> <button class="btn sm" id="go-pedidos">Ver Pedidos</button></div>` : ''}
   <div class="card"><h2>Empréstimos ativos</h2>
   ${(s.loans || []).length === 0 ? '<p class="small">Nenhum empréstimo ativo.</p>' : (s.loans || []).map((l) => `
     <p><strong>${esc(l.client_name)}</strong> — ${BRL(l.amount)} em ${l.installments}x de ${BRL(l.installment_amount)} · restante ${BRL(l.remaining)} ${l.overdue > 0 ? `· <span class="badge failed">atraso ${BRL(l.overdue)}</span>` : ''}</p>`).join('')}
   </div>`;
   const g = $('#go-pedidos');
   if (g) g.onclick = () => { state.adminTab = 'pedidos'; renderAdmin($('#app')); };
+  const gr = $('#go-refunds');
+  if (gr) gr.onclick = () => { state.adminTab = 'atendimento'; renderAdmin($('#app')); };
 }
 
 async function loadApps() {
@@ -663,7 +814,16 @@ async function loadApps() {
   const now = new Date();
   r.applications.forEach((a) => { if (!state.seenAppIds.has(a.id)) state.seenAppIds.add(a.id); });
   state.apps = r.applications;
+  state.appsMeta = { unseenPending: r.unseenPending || 0, unseenChatOrders: r.unseenChatOrders || 0, pendingRefunds: r.pendingRefunds || 0 };
   state.lastAppsAt = now;
+  // Atualiza os selos das abas ao vivo (a lista de Pedidos atualiza a cada 4s).
+  const bp = document.getElementById('tab-badge-pedidos');
+  if (bp) bp.textContent = r.unseenPending ? `⚠ ${r.unseenPending} novo(s)` : `${r.applications.filter((a) => a.status === 'pending').length}`;
+  const ba = document.getElementById('tab-badge-atendimento');
+  if (ba) {
+    ba.textContent = r.pendingRefunds ? `⚠ ${r.pendingRefunds} devolução(ões)` : '';
+    ba.style.display = r.pendingRefunds ? '' : 'none';
+  }
   return r.applications;
 }
 
@@ -674,22 +834,26 @@ async function renderAdminPedidos(body) {
       <h2>Pedidos <span class="badge live">Ao vivo</span></h2>
       <div class="row"><span class="small" id="apps-updated"></span><button class="btn ghost sm" id="btn-refresh-apps">Atualizar agora</button></div>
     </div>
+    <div id="apps-alerts"></div>
     <div id="apps-list"><p class="small">Carregando pedidos…</p></div>
   </div>`;
   const draw = () => {
     const pending = state.apps.filter((a) => a.status === 'pending');
+    const meta = state.appsMeta || {};
     $('#apps-updated').textContent = state.lastAppsAt ? `Última atualização: ${state.lastAppsAt.toLocaleTimeString('pt-BR')}` : '';
+    $('#apps-alerts').innerHTML = meta.unseenPending ? `<p><strong>⚠ ${meta.unseenPending} pedido(s) novo(s) não visto(s)${meta.unseenChatOrders ? ` — ${meta.unseenChatOrders} feito(s) pelo chat` : ''}.</strong> Abra o pedido para marcar como visto.</p>` : '';
     $('#apps-list').innerHTML = state.apps.length === 0 ? '<p class="small">Nenhum pedido ainda.</p>' : state.apps.map((a) => {
       const isNew = a.status === 'pending' && (Date.now() - new Date(a.createdAt).getTime()) < 60000;
       return `<div class="card">
       <div class="row" style="justify-content:space-between">
-        <div><strong>Pedido #${a.id}</strong> — ${esc(a.full_name)} ${isNew ? '<span class="badge new">NOVO</span>' : ''}</div>
+        <div><strong>Pedido #${a.id}</strong> — ${esc(a.full_name)} ${isNew ? '<span class="badge new">NOVO</span>' : ''} ${a.source === 'chat' ? '<span class="badge new">Pelo chat</span>' : ''} ${a.status === 'pending' && !a.seenByAdmin ? '<span class="badge">Não visto</span>' : ''}</div>
         <span class="badge ${a.status === 'approved' ? 'synced' : a.status === 'rejected' ? 'failed' : 'pending'}">${a.status === 'approved' ? 'Aprovado' : a.status === 'rejected' ? 'Recusado' : a.status === 'awaiting_acceptance' ? 'Aguardando aceite' : 'Aguardando análise'}</span>
       </div>
       <p><strong>${BRL(a.amount)}</strong> em ${a.installments}x de ${BRL(a.installmentAmount)} · total ${BRL(a.totalToPay)}</p>
       <p class="small">CPF ${esc(fmtCPF(a.cpf))} · Tel ${esc(a.phone)} · ${esc(a.email)}</p>
       <p class="small">${esc(a.address_street)}, ${esc(a.address_number)} — ${esc(a.address_neighborhood)}, ${esc(a.address_city)}/${esc(a.address_state)} · CEP ${esc(a.address_cep)}</p>
       <p class="small">Comprovante: ${a.hasProof ? esc(a.proof_mimetype || '') + ' · ' + esc(a.proof_filename || '') : 'não enviado'} · Documento de identificação: ${a.hasIdDocument ? 'enviado' : 'não enviado'} · Depósito via Pix: ${esc(a.pix_key || 'não informado')}</p>
+      ${a.status === 'rejected' && a.acceptance_choice === 'declined' ? '<p class="small"><strong>Recusado pelo cliente</strong> — contraproposta recusada, nenhum empréstimo criado.</p>' : ''}
       <div class="row"><button class="btn sm" data-detail="${a.id}">Ver detalhes</button></div>
     </div>`;
     }).join('');
@@ -701,26 +865,28 @@ async function renderAdminPedidos(body) {
 }
 
 async function openApplicationDetail(id) {
+  // Abrir o detalhe marca o pedido como visto pelo administrador.
+  api('/api/application/' + id + '/mark-seen', { method: 'POST', body: '{}' }).catch(() => {});
   const r = await api('/api/application/' + id);
   const a = r.application;
-  const isPdf = (a.proof_mimetype || '').includes('pdf');
   openModal(`
   <h2>Pedido #${a.id} — ${esc(a.full_name)}</h2>
   <p><strong>Valor solicitado: ${BRL(a.amount)}</strong> em ${a.installments}x de ${BRL(a.installmentAmount)} · total ${BRL(a.totalToPay)}</p>
   ${a.approved_amount ? `<p>Valor aprovado: <strong>${BRL(a.approved_amount)}</strong> em ${a.approvedInstallments || a.installments}x</p>` : ''}
-  ${a.status === 'awaiting_acceptance' ? `<div class="card" style="border:2px solid #2e7d32;background:#f1f8f1"><strong>Aguardando aceite do cliente.</strong><br>Você aprovou ${BRL(a.proposed_amount || a.approved_amount)} em ${a.approvedInstallments || a.installments}x (pedido ${BRL(a.amount)} em ${a.installments}x). O empréstimo ainda não foi criado e o valor ainda não foi enviado — o cliente vai escolher entre o valor aprovado e o valor pedido na área dele.</div>` : ''}
+  ${a.status === 'awaiting_acceptance' ? `<div class="card" style="border:2px solid #2e7d32;background:#f1f8f1"><strong>Aguardando aceite do cliente.</strong><br>Você aprovou ${BRL(a.proposed_amount || a.approved_amount)} em ${a.approvedInstallments || a.installments}x (pedido ${BRL(a.amount)} em ${a.installments}x). O empréstimo ainda não foi criado e o valor ainda não foi enviado — o cliente vai aceitar o valor aprovado ou recusar a contraproposta na área dele. Se recusar, o pedido é cancelado e nenhum empréstimo é criado.</div>` : ''}
   ${a.status === 'approved' && a.acceptance_choice ? `<p><strong>Escolha do cliente:</strong> recebeu ${BRL(a.approved_amount)} em ${a.approvedInstallments || a.installments}x (${a.acceptance_choice === 'approved' ? 'aceitou o valor aprovado' : 'manteve o valor pedido'})${a.acceptance_responded_at ? ' em ' + new Date(a.acceptance_responded_at).toLocaleString('pt-BR') : ''}.</p>` : ''}
+  ${a.status === 'rejected' && a.acceptance_choice === 'declined' ? `<p><strong>O cliente recusou a contraproposta</strong>${a.acceptance_responded_at ? ' em ' + new Date(a.acceptance_responded_at).toLocaleString('pt-BR') : ''} — o pedido foi cancelado e nenhum empréstimo foi criado.</p>` : ''}
   <p class="small">CPF ${esc(fmtCPF(a.cpf))} · Tel ${esc(a.phone)} · ${esc(a.email)}</p>
   <p class="small">Endereço: ${esc(a.address_street)}, ${esc(a.address_number)}${a.address_complement ? ' — ' + esc(a.address_complement) : ''} — ${esc(a.address_neighborhood)}, ${esc(a.address_city)}/${esc(a.address_state)} · CEP ${esc(a.address_cep)}</p>
   <p class="small">Depósito via Pix: ${esc(a.pix_key || 'não informado')}</p>
   <div class="row" style="margin:10px 0"><button class="btn ghost sm" id="btn-view-asaas">Ver cadastro no Asaas</button></div>
-  ${a.hasProof ? `<h3>Comprovante (${esc(a.proof_filename || '')})</h3>${isPdf ? `<iframe class="proof-viewer" src="/api/application/${a.id}/proof"></iframe>` : `<img class="proof-viewer" src="/api/application/${a.id}/proof" alt="Comprovante">`}<div class="row" style="margin-top:8px"><button class="btn ghost sm" onclick="window.open('/api/application/${a.id}/proof','_blank')">Abrir em tela cheia</button></div>` : '<p class="small">Sem comprovante.</p>'}
-  ${a.hasIdDocument ? `<h3>Documento de identificação</h3><img class="proof-viewer" src="/api/application/${a.id}/id-document" alt="Documento de identificação"><div class="row" style="margin-top:8px"><button class="btn ghost sm" onclick="window.open('/api/application/${a.id}/id-document','_blank')">Abrir em tela cheia</button></div>` : '<p class="small">Sem documento de identificação.</p>'}
+  ${a.hasProof ? `<h3>Comprovante (${esc(a.proof_filename || '')})</h3><div id="doc-proof"></div>` : '<p class="small">Sem comprovante.</p>'}
+  ${a.hasIdDocument ? `<h3>Documento de identificação</h3><div id="doc-id"></div>` : '<p class="small">Sem documento de identificação.</p>'}
   ${(r.transfers || []).length ? `<h3>Envios do valor</h3>${r.transfers.map((t) => `<p class="small">${BRL(t.amount)} · ${esc(t.destination)} · ${esc(t.status)}${t.provider_transfer_id ? ' · Asaas ' + esc(t.provider_transfer_id) : ''}${t.error_message ? ' · ' + esc(t.error_message) : ''}</p>`).join('')}` : ''}
   <div id="review-msg"></div>
   ${a.status === 'pending' ? `
   <h3>Aprovar com valor e parcelas diferentes?</h3>
-  <p class="small">Você pode aprovar um valor maior ou menor que o solicitado, de R$ 10,00 a R$ 500,00, e alterar a quantidade de parcelas: só 5, 10, 13, 15, 20, 25 ou 30 parcelas (30 é o máximo). As parcelas são recalculadas com a mesma regra de 7% sobre o valor total. Se o valor aprovado for diferente do pedido, o cliente recebe uma notificação e escolhe entre o valor aprovado (com as novas parcelas) e o valor pedido (com as parcelas pedidas) — e pode ajustar a quantidade de parcelas no cartão de aceite. O empréstimo só é criado depois da escolha dele.</p>
+  <p class="small">Você pode aprovar um valor maior ou menor que o solicitado, de R$ 10,00 a R$ 500,00, e alterar a quantidade de parcelas: só 5, 10, 13, 15, 20, 25 ou 30 parcelas (30 é o máximo). As parcelas são recalculadas com a mesma regra de 7% sobre o valor total. Se o valor aprovado for diferente do pedido, o cliente recebe uma notificação e pode aceitar o valor aprovado (com as novas parcelas) ou recusar a contraproposta — recusar cancela o pedido e nenhum valor é enviado. Ele pode ajustar a quantidade de parcelas no cartão de aceite. O empréstimo só é criado se ele aceitar o valor aprovado.</p>
   <label>Valor aprovado (R$)</label>
   <input id="approved-amount" type="number" min="10" max="500" step="0.01" value="${a.amount}">
   <label>Quantidade de parcelas</label>
@@ -732,6 +898,10 @@ async function openApplicationDetail(id) {
     <button class="btn ghost" onclick="document.querySelector('#modal').classList.remove('open')">Fechar</button>
   </div>` : `<p><strong>Status: ${a.status === 'approved' ? 'Aprovado' : a.status === 'awaiting_acceptance' ? 'Aguardando aceite do cliente' : 'Recusado'}</strong></p><button class="btn ghost" onclick="document.querySelector('#modal').classList.remove('open')">Fechar</button>`}
   `, true);
+  // Carrega os documentos com o token (viewDocument): <img>/<iframe> com a
+  // URL crua da API não enviam o Authorization e voltavam 401.
+  if (a.hasProof) viewDocument('/api/application/' + a.id + '/proof', 'doc-proof', 'Comprovante');
+  if (a.hasIdDocument) viewDocument('/api/application/' + a.id + '/id-document', 'doc-id', 'Documento de identificação');
   $('#btn-view-asaas').onclick = () => {
     closeModal();
     state.asaasCustomerCpf = a.cpf;
@@ -756,7 +926,7 @@ async function openApplicationDetail(id) {
       const r2 = await api('/api/review-application', { method: 'POST', body: JSON.stringify({ id: a.id, approve: true, approvedAmount: v, approvedInstallments: n }) });
       closeModal();
       if (r2.status === 'awaiting_acceptance') {
-        showOk(`Pedido aprovado por ${BRL(r2.approvedAmount)} em ${r2.approvedInstallments}x — diferente do pedido de ${BRL(r2.requestedAmount)} em ${r2.requestedInstallments}x. O cliente foi notificado e vai escolher o valor; o empréstimo só será criado depois da escolha dele.`);
+        showOk(`Pedido aprovado por ${BRL(r2.approvedAmount)} em ${r2.approvedInstallments}x — diferente do pedido de ${BRL(r2.requestedAmount)} em ${r2.requestedInstallments}x. O cliente foi notificado e vai aceitar o valor aprovado ou recusar a contraproposta; o empréstimo só é criado se ele aceitar.`);
       } else {
         showOk(`Pedido aprovado com ${BRL(r2.approvedAmount)} em ${r2.approvedInstallments}x. Empréstimo #${r2.loanId} criado.${r2.disbursement && r2.disbursement.ok ? ' Envio ao cliente feito pelo Asaas.' : ' Envio ao cliente ficou pendente — veja a aba Asaas.'}`);
       }
@@ -792,7 +962,7 @@ async function renderAdminLoans(body) {
     </div>`).join('')}
   </div>
   <div class="card"><h3>Histórico de cancelamentos e exclusões</h3>
-  ${(audit.audit || []).length === 0 ? '<p class="small">Nenhum cancelamento ou exclusão registrado.</p>' : audit.audit.map((x) => `<p class="small">${new Date(x.created_at).toLocaleString('pt-BR')} · ${esc(x.adminName || 'Cliente')} · ${{ cancel_loan: 'Cancelou', delete_loan: 'Excluiu', approval_awaiting_acceptance: 'Aprovou aguardando aceite do cliente', client_acceptance: 'Cliente aceitou o valor' }[x.action] || x.action} ${x.target_loan_id ? 'o empréstimo #' + x.target_loan_id : ''} (${BRL(x.amount || 0)})${x.details ? ' · ' + esc(x.details) : ''}</p>`).join('')}
+  ${(audit.audit || []).length === 0 ? '<p class="small">Nenhum cancelamento ou exclusão registrado.</p>' : audit.audit.map((x) => `<p class="small">${new Date(x.created_at).toLocaleString('pt-BR')} · ${esc(x.adminName || 'Cliente')} · ${{ cancel_loan: 'Cancelou', delete_loan: 'Excluiu', approval_awaiting_acceptance: 'Aprovou aguardando aceite do cliente', client_acceptance: 'Cliente aceitou o valor', client_declined_counteroffer: 'Cliente recusou a contraproposta', refund_requested: 'Cliente pediu devolução', refund_approved: 'Aprovou e estornou', refund_failed: 'Estorno falhou', refund_rejected: 'Recusou devolução' }[x.action] || x.action} ${x.target_loan_id ? 'o empréstimo #' + x.target_loan_id : ''} (${BRL(x.amount || 0)})${x.details ? ' · ' + esc(x.details) : ''}</p>`).join('')}
   </div>`;
   $$('[data-loan]', body).forEach((b) => b.onclick = () => openLoanDetail(Number(b.dataset.loan)));
   $$('[data-cancel-loan]', body).forEach((b) => b.onclick = async () => {
@@ -834,8 +1004,8 @@ async function openLoanDetail(id) {
   <p>${BRL(l.amount)} em ${l.installments}x de ${BRL(l.installment_amount)} · total ${BRL(l.total_to_pay)} · pago ${BRL(l.paid)} · restante ${BRL(l.remaining)}</p>
   <h3>Parcelas</h3>
   <table><tr><th>#</th><th>Vencimento</th><th>Valor</th><th>Status</th><th>Ações</th></tr>
-  ${l.installmentsDetail.map((x) => `<tr><td>${x.installment}</td><td>${x.dueDate.split('-').reverse().join('/')}</td><td>${BRL(x.amount)}</td><td>${x.status === 'paid' ? 'Paga' : x.status === 'overdue' ? 'Atrasada' : 'A vencer'}</td>
-  <td>${x.status === 'paid' ? '' : `<button class="btn sm" data-charge="${l.id}:${x.installment}">Gerar Pix</button> <button class="btn ghost sm" data-pay="${l.id}:${x.installment}">Registrar pagamento</button>`}</td></tr>`).join('')}
+  ${l.installmentsDetail.map((x) => `<tr><td>${x.installment}</td><td>${x.dueDate.split('-').reverse().join('/')}</td><td>${BRL(x.amount)}</td><td>${x.status === 'paid' ? 'Paga' : x.status === 'refunded' ? 'Estornada' : x.status === 'overdue' ? 'Atrasada' : 'A vencer'}</td>
+  <td>${x.status === 'paid' || x.status === 'refunded' ? '' : `<button class="btn sm" data-charge="${l.id}:${x.installment}">Gerar Pix</button> <button class="btn ghost sm" data-pay="${l.id}:${x.installment}">Registrar pagamento</button>`}</td></tr>`).join('')}
   </table>
   <h3>Pagamentos</h3>
   ${(r.payments || []).length === 0 ? '<p class="small">Nenhum pagamento registrado.</p>' : r.payments.map((p) => `<p class="small">Parcela ${p.installment} — ${BRL(p.amount)} · ${esc(p.method)} · ${new Date(p.paid_at).toLocaleString('pt-BR')} · <button class="btn ghost sm" data-receipt="${p.id}">Recibo</button></p>`).join('')}
@@ -914,7 +1084,22 @@ function openDeleteLoanModal(loanId) {
 async function renderAdminSupport(body) {
   const chats = await api('/api/admin/support-chats');
   const ans = await api('/api/admin/support-answers');
+  const refunds = await api('/api/admin/refund-requests').catch(() => ({ refunds: [] }));
   body.innerHTML = `
+  <div class="card"><h2>Pedidos de devolução / estorno</h2>
+    <p class="small">O cliente pede a devolução no chat; nada é estornado sozinho. Aprove para executar o estorno no Asaas ou recuse. Se o estorno falhar (sem chave do Asaas ou sem cobrança no Asaas para a parcela), o pedido fica como erro aqui — sem travar o resto.</p>
+    ${(refunds.refunds || []).length === 0 ? '<p class="small">Nenhum pedido de devolução.</p>' : (refunds.refunds || []).map((x) => `
+    <div class="card">
+      <div class="row" style="justify-content:space-between">
+        <div><strong>Devolução #${x.id}</strong> — ${esc(x.clientName)} · parcela ${x.installment} do empréstimo #${x.loanId} · <strong>${BRL(x.amount)}</strong></div>
+        <span class="badge ${x.status === 'refunded' ? 'synced' : x.status === 'rejected' ? 'failed' : x.status === 'failed' ? 'failed' : 'pending'}">${x.status === 'refunded' ? 'Estornado' : x.status === 'rejected' ? 'Recusado' : x.status === 'failed' ? 'Erro no estorno' : 'Pendente'}</span>
+      </div>
+      ${x.reason ? `<p class="small">Motivo: ${esc(x.reason)}</p>` : ''}
+      <p class="small">Pedido em ${new Date(x.requestedAt).toLocaleString('pt-BR')}${x.reviewedAt ? ` · analisado em ${new Date(x.reviewedAt).toLocaleString('pt-BR')}` : ''}${x.asaasPaymentId ? ` · cobrança Asaas ${esc(x.asaasPaymentId)}` : ' · sem cobrança no Asaas'}${x.asaasRefundId ? ` · estorno ${esc(x.asaasRefundId)}` : ''}</p>
+      ${x.status === 'failed' && x.errorMessage ? `<p class="small" style="color:#b00020"><strong>Erro:</strong> ${esc(x.errorMessage)}</p>` : ''}
+      ${(x.status === 'pending' || x.status === 'failed') ? `<div class="row"><button class="btn sm" data-refund-ok="${x.id}">Aprovar e estornar no Asaas</button><button class="btn danger sm" data-refund-no="${x.id}">Recusar</button></div>` : ''}
+    </div>`).join('')}
+  </div>
   <div class="card"><h2>Atendimento ao cliente — conversas</h2>
     <p class="small">O atendimento é automático: o cliente conversa com o bot e as conversas aparecem aqui só para leitura.</p>
     ${chats.chats.length === 0 ? '<p class="small">Nenhuma conversa ainda.</p>' : chats.chats.map((c) => `
@@ -945,6 +1130,19 @@ async function renderAdminSupport(body) {
       <div style="margin-top:8px"><button class="btn sm" type="submit">Adicionar resposta</button></div>
     </form>
   </div>`;
+  $$('[data-refund-ok]', body).forEach((b) => b.onclick = async () => {
+    if (!confirm('Aprovar e executar o estorno no Asaas? O valor sai do caixa.')) return;
+    try {
+      const r2 = await api('/api/admin/refund-requests/' + b.dataset.refundOk + '/review', { method: 'POST', body: JSON.stringify({ approve: true }) });
+      showOk(r2.status === 'refunded' ? 'Estorno executado no Asaas.' : 'Estorno falhou — veja o erro no pedido.');
+      renderAdmin($('#app'));
+    } catch (err) { showErr(err.message); }
+  });
+  $$('[data-refund-no]', body).forEach((b) => b.onclick = async () => {
+    if (!confirm('Recusar este pedido de devolução?')) return;
+    try { await api('/api/admin/refund-requests/' + b.dataset.refundNo + '/review', { method: 'POST', body: JSON.stringify({ approve: false }) }); showOk('Pedido de devolução recusado.'); renderAdmin($('#app')); }
+    catch (err) { showErr(err.message); }
+  });
   $$('[data-ans]', body).forEach((f) => f.addEventListener('submit', async (e) => {
     e.preventDefault();
     const fd = Object.fromEntries(new FormData(f));
@@ -1064,8 +1262,10 @@ async function openCustomerOverview(cpf) {
   <h3>Cadastro no Agora</h3>
   <p class="small">${esc(addr) || 'Endereço não informado.'}</p>
   <p class="small">Depósito via Pix: ${esc(p.pixKey || 'não informado')}</p>
-  <p class="small">Comprovante de endereço: ${p.hasProof ? esc(p.proofFileName || 'enviado') : 'não enviado'}</p>
-  <p class="small">Documento de identificação: ${p.hasIdDocument ? esc(p.idDocumentFileName || 'enviado') : 'não enviado'} ${p.hasIdDocument ? `— <button class="btn ghost sm" onclick="window.open('/api/admin/id-document/${esc(p.cpf)}','_blank')">Ver documento</button>` : ''}</p>
+  <p class="small">Comprovante de endereço: ${p.hasProof ? esc(p.proofFileName || 'enviado') : 'não enviado'} ${p.hasProof ? `— <button class="btn ghost sm" id="btn-ov-proof">Ver comprovante</button>` : ''}</p>
+  <div id="ov-doc-proof"></div>
+  <p class="small">Documento de identificação: ${p.hasIdDocument ? esc(p.idDocumentFileName || 'enviado') : 'não enviado'} ${p.hasIdDocument ? `— <button class="btn ghost sm" id="btn-ov-id-doc">Ver documento</button>` : ''}</p>
+  <div id="ov-doc-id"></div>
   <h3>Cadastro no Asaas</h3>
   ${as.connected
     ? `<p class="small">Ambiente: ${esc(as.environment)}${as.accountName ? ' · ' + esc(as.accountName) : ''}</p>
@@ -1096,6 +1296,12 @@ async function openCustomerOverview(cpf) {
   </div>
   <div class="row" style="margin-top:12px"><button class="btn ghost" onclick="document.querySelector('#modal').classList.remove('open')">Fechar</button></div>
   `, true);
+  // Documentos carregados com o token (viewDocument): window.open() com a
+  // URL crua da API não envia o Authorization e voltava 401.
+  const bop = $('#btn-ov-proof');
+  if (bop) bop.onclick = () => viewDocument('/api/admin/proof/' + encodeURIComponent(p.cpf), 'ov-doc-proof', 'Comprovante');
+  const bod = $('#btn-ov-id-doc');
+  if (bod) bod.onclick = () => viewDocument('/api/admin/id-document/' + encodeURIComponent(p.cpf), 'ov-doc-id', 'Documento de identificação');
   const bs = $('#btn-ov-sync');
   if (bs) bs.onclick = async () => {
     try { await api('/api/sync-asaas-customer', { method: 'POST', body: JSON.stringify({ cpf: ov.cpf }) }); showOk('Cliente sincronizado.'); openCustomerOverview(ov.cpf); }
@@ -1153,6 +1359,7 @@ async function renderAdminAsaas(body) {
   </div>
   <div class="card"><h3>Clientes no Asaas</h3>
     ${filterCpf ? `<p class="small">Mostrando o cadastro de <strong>${esc((shownCustomers[0] && shownCustomers[0].name) || fmtCPF(filterCpf))}</strong>, aberto a partir da análise do pedido. <button class="btn ghost sm" id="btn-clear-asaas-filter">Mostrar todos os clientes</button></p>` : ''}
+    ${!st.configured ? '<p><span class="badge failed">Asaas não conectado</span> Cole a chave de API do Asaas no formulário acima para enviar os cadastros dos clientes para o Asaas. Enquanto a chave não estiver configurada, nenhum cadastro é enviado e os clientes ficam como Pendente.</p>' : ''}
     <div class="row" style="margin-bottom:8px"><button class="btn sm" id="btn-sync-all">Sincronizar todos</button></div>
     ${shownCustomers.length === 0 ? '<p class="small">Nenhum cliente ainda.</p>' : shownCustomers.map((c) => {
       const d = c.delinquency || {};
@@ -1171,7 +1378,14 @@ async function renderAdminAsaas(body) {
   $('#f-asaas').addEventListener('submit', async (e) => {
     e.preventDefault();
     const fd = Object.fromEntries(new FormData(e.target));
-    try { await api('/api/asaas-settings', { method: 'POST', body: JSON.stringify(fd) }); showOk('Asaas conectado.'); renderAdmin($('#app')); }
+    try {
+      const r = await api('/api/asaas-settings', { method: 'POST', body: JSON.stringify(fd) });
+      // Mostra o resultado da migração antes de redesenhar (o redesenho
+      // recria a área de mensagens): quantos clientes foram enviados ao
+      // Asaas ao conectar a chave e quantos falharam.
+      showOk(`Asaas conectado.${r.migration ? ` Migração dos clientes para o Asaas: ${r.migration.done} enviado(s), ${r.migration.failed} falha(s).${r.migration.error ? ' Erro: ' + r.migration.error : ''}` : ''}`);
+      setTimeout(() => renderAdmin($('#app')), 2000);
+    }
     catch (err) { const m = $('#msg2'); m.innerHTML = `<div class="err">${esc(err.message)}</div>`; }
   });
   const bt = $('#btn-test-asaas');

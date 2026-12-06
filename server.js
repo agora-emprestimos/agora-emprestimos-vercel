@@ -293,6 +293,36 @@ async function initDb() {
   try { await db.exec('ALTER TABLE loan_applications ADD COLUMN id_document_data TEXT'); } catch {}
   try { await db.exec('ALTER TABLE loan_applications ADD COLUMN id_document_filename TEXT'); } catch {}
   try { await db.exec('ALTER TABLE loan_applications ADD COLUMN id_document_mimetype TEXT'); } catch {}
+  // Devolução de valores / estorno: pedidos feitos pelo cliente no chat,
+  // sempre pendentes de aprovação do administrador (nunca automático).
+  // status: 'pending' (aguardando análise), 'refunded' (estornado no
+  // Asaas), 'failed' (erro ao estornar — visível para o administrador),
+  // 'rejected' (recusado pelo administrador).
+  await db.exec(`
+  CREATE TABLE IF NOT EXISTS refund_requests (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    loan_id INTEGER NOT NULL,
+    installment INTEGER NOT NULL,
+    amount REAL NOT NULL,
+    reason TEXT,
+    client_account_id INTEGER NOT NULL,
+    client_name TEXT NOT NULL,
+    client_cpf TEXT NOT NULL,
+    asaas_payment_id TEXT,
+    asaas_refund_id TEXT,
+    status TEXT NOT NULL DEFAULT 'pending',
+    error_message TEXT,
+    requested_at TEXT NOT NULL,
+    reviewed_at TEXT,
+    reviewed_by_admin_id INTEGER,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  );
+  `);
+  // Origem do pedido ('form' = formulário normal, 'chat' = feito no chat
+  // de atendimento) e se o administrador já abriu o pedido.
+  try { await db.exec("ALTER TABLE loan_applications ADD COLUMN source TEXT DEFAULT 'form'"); } catch {}
+  try { await db.exec('ALTER TABLE loan_applications ADD COLUMN seen_by_admin INTEGER DEFAULT 0'); } catch {}
   await seedSupportAnswers();
   await migrateSupportAnswers();
 }
@@ -309,7 +339,7 @@ function ensureInit() {
 // Aceite do cliente: quando o administrador aprova um valor MAIOR que o
 // solicitado, o empréstimo só é criado depois que o cliente escolhe entre
 // o valor aprovado e o valor pedido. proposed_amount guarda o valor
-// aprovado proposto; acceptance_choice ('approved' | 'requested') registra
+// aprovado proposto; acceptance_choice ('approved' | 'declined') registra
 // a escolha do cliente.
 // Parcelas na aprovação: quando o administrador aprova um valor diferente
 // do solicitado, ele também pode alterar a quantidade de parcelas. Só são
@@ -348,19 +378,26 @@ const DEFAULT_SUPPORT_ANSWERS = [
     answer: 'Para pedir um empréstimo você precisa de: CPF válido, e-mail, telefone com DDD, endereço completo com comprovante de endereço (foto ou PDF), documento de identificação com foto (RG ou CNH) e chave Pix para o depósito. Seus dados ficam salvos e já vêm preenchidos na próxima solicitação.' },
   { key: 'aprovado', topic: 'Falar sobre um empréstimo aprovado',
     keywords: 'aprovado,recebi,deposito,recebi o valor,emprestimo aprovado,caiu,liberado',
-    answer: 'Quando seu empréstimo é aprovado, o valor é enviado para a sua chave Pix informada no pedido. O administrador pode aprovar um valor maior ou menor que o pedido, dentro de R$ 10,00 a R$ 500,00 — nesse caso, você vê o valor solicitado e o valor aprovado na aba “Acompanhar”, escolhe o valor que quer receber e as parcelas são calculadas com o valor escolhido.' },
+    answer: 'Quando seu empréstimo é aprovado, o valor é enviado para a sua chave Pix informada no pedido. O administrador pode aprovar um valor maior ou menor que o pedido, dentro de R$ 10,00 a R$ 500,00 — nesse caso, você vê o valor solicitado e o valor aprovado na aba “Acompanhar” e escolhe aceitar o valor aprovado ou recusar a contraproposta. Se recusar, o pedido é cancelado e nenhum valor é enviado; se aceitar, o empréstimo é criado com o valor aprovado e as parcelas escolhidas.' },
   { key: 'senha', topic: 'Senha e conta',
     keywords: 'senha,esqueci,trocar senha,minha conta,cadastro,telefone,troquei de numero',
     answer: 'Se esqueceu a senha, toque em “Esqueci minha senha” na tela de entrada e informe CPF, e-mail e telefone do mesmo cadastro para criar uma nova senha. Se trocou de número, use “Troquei meu número” com e-mail, CPF e senha. Na aba “Minha conta” você também pode trocar nome, telefone e senha.' },
-  { key: 'cancelar', topic: 'Cancelar um empréstimo',
+  { key: 'cancelar', topic: 'Cancelar empréstimo',
     keywords: 'cancelar,cancelamento,desistir,quero cancelar',
-    answer: 'Para cancelar um empréstimo, fale com o administrador: só ele pode cancelar. O empréstimo cancelado para de gerar cobranças, mas fica registrado no histórico. Se já pagou alguma parcela, o valor pago não é devolvido automaticamente — combine com o administrador.' },
+    answer: 'Para cancelar um empréstimo, toque no assunto “Cancelar empréstimo” aqui no chat, escolha o empréstimo ativo e confirme. O cancelamento para as cobranças futuras — inclusive as cobranças Pix pendentes no Asaas — e o empréstimo fica registrado no histórico como cancelado. O administrador é avisado na hora. Se já pagou alguma parcela e quer o valor de volta, use o assunto “Devolução de valores / estorno”: o pedido vai para a análise do administrador e só é estornado depois que ele aprovar.' },
+  { key: 'devolucao', topic: 'Devolução de valores / estorno',
+    keywords: 'devolucao,estorno,devolver,reembolso,quero meu dinheiro de volta,valor pago',
+    answer: 'Para pedir a devolução de um valor pago, toque no assunto “Devolução de valores / estorno” aqui no chat, escolha a parcela paga e informe o motivo. O pedido fica pendente para o administrador analisar: ele aprova ou recusa. Se aprovar, o estorno é feito no Asaas para o mesmo Pix usado no pagamento e o valor sai do caixa; se o estorno falhar (por exemplo, sem chave do Asaas configurada), o administrador é avisado e o pedido fica como erro para ele resolver. Você acompanha o estado do pedido aqui no chat e na aba “Acompanhar”.' },
+  { key: 'pedido-chat', topic: 'Fazer um pedido',
+    keywords: 'fazer pedido,pedir pelo chat,pedido no chat,novo pedido,quero pedir',
+    answer: 'Você pode pedir um empréstimo direto aqui no chat: toque no assunto “Fazer um pedido”, informe o valor de R$ 10,00 a R$ 500,00 e a quantidade de parcelas (5, 10, 13, 15, 20, 25 ou 30) e veja a prévia da parcela e do total antes de enviar. Os juros são os mesmos: 7% sobre o valor total em cada parcela (exemplo: R$ 100,00 em 5 parcelas = R$ 27,00 por parcela). O pedido usa os dados, o comprovante e a chave Pix já salvos no seu cadastro e aparece para o administrador, que é avisado e faz a análise.' },
 ];
-const SUPPORT_FALLBACK = 'Desculpe, não encontrei uma resposta exata para isso. Você pode escolher um dos assuntos abaixo ou tentar perguntar de outra forma: Como pedir um empréstimo; Juros e parcelas; Como pagar a parcela por Pix; Prazo de análise e aprovação; Limite de crédito; Documentos necessários; Empréstimo aprovado; Senha e conta; Cancelar um empréstimo.';
+const SUPPORT_FALLBACK = 'Desculpe, não encontrei uma resposta exata para isso. Você pode escolher um dos assuntos abaixo ou tentar perguntar de outra forma: Como pedir um empréstimo; Juros e parcelas; Como pagar a parcela por Pix; Prazo de análise e aprovação; Limite de crédito; Documentos necessários; Empréstimo aprovado; Senha e conta; Cancelar empréstimo; Devolução de valores / estorno; Fazer um pedido.';
 async function seedSupportAnswers() {
-  const count = (await db.prepare('SELECT COUNT(*) AS n FROM support_answers').get()).n;
-  if (count > 0) return;
-  const ins = db.prepare('INSERT INTO support_answers (key, topic, keywords, answer, updated_at) VALUES (?, ?, ?, ?, ?)');
+  // Insere só as chaves que ainda não existem: bancos antigos ganham os
+  // assuntos novos (devolução, pedido pelo chat) sem apagar edições que o
+  // administrador já tenha feito nas respostas existentes.
+  const ins = db.prepare('INSERT OR IGNORE INTO support_answers (key, topic, keywords, answer, updated_at) VALUES (?, ?, ?, ?, ?)');
   for (const a of DEFAULT_SUPPORT_ANSWERS) await ins.run(a.key, a.topic, a.keywords, a.answer, nowISO());
 }
 // Migração das respostas do atendimento: o depósito passou a ser só via
@@ -369,16 +406,26 @@ async function seedSupportAnswers() {
 // exatamente o texto padrão antigo — se o administrador editou a resposta,
 // a edição dele é preservada.
 async function migrateSupportAnswers() {
+  // Cada chave lista os textos padrão antigos que devem ser substituídos
+  // pelo texto atual (o da correção da contraproposta entrou na lista de
+  // 'aprovado' junto com o texto anterior a ele).
   const oldAnswers = {
-    pedir: 'Para pedir um empréstimo, entre na área do cliente, toque em “Solicitar” e informe o valor de R$ 10,00 a R$ 500,00, o número de parcelas diárias (de 5 a 60), seu endereço completo com comprovante e a conta ou chave Pix para o depósito. O pedido vai para a análise do administrador e você acompanha o resultado na aba “Acompanhar”.',
-    prazo: 'A análise é feita pelo administrador: ele confere seus dados, o comprovante de endereço e a conta para depósito e aprova ou recusa o pedido. Assim que a análise termina, o resultado aparece na aba “Acompanhar”. Se aprovado, o valor é enviado para a sua conta ou chave Pix.',
-    documentos: 'Para pedir um empréstimo você precisa de: CPF válido, e-mail, telefone com DDD, endereço completo com comprovante de endereço (foto ou PDF) e conta bancária com chave Pix para o depósito. Seus dados ficam salvos e já vêm preenchidos na próxima solicitação.',
-    aprovado: 'Quando seu empréstimo é aprovado, o valor é enviado para a sua conta ou chave Pix informada no pedido. O administrador pode aprovar um valor maior ou menor que o pedido, dentro de R$ 10,00 a R$ 500,00 — nesse caso, você vê o valor solicitado e o valor aprovado na aba “Acompanhar”, e as parcelas já são calculadas com o valor aprovado.',
+    pedir: ['Para pedir um empréstimo, entre na área do cliente, toque em “Solicitar” e informe o valor de R$ 10,00 a R$ 500,00, o número de parcelas diárias (de 5 a 60), seu endereço completo com comprovante e a conta ou chave Pix para o depósito. O pedido vai para a análise do administrador e você acompanha o resultado na aba “Acompanhar”.'],
+    prazo: ['A análise é feita pelo administrador: ele confere seus dados, o comprovante de endereço e a conta para depósito e aprova ou recusa o pedido. Assim que a análise termina, o resultado aparece na aba “Acompanhar”. Se aprovado, o valor é enviado para a sua conta ou chave Pix.'],
+    documentos: ['Para pedir um empréstimo você precisa de: CPF válido, e-mail, telefone com DDD, endereço completo com comprovante de endereço (foto ou PDF) e conta bancária com chave Pix para o depósito. Seus dados ficam salvos e já vêm preenchidos na próxima solicitação.'],
+    aprovado: [
+      'Quando seu empréstimo é aprovado, o valor é enviado para a sua conta ou chave Pix informada no pedido. O administrador pode aprovar um valor maior ou menor que o pedido, dentro de R$ 10,00 a R$ 500,00 — nesse caso, você vê o valor solicitado e o valor aprovado na aba “Acompanhar”, e as parcelas já são calculadas com o valor aprovado.',
+      'Quando seu empréstimo é aprovado, o valor é enviado para a sua chave Pix informada no pedido. O administrador pode aprovar um valor maior ou menor que o pedido, dentro de R$ 10,00 a R$ 500,00 — nesse caso, você vê o valor solicitado e o valor aprovado na aba “Acompanhar”, escolhe o valor que quer receber e as parcelas são calculadas com o valor escolhido.',
+    ],
+    cancelar: ['Para cancelar um empréstimo, fale com o administrador: só ele pode cancelar. O empréstimo cancelado para de gerar cobranças, mas fica registrado no histórico. Se já pagou alguma parcela, o valor pago não é devolvido automaticamente — combine com o administrador.'],
   };
   for (const a of DEFAULT_SUPPORT_ANSWERS) {
-    if (!oldAnswers[a.key]) continue;
-    await db.prepare('UPDATE support_answers SET answer = ?, updated_at = ? WHERE key = ? AND answer = ?')
-      .run(a.answer, nowISO(), a.key, oldAnswers[a.key]);
+    const olds = oldAnswers[a.key];
+    if (!olds) continue;
+    for (const old of olds) {
+      await db.prepare('UPDATE support_answers SET answer = ?, updated_at = ? WHERE key = ? AND answer = ?')
+        .run(a.answer, nowISO(), a.key, old);
+    }
   }
 }
  // seedSupportAnswers() é chamado após os helpers, abaixo.
@@ -540,6 +587,10 @@ async function getAsaasSettings() {
   return null;
 }
 function asaasBase(env) {
+  // ASAAS_BASE_URL existe só para testes locais com um servidor Asaas
+  // simulado; em produção a variável não é definida e valem as URLs
+  // oficiais do Asaas.
+  if (process.env.ASAAS_BASE_URL) return process.env.ASAAS_BASE_URL.replace(/\/$/, '');
   return env === 'production' ? 'https://api.asaas.com/v3' : 'https://api-sandbox.asaas.com/v3';
 }
 async function asaasRequest(settings, method, endpoint, body) {
@@ -669,6 +720,20 @@ async function loanInstallments(loan) {
       pix: chargeMap.get(`${i}:pix`) || null,
       boleto: chargeMap.get(`${i}:boleto`) || null,
     });
+  }
+  // Parcelas estornadas: o estorno aprovado fica registrado em
+  // refund_requests (status 'refunded') e a parcela passa a aparecer como
+  // estornada no detalhe do empréstimo e na área do cliente. O valor pago
+  // continua no histórico e o estorno sai do caixa — a dívida não volta.
+  const refundedRows = await db.prepare("SELECT installment, amount FROM refund_requests WHERE loan_id = ? AND status = 'refunded'").all(loan.id);
+  const refundedMap = new Map();
+  for (const x of refundedRows) refundedMap.set(x.installment, round2((refundedMap.get(x.installment) || 0) + x.amount));
+  for (const item of out) {
+    const ra = refundedMap.get(item.installment) || 0;
+    if (ra > 0) {
+      item.refundedAmount = ra;
+      if (ra >= item.paid) item.status = 'refunded';
+    }
   }
   return out;
 }
@@ -907,8 +972,11 @@ route('POST', '/api/client-register', async (req, res) => {
   const info = await db.prepare('INSERT INTO client_accounts (name, cpf, email, phone, password_hash, salt, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)')
     .run(name, cpf, email, phone, hashPassword(b.password, salt), salt, nowISO());
   const token = await createSession('client', Number(info.lastInsertRowid));
-  // Sincroniza com a área de clientes do Asaas (sem travar o cadastro).
-  syncAsaasCustomer({ name, cpf, email, phone }).catch(() => {});
+  // Sincroniza com a área de clientes do Asaas. É aguardado (await) de
+  // propósito: na Vercel serverless, o trabalho iniciado sem await pode ser
+  // interrompido quando a resposta é enviada, e a migração nunca acontecia.
+  // A sincronização nunca trava o cadastro: erros viram status 'failed'.
+  try { await syncAsaasCustomer({ name, cpf, email, phone }); } catch {}
   sendJSON(res, 200, { ok: true, token, client: { id: Number(info.lastInsertRowid), name, cpf, email, phone } });
 });
 
@@ -987,6 +1055,7 @@ route('GET', '/api/my-account', async (req, res) => {
         acceptanceChoice: a.acceptance_choice || null,
         acceptanceRespondedAt: a.acceptance_responded_at || null,
         installments: a.installments,
+        source: a.source || 'form',
         installmentAmount: clientInstallment(effAmount, effInstallments),
         totalToPay: round2(clientInstallment(effAmount, effInstallments) * effInstallments),
         status: a.status, loanId: a.loan_id, createdAt: a.created_at,
@@ -1010,7 +1079,7 @@ route('GET', '/api/my-applications', async (req, res) => {
 });
 
 // Notificações do cliente: pedidos aprovados por valor diferente do pedido,
-// aguardando o cliente aceitar o valor aprovado ou manter o valor pedido.
+// aguardando o cliente aceitar o valor aprovado ou recusar a contraproposta.
 route('GET', '/api/client/notifications', async (req, res) => {
   const c = await clientFromSession(req, res); if (!c) return;
   const apps = await db.prepare("SELECT * FROM loan_applications WHERE cpf = ? AND status = 'awaiting_acceptance' ORDER BY id DESC").all(c.cpf);
@@ -1036,9 +1105,13 @@ route('GET', '/api/client/notifications', async (req, res) => {
   });
 });
 
-// Resposta de aceite do cliente: escolhe o valor aprovado ou o valor pedido.
-// Só o dono do pedido, só enquanto estiver aguardando aceite; depois de
-// responder, novas respostas são recusadas (o pedido já virou empréstimo).
+// Resposta de aceite do cliente: aceitar o valor aprovado ou recusar a
+// contraproposta. Só o dono do pedido, só enquanto estiver aguardando
+// aceite; depois de responder, novas respostas são recusadas.
+// Aceitar cria o empréstimo com o valor APROVADO (nunca com o valor
+// pedido). Recusar CANCELA o pedido: nenhum empréstimo é criado, nenhum
+// valor é enviado e nenhum lançamento de caixa é feito. O valor pedido
+// nunca pode ser concedido depois de uma contraproposta do administrador.
 route('POST', '/api/client/applications/:id/respond-acceptance', async (req, res, params) => {
   const c = await clientFromSession(req, res); if (!c) return;
   const b = await readBody(req);
@@ -1047,15 +1120,25 @@ route('POST', '/api/client/applications/:id/respond-acceptance', async (req, res
   const isOwner = app.client_account_id === c.id || (app.client_account_id == null && app.cpf === c.cpf);
   if (!isOwner) return sendError(res, 403, 'Este pedido não é seu.');
   if (app.status !== 'awaiting_acceptance') return sendError(res, 400, 'Este pedido não está aguardando aceite.');
-  if (b.choice !== 'approved' && b.choice !== 'requested') {
-    return sendError(res, 400, 'Escolha inválida: use "approved" ou "requested".');
+  // 'requested' é a escolha antiga ("manter o valor pedido"), que criava o
+  // empréstimo com o valor pedido — comportamento errado e removido. Por
+  // compatibilidade com telas em cache, ela passa a valer como recusa.
+  const choice = b.choice === 'requested' ? 'declined' : b.choice;
+  if (choice !== 'approved' && choice !== 'declined') {
+    return sendError(res, 400, 'Escolha inválida: use "approved" ou "declined".');
   }
   const proposed = app.proposed_amount || app.approved_amount;
-  const chosenAmount = b.choice === 'approved' ? proposed : app.amount;
+  if (choice === 'declined') {
+    await db.prepare("UPDATE loan_applications SET status = 'rejected', acceptance_choice = ?, acceptance_responded_at = ? WHERE id = ?")
+      .run('declined', nowISO(), app.id);
+    await db.prepare('INSERT INTO admin_audit (action, admin_id, target_loan_id, amount, details, created_at) VALUES (?, ?, ?, ?, ?, ?)')
+      .run('client_declined_counteroffer', null, null, Number(proposed),
+        `Cliente ${app.full_name} recusou a contraproposta de R$ ${Number(proposed).toFixed(2)} (pedido R$ ${app.amount.toFixed(2)}). Pedido #${app.id} cancelado: nenhum empréstimo criado e nenhum valor enviado.`, nowISO());
+    return sendJSON(res, 200, { ok: true, status: 'rejected', choice: 'declined' });
+  }
   // Parcelas: o cliente pode ajustar a quantidade no cartão de aceite
   // (só 5, 10, 13, 15, 20, 25 ou 30); a quantidade escolhida vale para o
-  // valor que ele escolheu receber. Sem escolha, valem as parcelas da
-  // aprovação (valor aprovado) ou as parcelas pedidas (valor pedido).
+  // valor aprovado. Sem escolha, valem as parcelas da aprovação.
   let chosenInstallments;
   if (b.installments !== undefined && b.installments !== null && b.installments !== '') {
     chosenInstallments = Number(b.installments);
@@ -1063,17 +1146,16 @@ route('POST', '/api/client/applications/:id/respond-acceptance', async (req, res
       return sendError(res, 400, 'A quantidade de parcelas deve ser 5, 10, 13, 15, 20, 25 ou 30.');
     }
   } else {
-    chosenInstallments = b.choice === 'approved'
-      ? (app.approved_installments || app.installments)
-      : app.installments;
+    chosenInstallments = app.approved_installments || app.installments;
   }
+  const chosenAmount = proposed;
   const result = await createLoanFromApproval(app, chosenAmount, chosenInstallments);
   await db.prepare('UPDATE loan_applications SET acceptance_choice = ?, acceptance_responded_at = ? WHERE id = ?')
-    .run(b.choice, nowISO(), app.id);
+    .run('approved', nowISO(), app.id);
   await db.prepare('INSERT INTO admin_audit (action, admin_id, target_loan_id, amount, details, created_at) VALUES (?, ?, ?, ?, ?, ?)')
     .run('client_acceptance', null, result.loanId, chosenAmount,
-      `Cliente ${app.full_name} escolheu receber R$ ${chosenAmount.toFixed(2)} em ${chosenInstallments}x (${b.choice === 'approved' ? 'valor aprovado' : 'valor pedido'}; aprovado R$ ${Number(proposed).toFixed(2)} em ${app.approved_installments || app.installments}x, pedido R$ ${app.amount.toFixed(2)} em ${app.installments}x). Empréstimo #${result.loanId} criado.`, nowISO());
-  sendJSON(res, 200, { ok: true, status: 'approved', loanId: result.loanId, chosenAmount, chosenInstallments, choice: b.choice, disbursement: result.disbursement });
+      `Cliente ${app.full_name} aceitou o valor aprovado de R$ ${chosenAmount.toFixed(2)} em ${chosenInstallments}x (pedido R$ ${app.amount.toFixed(2)} em ${app.installments}x). Empréstimo #${result.loanId} criado.`, nowISO());
+  sendJSON(res, 200, { ok: true, status: 'approved', loanId: result.loanId, chosenAmount, chosenInstallments, choice: 'approved', disbursement: result.disbursement });
 });
 
 route('POST', '/api/update-client-profile', async (req, res) => {
@@ -1125,13 +1207,18 @@ route('POST', '/api/update-client-profile', async (req, res) => {
       row.address_neighborhood, row.address_city, row.address_state,
       row.pix_key, row.proof_path, row.proof_data, row.proof_filename,
       row.proof_mimetype, row.id_document_data, row.id_document_filename, row.id_document_mimetype, nowISO());
-  syncAsaasCustomer({
-    name: c.name, cpf: c.cpf, email: c.email, phone: c.phone,
-    address_cep: row.address_cep, address_street: row.address_street,
-    address_number: row.address_number, address_neighborhood: row.address_neighborhood,
-    address_city: row.address_city, address_state: row.address_state,
-    pix_key: row.pix_key,
-  }).catch(() => {});
+  // Sincronização aguardada (await): sem await, na Vercel serverless a
+  // migração para o Asaas podia ser interrompida quando a resposta era
+  // enviada. Erros não travam a atualização do perfil.
+  try {
+    await syncAsaasCustomer({
+      name: c.name, cpf: c.cpf, email: c.email, phone: c.phone,
+      address_cep: row.address_cep, address_street: row.address_street,
+      address_number: row.address_number, address_neighborhood: row.address_neighborhood,
+      address_city: row.address_city, address_state: row.address_state,
+      pix_key: row.pix_key,
+    });
+  } catch {}
   sendJSON(res, 200, { ok: true, profile: { ...row, hasProof: !!(row.proof_data || row.proof_path), hasIdDocument: !!row.id_document_data } });
 });
 
@@ -1279,12 +1366,17 @@ route('POST', '/api/submit-application', async (req, res) => {
         pixKey, proof.filename, proof.data, proof.filename, proof.mimetype,
         idDocument.data, idDocument.filename, idDocument.mimetype, nowISO());
   }
-  syncAsaasCustomer({
-    name: fullName, cpf, email, phone,
-    address_cep: address.cep, address_street: address.street, address_number: address.number,
-    address_neighborhood: address.neighborhood, address_city: address.city, address_state: address.state,
-    pix_key: pixKey,
-  }).catch(() => {});
+  // Sincronização aguardada (await): sem await, na Vercel serverless a
+  // migração para o Asaas podia ser interrompida quando a resposta era
+  // enviada. Erros não travam a solicitação.
+  try {
+    await syncAsaasCustomer({
+      name: fullName, cpf, email, phone,
+      address_cep: address.cep, address_street: address.street, address_number: address.number,
+      address_neighborhood: address.neighborhood, address_city: address.city, address_state: address.state,
+      pix_key: pixKey,
+    });
+  } catch {}
   sendJSON(res, 200, {
     ok: true, id: appId,
     installmentAmount: clientInstallment(amount, installments),
@@ -1331,6 +1423,75 @@ async function appendChatMessage(accountId, role, text) {
   return msgs;
 }
 
+// Assuntos do atendimento que abrem um fluxo com ações (e não só uma
+// resposta de texto): cancelar empréstimo, devolução/estorno e pedido
+// pelo chat. Quando o cliente toca no assunto (ou escreve algo que casa
+// com ele), a resposta traz também o campo `action` com os dados para a
+// tela montar os botões e o formulário.
+const ACTION_TOPICS = ['cancelar', 'devolucao', 'pedido-chat'];
+
+async function clientActiveLoansForChat(client) {
+  const loans = await db.prepare("SELECT * FROM loans WHERE client_account_id = ? AND status = 'active' ORDER BY id DESC").all(client.id);
+  return Promise.all(loans.map(async (l) => {
+    const s = await loanSummary(l);
+    return { id: l.id, amount: l.amount, installments: l.installments, installmentAmount: l.installment_amount, paid: s.paid, remaining: s.remaining, totalToPay: l.total_to_pay };
+  }));
+}
+
+async function clientPaidInstallmentsForChat(client) {
+  const loans = await db.prepare('SELECT * FROM loans WHERE client_account_id = ? ORDER BY id DESC').all(client.id);
+  const out = [];
+  for (const loan of loans) {
+    const summary = await loanSummary(loan);
+    for (const inst of summary.installmentsDetail) {
+      if (inst.paid > 0 && inst.remaining <= 0 && inst.status !== 'refunded') {
+        const existing = await db.prepare("SELECT id, status FROM refund_requests WHERE loan_id = ? AND installment = ? AND status IN ('pending','refunded')").get(loan.id, inst.installment);
+        out.push({
+          loanId: loan.id, installment: inst.installment, amount: inst.paid,
+          dueDate: inst.dueDate, loanAmount: loan.amount,
+          hasPendingRefund: !!existing,
+        });
+      }
+    }
+  }
+  return out;
+}
+
+function profileMissingItems(profile) {
+  if (!profile) return ['endereço completo', 'chave Pix', 'comprovante de endereço', 'documento de identificação'];
+  const missing = [];
+  if (!profile.address_cep || !profile.address_street || !profile.address_number || !profile.address_neighborhood || !profile.address_city || !profile.address_state) missing.push('endereço completo');
+  if (!profile.pix_key) missing.push('chave Pix');
+  if (!(profile.proof_data || profile.proof_path)) missing.push('comprovante de endereço');
+  if (!profile.id_document_data) missing.push('documento de identificação');
+  return missing;
+}
+
+async function supportActionFor(client, topicKey) {
+  if (topicKey === 'cancelar') {
+    return { type: 'cancel-loan', loans: await clientActiveLoansForChat(client) };
+  }
+  if (topicKey === 'devolucao') {
+    return { type: 'refund', paidInstallments: await clientPaidInstallmentsForChat(client) };
+  }
+  if (topicKey === 'pedido-chat') {
+    const profile = await profileRow(client.id);
+    const missing = profileMissingItems(profile);
+    return { type: 'order', profileComplete: missing.length === 0, missing };
+  }
+  return null;
+}
+
+function refundRow(r) {
+  return {
+    id: r.id, loanId: r.loan_id, installment: r.installment, amount: r.amount,
+    reason: r.reason, status: r.status, errorMessage: r.error_message,
+    clientName: r.client_name, clientCpf: r.client_cpf,
+    asaasPaymentId: r.asaas_payment_id, asaasRefundId: r.asaas_refund_id,
+    requestedAt: r.requested_at, reviewedAt: r.reviewed_at,
+  };
+}
+
 route('GET', '/api/support/chat', async (req, res) => {
   const c = await clientFromSession(req, res); if (!c) return;
   const row = await getOrCreateChat(c.id);
@@ -1356,7 +1517,207 @@ route('POST', '/api/support/message', async (req, res) => {
     await appendChatMessage(c.id, 'user', text);
   }
   const messages = await appendChatMessage(c.id, 'bot', reply);
-  sendJSON(res, 200, { ok: true, reply, topic: topicKey, messages });
+  const action = topicKey && ACTION_TOPICS.includes(topicKey) ? await supportActionFor(c, topicKey) : null;
+  sendJSON(res, 200, { ok: true, reply, topic: topicKey, messages, action });
+});
+
+// ---- Cancelar empréstimo pelo chat (cliente)
+route('POST', '/api/support/cancel-loan', async (req, res) => {
+  const c = await clientFromSession(req, res); if (!c) return;
+  const b = await readBody(req);
+  const loan = await db.prepare('SELECT * FROM loans WHERE id = ?').get(b.loanId);
+  if (!loan) return sendError(res, 404, 'Empréstimo não encontrado.');
+  if (loan.client_account_id !== c.id) return sendError(res, 403, 'Este empréstimo não é seu.');
+  await appendChatMessage(c.id, 'user', `Quero cancelar o empréstimo #${loan.id} (${fmtBRL(loan.amount)} em ${loan.installments}x).`);
+  try {
+    const result = await cancelLoanInternal(loan, { type: 'client', clientName: c.name });
+    let msg = `Empréstimo #${loan.id} cancelado. As cobranças futuras param` +
+      (result.asaasCancelled.length ? ` — inclusive ${result.asaasCancelled.length} cobrança(s) Pix cancelada(s) no Asaas` : '') +
+      ` — e o registro fica no histórico. O administrador foi avisado.`;
+    if (result.asaasFailures.length) {
+      msg += ` Atenção: ${result.asaasFailures.length} cobrança(s) no Asaas não pôde(ram) ser cancelada(s) e o administrador foi avisado: ${result.asaasFailures.map((f) => `parcela ${f.installment} (${f.error})`).join('; ')}`;
+    }
+    await appendChatMessage(c.id, 'bot', msg);
+    sendJSON(res, 200, { ok: true, status: 'cancelled', loanId: loan.id, ...result });
+  } catch (e) {
+    await appendChatMessage(c.id, 'bot', `Não foi possível cancelar o empréstimo #${loan.id}: ${e.message}`);
+    return sendError(res, 400, e.message);
+  }
+});
+
+// ---- Pedido de devolução / estorno pelo chat (cliente)
+// O pedido NÃO estorna sozinho: fica pendente para o administrador
+// aprovar ou recusar. Só a aprovação executa o estorno no Asaas.
+route('POST', '/api/support/refund-request', async (req, res) => {
+  const c = await clientFromSession(req, res); if (!c) return;
+  const b = await readBody(req);
+  const loan = await db.prepare('SELECT * FROM loans WHERE id = ?').get(b.loanId);
+  if (!loan) return sendError(res, 404, 'Empréstimo não encontrado.');
+  if (loan.client_account_id !== c.id) return sendError(res, 403, 'Este empréstimo não é seu.');
+  const installment = parseInt(b.installment, 10);
+  if (!installment || installment < 1 || installment > loan.installments) return sendError(res, 400, 'Parcela inválida.');
+  const summary = await loanSummary(loan);
+  const inst = summary.installmentsDetail.find((x) => x.installment === installment);
+  if (!inst || inst.paid <= 0 || inst.remaining > 0) return sendError(res, 400, 'Só é possível pedir a devolução de uma parcela já paga.');
+  if (inst.status === 'refunded') return sendError(res, 400, 'Esta parcela já foi estornada.');
+  const existing = await db.prepare("SELECT * FROM refund_requests WHERE loan_id = ? AND installment = ? AND status IN ('pending','refunded')").get(loan.id, installment);
+  if (existing) return sendError(res, 400, existing.status === 'pending' ? 'Já existe um pedido de devolução pendente para esta parcela.' : 'Esta parcela já foi estornada.');
+  const reason = String(b.reason || '').trim().slice(0, 300);
+  // Cobrança correspondente no Asaas (se houver): o estorno é feito sobre
+  // ela quando o administrador aprovar. Sem cobrança no Asaas, a aprovação
+  // falha de forma visível — o estorno precisa ser feito manualmente.
+  const charge = await db.prepare("SELECT * FROM installment_charges WHERE loan_id = ? AND installment = ? AND provider = 'asaas' AND provider_payment_id IS NOT NULL ORDER BY id DESC LIMIT 1").get(loan.id, installment);
+  const info = await db.prepare(`INSERT INTO refund_requests
+    (loan_id, installment, amount, reason, client_account_id, client_name, client_cpf,
+     asaas_payment_id, status, requested_at, created_at, updated_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?)`)
+    .run(loan.id, installment, inst.paid, reason || null, c.id, c.name, c.cpf,
+      charge ? charge.provider_payment_id : null, nowISO(), nowISO(), nowISO());
+  const requestId = Number(info.lastInsertRowid);
+  await appendChatMessage(c.id, 'user', `Quero a devolução da parcela ${installment} do empréstimo #${loan.id} (${fmtBRL(inst.paid)})${reason ? ` — motivo: ${reason}` : ''}.`);
+  await appendChatMessage(c.id, 'bot', `Pedido de devolução registrado: parcela ${installment} do empréstimo #${loan.id}, ${fmtBRL(inst.paid)}. Ele fica pendente para o administrador analisar — nada é estornado sozinho. Você acompanha o estado aqui e na aba “Acompanhar”.`);
+  await db.prepare('INSERT INTO admin_audit (action, admin_id, target_loan_id, amount, details, created_at) VALUES (?, ?, ?, ?, ?, ?)')
+    .run('refund_requested', null, loan.id, inst.paid, `Cliente ${c.name} pediu a devolução da parcela ${installment} do empréstimo #${loan.id} (${fmtBRL(inst.paid)})${reason ? ` — motivo: ${reason}` : ''}. Aguardando análise do administrador.`, nowISO());
+  sendJSON(res, 200, { ok: true, id: requestId, status: 'pending', loanId: loan.id, installment, amount: inst.paid });
+});
+
+route('GET', '/api/support/refunds', async (req, res) => {
+  const c = await clientFromSession(req, res); if (!c) return;
+  const rows = await db.prepare('SELECT * FROM refund_requests WHERE client_account_id = ? ORDER BY id DESC').all(c.id);
+  sendJSON(res, 200, { ok: true, refunds: rows.map(refundRow) });
+});
+
+// ---- Fazer pedido direto no chat (cliente)
+route('POST', '/api/support/order', async (req, res) => {
+  const c = await clientFromSession(req, res); if (!c) return;
+  const b = await readBody(req);
+  const amount = Number(b.amount);
+  const installments = parseInt(b.installments, 10);
+  if (!amount || amount < 10 || amount > 500) {
+    return sendError(res, 400, 'O valor do pedido vai de R$ 10,00 a R$ 500,00.');
+  }
+  if (!APPROVAL_INSTALLMENTS.includes(installments)) {
+    return sendError(res, 400, 'A quantidade de parcelas no pedido pelo chat deve ser 5, 10, 13, 15, 20, 25 ou 30.');
+  }
+  // O pedido pelo chat reutiliza os dados já salvos no cadastro do
+  // cliente (endereço, comprovante, documento e chave Pix). Sem eles, o
+  // cliente precisa completar "Meus dados" antes de pedir pelo chat.
+  const profile = await profileRow(c.id);
+  const missing = profileMissingItems(profile);
+  if (missing.length) {
+    return sendError(res, 400, `Complete seus dados antes de pedir pelo chat: falta ${missing.join(', ')}. Vá em “Meus dados”.`);
+  }
+  const limit = await getClientLimit(c.cpf);
+  if (limit && limit.approved_status === 'not_approved') {
+    return sendError(res, 400, 'Sua análise de crédito não foi aprovada para novos empréstimos.');
+  }
+  if (limit && limit.limit_amount && amount > limit.limit_amount) {
+    return sendError(res, 400, `Seu limite aprovado é de ${fmtBRL(limit.limit_amount)}. Peça até esse valor.`);
+  }
+  const info = await db.prepare(`INSERT INTO loan_applications
+    (client_account_id, full_name, cpf, email, phone, address_cep, address_street, address_number,
+     address_complement, address_neighborhood, address_city, address_state, proof_path, proof_data, proof_filename,
+     proof_mimetype, id_document_data, id_document_filename, id_document_mimetype,
+     bank_name, bank_agency, bank_account, bank_account_type, pix_key, amount, installments,
+     status, source, created_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', '', '', 'corrente', ?, ?, ?, 'pending', 'chat', ?)`)
+    .run(c.id, c.name, c.cpf, c.email, c.phone, profile.address_cep, profile.address_street,
+      profile.address_number, profile.address_complement, profile.address_neighborhood, profile.address_city, profile.address_state,
+      profile.proof_filename, profile.proof_data, profile.proof_filename, profile.proof_mimetype,
+      profile.id_document_data, profile.id_document_filename, profile.id_document_mimetype,
+      profile.pix_key, amount, installments, nowISO());
+  const appId = Number(info.lastInsertRowid);
+  // Sincronização aguardada (await): sem await, na Vercel serverless a
+  // migração para o Asaas podia ser interrompida quando a resposta era
+  // enviada. Erros não travam o pedido.
+  try {
+    await syncAsaasCustomer({
+      name: c.name, cpf: c.cpf, email: c.email, phone: c.phone,
+      address_cep: profile.address_cep, address_street: profile.address_street, address_number: profile.address_number,
+      address_neighborhood: profile.address_neighborhood, address_city: profile.address_city, address_state: profile.address_state,
+      pix_key: profile.pix_key,
+    });
+  } catch {}
+  const installmentAmount = clientInstallment(amount, installments);
+  await appendChatMessage(c.id, 'user', `Quero pedir um empréstimo de ${fmtBRL(amount)} em ${installments}x.`);
+  await appendChatMessage(c.id, 'bot', `Pedido #${appId} criado pelo chat: ${fmtBRL(amount)} em ${installments}x de ${fmtBRL(installmentAmount)} — total ${fmtBRL(round2(installmentAmount * installments))}. O administrador foi avisado e vai analisar. Você acompanha o resultado na aba “Acompanhar”.`);
+  sendJSON(res, 200, {
+    ok: true, id: appId, source: 'chat',
+    installmentAmount, totalToPay: round2(installmentAmount * installments),
+  });
+});
+
+// ---- Devoluções / estornos (administrador)
+route('GET', '/api/admin/refund-requests', async (req, res) => {
+  const a = await adminFromSession(req, res); if (!a) return;
+  const rows = await db.prepare('SELECT * FROM refund_requests ORDER BY id DESC').all();
+  sendJSON(res, 200, { ok: true, refunds: rows.map(refundRow) });
+});
+
+route('POST', '/api/admin/refund-requests/:id/review', async (req, res, params) => {
+  const a = await adminFromSession(req, res); if (!a) return;
+  const b = await readBody(req);
+  const r = await db.prepare('SELECT * FROM refund_requests WHERE id = ?').get(params.id);
+  if (!r) return sendError(res, 404, 'Pedido de devolução não encontrado.');
+  if (r.status !== 'pending' && r.status !== 'failed') {
+    return sendError(res, 400, 'Este pedido de devolução já foi analisado.');
+  }
+  if (!b.approve) {
+    await db.prepare("UPDATE refund_requests SET status = 'rejected', reviewed_at = ?, reviewed_by_admin_id = ?, updated_at = ? WHERE id = ?")
+      .run(nowISO(), a.admin.id, nowISO(), r.id);
+    await db.prepare('INSERT INTO admin_audit (action, admin_id, target_loan_id, amount, details, created_at) VALUES (?, ?, ?, ?, ?, ?)')
+      .run('refund_rejected', a.admin.id, r.loan_id, r.amount, `Administrador recusou a devolução da parcela ${r.installment} do empréstimo #${r.loan_id} (${fmtBRL(r.amount)}) — cliente ${r.client_name}.`, nowISO());
+    await appendChatMessage(r.client_account_id, 'bot', `Seu pedido de devolução da parcela ${r.installment} do empréstimo #${r.loan_id} (${fmtBRL(r.amount)}) foi recusado pelo administrador.`);
+    return sendJSON(res, 200, { ok: true, status: 'rejected' });
+  }
+  // Aprovar = executar o estorno no Asaas (POST /v3/payments/{id}/refund).
+  // Sem chave do Asaas ou sem cobrança no Asaas para essa parcela, o
+  // pedido fica como erro visível para o administrador — sem travar o
+  // resto e sem mexer no caixa.
+  const settings = await getAsaasSettings();
+  let error = null;
+  let refundId = null;
+  const chargeRow = await db.prepare("SELECT provider_payment_id FROM installment_charges WHERE loan_id = ? AND installment = ? AND provider = 'asaas' AND provider_payment_id IS NOT NULL ORDER BY id DESC LIMIT 1").get(r.loan_id, r.installment);
+  const asaasPaymentId = r.asaas_payment_id || (chargeRow && chargeRow.provider_payment_id);
+  if (!settings || !settings.api_key) {
+    error = 'Asaas não conectado: configure a chave do Asaas na aba Asaas para executar o estorno.';
+  } else if (!asaasPaymentId) {
+    error = 'Não há cobrança no Asaas para esta parcela (pagamento registrado fora do Asaas). O estorno precisa ser feito manualmente pelo Pix.';
+  } else {
+    try {
+      const refund = await asaasRequest(settings, 'POST', `/payments/${asaasPaymentId}/refund`, {
+        value: r.amount,
+        description: r.reason ? `Estorno — ${r.reason}` : `Estorno parcela ${r.installment} — Agora Empréstimos`,
+      });
+      refundId = refund && refund.id ? refund.id : null;
+    } catch (e) {
+      error = `O Asaas recusou o estorno: ${e.message}`;
+    }
+  }
+  if (error) {
+    await db.prepare("UPDATE refund_requests SET status = 'failed', error_message = ?, reviewed_at = ?, reviewed_by_admin_id = ?, updated_at = ? WHERE id = ?")
+      .run(error, nowISO(), a.admin.id, nowISO(), r.id);
+    await db.prepare('INSERT INTO admin_audit (action, admin_id, target_loan_id, amount, details, created_at) VALUES (?, ?, ?, ?, ?, ?)')
+      .run('refund_failed', a.admin.id, r.loan_id, r.amount, `Estorno da parcela ${r.installment} do empréstimo #${r.loan_id} (${fmtBRL(r.amount)}) falhou: ${error}`, nowISO());
+    await appendChatMessage(r.client_account_id, 'bot', `Seu pedido de devolução da parcela ${r.installment} do empréstimo #${r.loan_id} (${fmtBRL(r.amount)}) foi aprovado, mas o estorno não pôde ser executado no Asaas: ${error} O administrador vai resolver.`);
+    return sendJSON(res, 200, { ok: true, status: 'failed', error });
+  }
+  await db.prepare("UPDATE refund_requests SET status = 'refunded', asaas_refund_id = ?, asaas_payment_id = ?, error_message = NULL, reviewed_at = ?, reviewed_by_admin_id = ?, updated_at = ? WHERE id = ?")
+    .run(refundId, asaasPaymentId, nowISO(), a.admin.id, nowISO(), r.id);
+  // Saída no caixa: o valor devolvido ao cliente.
+  await db.prepare("INSERT INTO cash_entries (type, amount, method, description, date, loan_id, created_at) VALUES ('out', ?, 'Pix', ?, ?, ?, ?)")
+    .run(r.amount, `Estorno — parcela ${r.installment} — ${r.client_name} (empréstimo #${r.loan_id})`, todayStr(), r.loan_id, nowISO());
+  await db.prepare('INSERT INTO admin_audit (action, admin_id, target_loan_id, amount, details, created_at) VALUES (?, ?, ?, ?, ?, ?)')
+    .run('refund_approved', a.admin.id, r.loan_id, r.amount, `Administrador aprovou e executou o estorno da parcela ${r.installment} do empréstimo #${r.loan_id} (${fmtBRL(r.amount)}) no Asaas${refundId ? ` (estorno ${refundId})` : ''}. Cliente ${r.client_name}.`, nowISO());
+  await appendChatMessage(r.client_account_id, 'bot', `Seu pedido de devolução foi aprovado e o estorno de ${fmtBRL(r.amount)} (parcela ${r.installment} do empréstimo #${r.loan_id}) foi executado no Asaas.`);
+  sendJSON(res, 200, { ok: true, status: 'refunded', asaasRefundId: refundId });
+});
+
+// Pedido marcado como visto pelo administrador (ele abriu o detalhe).
+route('POST', '/api/application/:id/mark-seen', async (req, res, params) => {
+  const a = await adminFromSession(req, res); if (!a) return;
+  await db.prepare('UPDATE loan_applications SET seen_by_admin = 1 WHERE id = ?').run(params.id);
+  sendJSON(res, 200, { ok: true });
 });
 
 route('GET', '/api/admin/support-chats', async (req, res) => {
@@ -1504,13 +1865,18 @@ route('GET', '/api/summary', async (req, res) => {
   const open = round2(loans.reduce((s, l) => s + l.remaining, 0));
   const overdue = round2(loans.reduce((s, l) => s + l.overdue, 0));
   const pending = (await db.prepare("SELECT COUNT(*) AS n FROM loan_applications WHERE status = 'pending'").get()).n;
-  sendJSON(res, 200, { ok: true, dueToday, receivedToday, open, overdue, pending, loans });
+  const unseenPending = (await db.prepare("SELECT COUNT(*) AS n FROM loan_applications WHERE status = 'pending' AND (seen_by_admin IS NULL OR seen_by_admin = 0)").get()).n;
+  const unseenChatOrders = (await db.prepare("SELECT COUNT(*) AS n FROM loan_applications WHERE status = 'pending' AND source = 'chat' AND (seen_by_admin IS NULL OR seen_by_admin = 0)").get()).n;
+  const pendingRefunds = (await db.prepare("SELECT COUNT(*) AS n FROM refund_requests WHERE status = 'pending'").get()).n;
+  sendJSON(res, 200, { ok: true, dueToday, receivedToday, open, overdue, pending, unseenPending, unseenChatOrders, pendingRefunds, loans });
 });
 
 route('GET', '/api/applications', async (req, res) => {
   const a = await adminFromSession(req, res); if (!a) return;
   const apps = (await db.prepare('SELECT * FROM loan_applications ORDER BY id DESC').all()).map((x) => ({
     ...x,
+    source: x.source || 'form',
+    seenByAdmin: !!x.seen_by_admin,
     approvedAmount: x.approved_amount || null,
     approvedInstallments: x.approved_installments || null,
     installmentAmount: clientInstallment(x.amount, x.installments),
@@ -1518,7 +1884,10 @@ route('GET', '/api/applications', async (req, res) => {
     hasProof: !!(x.proof_data || x.proof_path),
     hasIdDocument: !!x.id_document_data,
   }));
-  sendJSON(res, 200, { ok: true, applications: apps });
+  const unseenPending = (await db.prepare("SELECT COUNT(*) AS n FROM loan_applications WHERE status = 'pending' AND (seen_by_admin IS NULL OR seen_by_admin = 0)").get()).n;
+  const unseenChatOrders = (await db.prepare("SELECT COUNT(*) AS n FROM loan_applications WHERE status = 'pending' AND source = 'chat' AND (seen_by_admin IS NULL OR seen_by_admin = 0)").get()).n;
+  const pendingRefunds = (await db.prepare("SELECT COUNT(*) AS n FROM refund_requests WHERE status = 'pending'").get()).n;
+  sendJSON(res, 200, { ok: true, applications: apps, unseenPending, unseenChatOrders, pendingRefunds });
 });
 
 route('GET', '/api/application/:id', async (req, res, params) => {
@@ -1555,6 +1924,18 @@ route('GET', '/api/application/:id/id-document', async (req, res, params) => {
   sendIdDocument(res, app);
 });
 
+// Comprovante de endereço do cliente na ficha (perfil ou último pedido).
+route('GET', '/api/admin/proof/:cpf', async (req, res, params) => {
+  const a = await adminFromSession(req, res); if (!a) return;
+  const cpf = digits(params.cpf);
+  const account = await db.prepare('SELECT * FROM client_accounts WHERE cpf = ?').get(cpf);
+  const profile = account ? await profileRow(account.id) : null;
+  if (profile && (profile.proof_data || profile.proof_path)) return sendProof(res, profile);
+  const lastApp = await db.prepare('SELECT * FROM loan_applications WHERE cpf = ? AND (proof_data IS NOT NULL OR proof_path IS NOT NULL) ORDER BY id DESC LIMIT 1').get(cpf);
+  if (lastApp && (lastApp.proof_data || lastApp.proof_path)) return sendProof(res, lastApp);
+  return sendError(res, 404, 'Comprovante não encontrado.');
+});
+
 // Documento de identificação do cliente na ficha (perfil ou último pedido).
 route('GET', '/api/admin/id-document/:cpf', async (req, res, params) => {
   const a = await adminFromSession(req, res); if (!a) return;
@@ -1567,11 +1948,11 @@ route('GET', '/api/admin/id-document/:cpf', async (req, res, params) => {
   return sendError(res, 404, 'Documento de identificação não encontrado.');
 });
 
-// Cria o empréstimo a partir de um pedido aprovado, com o valor escolhido
-// (o valor aprovado pelo administrador, ou o valor pedido, quando o cliente
-// escolhe manter o pedido) e a quantidade de parcelas escolhida. Usado tanto
+// Cria o empréstimo a partir de um pedido aprovado, com o valor aprovado
+// pelo administrador e a quantidade de parcelas escolhida. Usado tanto
 // pela aprovação direta (valor igual ao solicitado) quanto pela
-// resposta de aceite do cliente.
+// resposta de aceite do cliente (que só cria o empréstimo quando o cliente
+// aceita o valor aprovado; recusar a contraproposta cancela o pedido).
 async function createLoanFromApproval(app, chosenAmount, chosenInstallments) {
   // Cadastra o cliente no registro do operador, se ainda não existir.
   let client = await db.prepare('SELECT * FROM clients WHERE cpf = ?').get(app.cpf);
@@ -1596,14 +1977,18 @@ async function createLoanFromApproval(app, chosenAmount, chosenInstallments) {
   await db.prepare("INSERT INTO cash_entries (type, amount, method, description, date, loan_id, created_at) VALUES ('out', ?, 'Transferência', ?, ?, ?, ?)")
     .run(chosenAmount, `Empréstimo liberado — ${app.full_name}`, todayStr(), loanId, nowISO());
   const disb = await attemptDisbursement(loan, app);
-  // Sincroniza o cliente no Asaas (sem travar a aprovação).
-  syncAsaasCustomer({
-    name: app.full_name, cpf: app.cpf, email: app.email, phone: app.phone,
-    address_cep: app.address_cep, address_street: app.address_street,
-    address_number: app.address_number, address_neighborhood: app.address_neighborhood,
-    address_city: app.address_city, address_state: app.address_state,
-    pix_key: app.pix_key,
-  }).catch(() => {});
+  // Sincroniza o cliente no Asaas. É aguardado (await): sem await, na
+  // Vercel serverless a migração podia ser interrompida quando a resposta
+  // era enviada. Erros não travam a aprovação.
+  try {
+    await syncAsaasCustomer({
+      name: app.full_name, cpf: app.cpf, email: app.email, phone: app.phone,
+      address_cep: app.address_cep, address_street: app.address_street,
+      address_number: app.address_number, address_neighborhood: app.address_neighborhood,
+      address_city: app.address_city, address_state: app.address_state,
+      pix_key: app.pix_key,
+    });
+  } catch {}
   return { loanId, loan, disbursement: disb };
 }
 
@@ -1632,15 +2017,15 @@ route('POST', '/api/review-application', async (req, res) => {
   }
   // Valor aprovado DIFERENTE do solicitado (maior ou menor): o empréstimo
   // NÃO é criado agora. O pedido fica aguardando o cliente aceitar o valor
-  // aprovado ou manter o valor pedido — só depois da escolha o empréstimo
-  // é criado e o valor é enviado. Valor igual ao solicitado segue o fluxo
-  // direto de sempre.
+  // aprovado ou recusar a contraproposta — só o aceite cria o empréstimo,
+  // com o valor aprovado; a recusa cancela o pedido. Valor igual ao
+  // solicitado segue o fluxo direto de sempre.
   if (approvedAmount !== app.amount) {
     await db.prepare('UPDATE loan_applications SET status = ?, approved_amount = ?, proposed_amount = ?, approved_installments = ? WHERE id = ?')
       .run('awaiting_acceptance', approvedAmount, approvedAmount, approvedInstallments, app.id);
     await db.prepare('INSERT INTO admin_audit (action, admin_id, target_loan_id, amount, details, created_at) VALUES (?, ?, ?, ?, ?, ?)')
       .run('approval_awaiting_acceptance', a.admin.id, null, approvedAmount,
-        `Pedido #${app.id} de ${app.full_name} aprovado por R$ ${approvedAmount.toFixed(2)} em ${approvedInstallments}x (pedido R$ ${app.amount.toFixed(2)} em ${app.installments}x): aguardando o cliente aceitar o valor aprovado ou manter o valor pedido.`, nowISO());
+        `Pedido #${app.id} de ${app.full_name} aprovado por R$ ${approvedAmount.toFixed(2)} em ${approvedInstallments}x (pedido R$ ${app.amount.toFixed(2)} em ${app.installments}x): aguardando o cliente aceitar o valor aprovado ou recusar a contraproposta.`, nowISO());
     return sendJSON(res, 200, { ok: true, status: 'awaiting_acceptance', approvedAmount, approvedInstallments, requestedAmount: app.amount, requestedInstallments: app.installments });
   }
   const result = await createLoanFromApproval(app, approvedAmount, approvedInstallments);
@@ -1764,10 +2149,15 @@ route('POST', '/api/set-loan-status', async (req, res) => {
   const loan = await db.prepare('SELECT * FROM loans WHERE id = ?').get(b.loanId);
   if (!loan) return sendError(res, 404, 'Empréstimo não encontrado.');
   const newStatus = b.status === 'cancelled' ? 'cancelled' : 'active';
-  await db.prepare('UPDATE loans SET status = ? WHERE id = ?').run(newStatus, loan.id);
   if (newStatus === 'cancelled' && loan.status !== 'cancelled') {
-    await auditLoan(a.admin.id, 'cancel_loan', loan, `Empréstimo #${loan.id} de ${loan.client_name} cancelado pelo administrador.`);
+    // Cancelar passa pela lógica compartilhada: para também as cobranças
+    // Pix pendentes no Asaas e marca as cobranças do app como canceladas.
+    try {
+      const result = await cancelLoanInternal(loan, { type: 'admin', adminId: a.admin.id });
+      return sendJSON(res, 200, { ok: true, status: 'cancelled', ...result });
+    } catch (e) { return sendError(res, 400, e.message); }
   }
+  await db.prepare('UPDATE loans SET status = ? WHERE id = ?').run(newStatus, loan.id);
   sendJSON(res, 200, { ok: true });
 });
 
@@ -1797,16 +2187,61 @@ async function deleteLoanFully(loanId) {
   return loan;
 }
 
+// Cancela um empréstimo e para as cobranças futuras dele. Usado pelo
+// administrador e pelo cancelamento pedido pelo cliente no chat.
+// Além de marcar o empréstimo como cancelado, cancela também as
+// cobranças Pix pendentes no Asaas (DELETE /v3/payments/{id}) e marca
+// as cobranças geradas pelo app como canceladas. Falhas no Asaas não
+// impedem o cancelamento local, mas ficam registradas na auditoria e
+// são devolvidas na resposta para o administrador ver.
+async function cancelLoanInternal(loan, actor) {
+  // actor: { type: 'admin' | 'client', adminId }
+  if (loan.status === 'paid') throw new Error('Este empréstimo já está quitado e não pode ser cancelado.');
+  if (loan.status === 'cancelled') throw new Error('Este empréstimo já está cancelado.');
+  await db.prepare("UPDATE loans SET status = 'cancelled' WHERE id = ?").run(loan.id);
+  const charges = await db.prepare('SELECT * FROM installment_charges WHERE loan_id = ? ORDER BY installment, method').all(loan.id);
+  const settings = await getAsaasSettings();
+  const asaasCancelled = [];
+  const asaasFailures = [];
+  let localCancelled = 0;
+  for (const ch of charges) {
+    if (ch.provider === 'asaas' && ch.provider_payment_id &&
+        (ch.provider_status === 'PENDING' || ch.provider_status === 'OVERDUE')) {
+      if (!settings || !settings.api_key) {
+        asaasFailures.push({ chargeId: ch.id, installment: ch.installment, asaasPaymentId: ch.provider_payment_id, error: 'Asaas não conectado: a cobrança pendente não foi cancelada no Asaas.' });
+        continue;
+      }
+      try {
+        await asaasRequest(settings, 'DELETE', `/payments/${ch.provider_payment_id}`);
+        await db.prepare("UPDATE installment_charges SET provider_status = 'DELETED' WHERE id = ?").run(ch.id);
+        asaasCancelled.push({ chargeId: ch.id, installment: ch.installment, asaasPaymentId: ch.provider_payment_id });
+      } catch (e) {
+        asaasFailures.push({ chargeId: ch.id, installment: ch.installment, asaasPaymentId: ch.provider_payment_id, error: e.message });
+      }
+    } else if (ch.provider === 'local' && !ch.provider_status) {
+      await db.prepare("UPDATE installment_charges SET provider_status = 'CANCELLED' WHERE id = ?").run(ch.id);
+      localCancelled++;
+    }
+  }
+  const detail = `Empréstimo #${loan.id} de ${loan.client_name} cancelado ${actor.type === 'client' ? 'a pedido do cliente (chat de atendimento)' : 'pelo administrador'}. As cobranças futuras param e o registro fica no histórico.` +
+    (asaasCancelled.length ? ` ${asaasCancelled.length} cobrança(s) Pix cancelada(s) no Asaas.` : '') +
+    (localCancelled ? ` ${localCancelled} cobrança(s) gerada(s) pelo app cancelada(s).` : '') +
+    (asaasFailures.length ? ` ATENÇÃO: ${asaasFailures.length} cobrança(s) no Asaas não pôde(ram) ser cancelada(s): ${asaasFailures.map((f) => `parcela ${f.installment} (${f.error})`).join('; ')}` : '');
+  await auditLoan(actor.adminId || null, 'cancel_loan', loan, detail);
+  return { asaasCancelled, asaasFailures, localCancelled };
+}
+
 route('POST', '/api/cancel-loan', async (req, res) => {
   const a = await adminFromSession(req, res); if (!a) return;
   const b = await readBody(req);
   const loan = await db.prepare('SELECT * FROM loans WHERE id = ?').get(b.loanId);
   if (!loan) return sendError(res, 404, 'Empréstimo não encontrado.');
-  if (loan.status === 'paid') return sendError(res, 400, 'Este empréstimo já está quitado e não pode ser cancelado.');
-  if (loan.status === 'cancelled') return sendError(res, 400, 'Este empréstimo já está cancelado.');
-  await db.prepare("UPDATE loans SET status = 'cancelled' WHERE id = ?").run(loan.id);
-  await auditLoan(a.admin.id, 'cancel_loan', loan, `Empréstimo #${loan.id} de ${loan.client_name} cancelado pelo administrador. As cobranças futuras param e o registro fica no histórico.`);
-  sendJSON(res, 200, { ok: true, status: 'cancelled' });
+  try {
+    const result = await cancelLoanInternal(loan, { type: 'admin', adminId: a.admin.id });
+    sendJSON(res, 200, { ok: true, status: 'cancelled', ...result });
+  } catch (e) {
+    return sendError(res, 400, e.message);
+  }
 });
 
 route('POST', '/api/delete-loan', async (req, res) => {
@@ -1978,8 +2413,14 @@ route('POST', '/api/asaas-settings', async (req, res) => {
     api_key = excluded.api_key, account_name = excluded.account_name, last_checked_at = excluded.last_checked_at`)
     .run(accountCpf, environment, apiKey, accountName, nowISO(), nowISO());
   // Migra os clientes que já existiam para a área de clientes do Asaas.
-  syncAllCustomers().catch(() => {});
-  sendJSON(res, 200, { ok: true, settings: await asaasPublicSettings() });
+  // É aguardado (await) de propósito: sem await, na Vercel serverless a
+  // migração podia ser interrompida quando a resposta era enviada, e os
+  // clientes que já existiam nunca chegavam ao Asaas mesmo com a chave
+  // configurada. O resultado da migração volta na resposta para o
+  // administrador ver quantos foram e quantos falharam.
+  let migration = { done: 0, failed: 0 };
+  try { migration = await syncAllCustomers(); } catch (e) { migration = { done: 0, failed: 0, error: e.message }; }
+  sendJSON(res, 200, { ok: true, settings: await asaasPublicSettings(), migration });
 });
 
 route('POST', '/api/test-asaas', async (req, res) => {

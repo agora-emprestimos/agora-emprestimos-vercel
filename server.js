@@ -285,7 +285,16 @@ async function initDb() {
   // Comprovante de endereço em base64 (o disco da Vercel é efêmero).
   try { await db.exec('ALTER TABLE client_profiles ADD COLUMN proof_data TEXT'); } catch {}
   try { await db.exec('ALTER TABLE loan_applications ADD COLUMN proof_data TEXT'); } catch {}
+  // Documento de identificação com foto (RG ou CNH), em base64, nos mesmos
+  // moldes do comprovante: guardado no perfil e copiado para o pedido.
+  try { await db.exec('ALTER TABLE client_profiles ADD COLUMN id_document_data TEXT'); } catch {}
+  try { await db.exec('ALTER TABLE client_profiles ADD COLUMN id_document_filename TEXT'); } catch {}
+  try { await db.exec('ALTER TABLE client_profiles ADD COLUMN id_document_mimetype TEXT'); } catch {}
+  try { await db.exec('ALTER TABLE loan_applications ADD COLUMN id_document_data TEXT'); } catch {}
+  try { await db.exec('ALTER TABLE loan_applications ADD COLUMN id_document_filename TEXT'); } catch {}
+  try { await db.exec('ALTER TABLE loan_applications ADD COLUMN id_document_mimetype TEXT'); } catch {}
   await seedSupportAnswers();
+  await migrateSupportAnswers();
 }
 
 // Garante initDb() uma única vez por processo, mesmo com requisições
@@ -321,7 +330,7 @@ function defaultApprovalInstallments(requested) {
 const DEFAULT_SUPPORT_ANSWERS = [
   { key: 'pedir', topic: 'Como pedir um empréstimo',
     keywords: 'pedir,solicitar,como pego,como faco,quero um emprestimo,pedido,como pedir',
-    answer: 'Para pedir um empréstimo, entre na área do cliente, toque em “Solicitar” e informe o valor de R$ 10,00 a R$ 500,00, o número de parcelas diárias (de 5 a 60), seu endereço completo com comprovante e a conta ou chave Pix para o depósito. O pedido vai para a análise do administrador e você acompanha o resultado na aba “Acompanhar”.' },
+    answer: 'Para pedir um empréstimo, entre na área do cliente, toque em “Solicitar” e informe o valor de R$ 10,00 a R$ 500,00, o número de parcelas diárias (de 5 a 60), seu endereço completo com comprovante, o documento de identificação com foto (RG ou CNH) e a chave Pix para o depósito. O pedido vai para a análise do administrador e você acompanha o resultado na aba “Acompanhar”.' },
   { key: 'juros', topic: 'Juros e parcelas',
     keywords: 'juros,parcela,taxa,quanto custa,simular,simulacao,valor da parcela',
     answer: 'Os juros são de 7% sobre o valor total em cada parcela. A parcela é calculada assim: (valor total ÷ nº de parcelas) + 7% do valor total. Exemplo: R$ 100,00 em 5 parcelas = R$ 27,00 por parcela, total de R$ 135,00. As parcelas são diárias.' },
@@ -330,16 +339,16 @@ const DEFAULT_SUPPORT_ANSWERS = [
     answer: 'Para pagar uma parcela, abra a aba “Acompanhar”, toque em “Pagar via Pix” na parcela e copie o código Pix ou use o QR Code. Você também pode pagar por boleto. Depois do pagamento, a baixa aparece na sua área do cliente.' },
   { key: 'prazo', topic: 'Prazo de análise e aprovação',
     keywords: 'aprova,analise,prazo,demora,quando,aprovacao,analisado',
-    answer: 'A análise é feita pelo administrador: ele confere seus dados, o comprovante de endereço e a conta para depósito e aprova ou recusa o pedido. Assim que a análise termina, o resultado aparece na aba “Acompanhar”. Se aprovado, o valor é enviado para a sua conta ou chave Pix.' },
+    answer: 'A análise é feita pelo administrador: ele confere seus dados, o comprovante de endereço e o documento de identificação e aprova ou recusa o pedido. Assim que a análise termina, o resultado aparece na aba “Acompanhar”. Se aprovado, o valor é enviado para a sua chave Pix.' },
   { key: 'limite', topic: 'Limite de crédito',
     keywords: 'limite,credito,aprovado,quanto posso pedir',
     answer: 'O limite de crédito é definido pelo administrador na análise de cada cliente, de R$ 10,00 a R$ 500,00. Você só consegue pedir até o seu limite aprovado, que aparece na sua área do cliente. Se ainda não tiver limite, sua análise está em andamento.' },
   { key: 'documentos', topic: 'Documentos necessários',
     keywords: 'documento,comprovante,endereco,conta,banco,preciso de que,rg,cpf',
-    answer: 'Para pedir um empréstimo você precisa de: CPF válido, e-mail, telefone com DDD, endereço completo com comprovante de endereço (foto ou PDF) e conta bancária com chave Pix para o depósito. Seus dados ficam salvos e já vêm preenchidos na próxima solicitação.' },
+    answer: 'Para pedir um empréstimo você precisa de: CPF válido, e-mail, telefone com DDD, endereço completo com comprovante de endereço (foto ou PDF), documento de identificação com foto (RG ou CNH) e chave Pix para o depósito. Seus dados ficam salvos e já vêm preenchidos na próxima solicitação.' },
   { key: 'aprovado', topic: 'Falar sobre um empréstimo aprovado',
     keywords: 'aprovado,recebi,deposito,recebi o valor,emprestimo aprovado,caiu,liberado',
-    answer: 'Quando seu empréstimo é aprovado, o valor é enviado para a sua conta ou chave Pix informada no pedido. O administrador pode aprovar um valor maior ou menor que o pedido, dentro de R$ 10,00 a R$ 500,00 — nesse caso, você vê o valor solicitado e o valor aprovado na aba “Acompanhar”, e as parcelas já são calculadas com o valor aprovado.' },
+    answer: 'Quando seu empréstimo é aprovado, o valor é enviado para a sua chave Pix informada no pedido. O administrador pode aprovar um valor maior ou menor que o pedido, dentro de R$ 10,00 a R$ 500,00 — nesse caso, você vê o valor solicitado e o valor aprovado na aba “Acompanhar”, escolhe o valor que quer receber e as parcelas são calculadas com o valor escolhido.' },
   { key: 'senha', topic: 'Senha e conta',
     keywords: 'senha,esqueci,trocar senha,minha conta,cadastro,telefone,troquei de numero',
     answer: 'Se esqueceu a senha, toque em “Esqueci minha senha” na tela de entrada e informe CPF, e-mail e telefone do mesmo cadastro para criar uma nova senha. Se trocou de número, use “Troquei meu número” com e-mail, CPF e senha. Na aba “Minha conta” você também pode trocar nome, telefone e senha.' },
@@ -353,6 +362,24 @@ async function seedSupportAnswers() {
   if (count > 0) return;
   const ins = db.prepare('INSERT INTO support_answers (key, topic, keywords, answer, updated_at) VALUES (?, ?, ?, ?, ?)');
   for (const a of DEFAULT_SUPPORT_ANSWERS) await ins.run(a.key, a.topic, a.keywords, a.answer, nowISO());
+}
+// Migração das respostas do atendimento: o depósito passou a ser só via
+// chave Pix (sem conta bancária) e o cadastro passou a pedir o documento de
+// identificação com foto. Só atualiza a resposta quando ela ainda é
+// exatamente o texto padrão antigo — se o administrador editou a resposta,
+// a edição dele é preservada.
+async function migrateSupportAnswers() {
+  const oldAnswers = {
+    pedir: 'Para pedir um empréstimo, entre na área do cliente, toque em “Solicitar” e informe o valor de R$ 10,00 a R$ 500,00, o número de parcelas diárias (de 5 a 60), seu endereço completo com comprovante e a conta ou chave Pix para o depósito. O pedido vai para a análise do administrador e você acompanha o resultado na aba “Acompanhar”.',
+    prazo: 'A análise é feita pelo administrador: ele confere seus dados, o comprovante de endereço e a conta para depósito e aprova ou recusa o pedido. Assim que a análise termina, o resultado aparece na aba “Acompanhar”. Se aprovado, o valor é enviado para a sua conta ou chave Pix.',
+    documentos: 'Para pedir um empréstimo você precisa de: CPF válido, e-mail, telefone com DDD, endereço completo com comprovante de endereço (foto ou PDF) e conta bancária com chave Pix para o depósito. Seus dados ficam salvos e já vêm preenchidos na próxima solicitação.',
+    aprovado: 'Quando seu empréstimo é aprovado, o valor é enviado para a sua conta ou chave Pix informada no pedido. O administrador pode aprovar um valor maior ou menor que o pedido, dentro de R$ 10,00 a R$ 500,00 — nesse caso, você vê o valor solicitado e o valor aprovado na aba “Acompanhar”, e as parcelas já são calculadas com o valor aprovado.',
+  };
+  for (const a of DEFAULT_SUPPORT_ANSWERS) {
+    if (!oldAnswers[a.key]) continue;
+    await db.prepare('UPDATE support_answers SET answer = ?, updated_at = ? WHERE key = ? AND answer = ?')
+      .run(a.answer, nowISO(), a.key, oldAnswers[a.key]);
+  }
 }
  // seedSupportAnswers() é chamado após os helpers, abaixo.
 
@@ -455,27 +482,47 @@ async function createSession(role, accountId) {
     .run(token, role, accountId, nowISO(), expires);
   return token;
 }
-// Comprovante de endereço: o conteúdo vai para o banco em base64
-// (coluna proof_data), nunca para arquivo em disco — o disco da Vercel é
-// efêmero e some a cada invocação serverless. Limite de 3 MB: o corpo da
+// Upload de arquivo para o banco em base64 (o disco da Vercel é efêmero e
+// some a cada invocação serverless): vale para o comprovante de endereço e
+// para o documento de identificação com foto. Limite de 3 MB: o corpo da
 // requisição na Vercel grátis aceita no máximo 4,5 MB e o base64 aumenta o
 // tamanho em ~33% (3 MB de arquivo viram ~4 MB de JSON).
+function saveUpload(file, label) {
+  if (!file || !file.dataBase64) return null;
+  const buf = Buffer.from(file.dataBase64, 'base64');
+  if (buf.length > 3 * 1024 * 1024) throw new Error(`${label} muito grande (máx. 3 MB).`);
+  return { data: file.dataBase64, filename: file.fileName || label.toLowerCase(), mimetype: file.mimeType || 'application/octet-stream' };
+}
+// Comprovante de endereço: o conteúdo vai para o banco em base64
+// (coluna proof_data), nunca para arquivo em disco.
 function saveProof(proof) {
-  if (!proof || !proof.dataBase64) return null;
-  const buf = Buffer.from(proof.dataBase64, 'base64');
-  if (buf.length > 3 * 1024 * 1024) throw new Error('Comprovante muito grande (máx. 3 MB).');
-  return { data: proof.dataBase64, filename: proof.fileName || 'comprovante', mimetype: proof.mimeType || 'application/octet-stream' };
+  return saveUpload(proof, 'Comprovante');
+}
+// Documento de identificação com foto (RG ou CNH), nos mesmos moldes do
+// comprovante (coluna id_document_data).
+function saveIdDocument(doc) {
+  return saveUpload(doc, 'Documento de identificação');
+}
+// Serve um arquivo guardado no banco (base64).
+function sendFile(res, data, mimetype, filename) {
+  if (!data) { sendError(res, 404, 'Arquivo não encontrado.'); return; }
+  const buf = Buffer.from(data, 'base64');
+  res.writeHead(200, {
+    'Content-Type': mimetype || 'application/octet-stream',
+    'Content-Length': buf.length,
+    'Content-Disposition': `inline; filename="${filename || 'arquivo'}"`,
+  });
+  res.end(buf);
 }
 // Serve um comprovante guardado no banco (base64) como arquivo.
 function sendProof(res, row) {
   if (!row || !row.proof_data) { sendError(res, 404, 'Nenhum comprovante salvo.'); return; }
-  const buf = Buffer.from(row.proof_data, 'base64');
-  res.writeHead(200, {
-    'Content-Type': row.proof_mimetype || 'application/octet-stream',
-    'Content-Length': buf.length,
-    'Content-Disposition': `inline; filename="${row.proof_filename || 'comprovante'}"`,
-  });
-  res.end(buf);
+  sendFile(res, row.proof_data, row.proof_mimetype, row.proof_filename || 'comprovante');
+}
+// Serve o documento de identificação guardado no banco (base64).
+function sendIdDocument(res, row) {
+  if (!row || !row.id_document_data) { sendError(res, 404, 'Nenhum documento de identificação salvo.'); return; }
+  sendFile(res, row.id_document_data, row.id_document_mimetype, row.id_document_filename || 'documento');
 }
 
 // -------------------------------------------------------------------- Asaas
@@ -534,8 +581,9 @@ function pixKeyType(key) {
 }
 async function syncAsaasCustomer(data) {
   // data: {name, cpf, email, phone, address_cep, address_street, address_number,
-  //  address_neighborhood, address_city, address_state, bank_name, bank_agency,
-  //  bank_account, pix_key}
+  //  address_neighborhood, address_city, address_state, pix_key}
+  // A sincronização com o Asaas não usa conta bancária: o depósito é só
+  // via chave Pix.
   const settings = await getAsaasSettings();
   const cpf = digits(data.cpf);
   if (!settings || !settings.api_key) {
@@ -545,7 +593,6 @@ async function syncAsaasCustomer(data) {
   try {
     const found = await asaasRequest(settings, 'GET', `/customers?cpfCnpj=${cpf}`);
     const notes = [
-      data.bank_name ? `Banco: ${data.bank_name} Ag. ${data.bank_agency || ''} Conta ${data.bank_account || ''}` : null,
       data.pix_key ? `Pix: ${data.pix_key}` : null,
       data.address_city && data.address_state ? `Cidade/UF: ${data.address_city}/${data.address_state}` : null,
     ].filter(Boolean).join(' | ');
@@ -577,40 +624,25 @@ async function syncAsaasCustomer(data) {
 }
 async function attemptDisbursement(loan, app) {
   const settings = await getAsaasSettings();
-  const dest = app.pix_key
-    ? `Pix ${app.pix_key}`
-    : `${app.bank_name} · Ag. ${app.bank_agency} · Conta ${app.bank_account}`;
+  // O depósito é só via chave Pix: sem chave Pix não há envio.
+  const dest = app.pix_key ? `Pix ${app.pix_key}` : 'Chave Pix não informada';
   const insert = db.prepare(`INSERT INTO loan_transfers
     (loan_id, application_id, amount, destination, method, provider, provider_transfer_id, provider_status, status, error_message, created_at)
     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
   if (!settings || !settings.api_key) {
-    await insert.run(loan.id, app.id, loan.amount, dest, app.pix_key ? 'pix' : 'bank_account',
+    await insert.run(loan.id, app.id, loan.amount, dest, 'pix',
       'local', null, null, 'pending', 'Asaas não conectado: envio ainda não feito pelo Asaas. Conecte o Asaas na aba Asaas e use “Enviar pelo Asaas” neste envio, ou faça a transferência por fora e acompanhe por aqui.', nowISO());
     return { ok: false, pending: true };
   }
   try {
-    let body;
-    let method = 'bank_account';
-    if (app.pix_key) {
-      method = 'pix';
-      body = { value: loan.amount, pixAddressKey: app.pix_key, pixKeyType: pixKeyType(app.pix_key) };
-    } else {
-      body = {
-        value: loan.amount,
-        bankAccount: {
-          bankName: app.bank_name,
-          agency: app.bank_agency,
-          account: app.bank_account,
-          accountType: app.bank_account_type === 'poupanca' ? 'POUPANCA' : 'CONTA_CORRENTE',
-        },
-      };
-    }
+    if (!app.pix_key) throw new Error('Informe a chave Pix do cliente para o envio.');
+    const body = { value: loan.amount, pixAddressKey: app.pix_key, pixKeyType: pixKeyType(app.pix_key) };
     const tr = await asaasRequest(settings, 'POST', '/transfers', body);
-    await insert.run(loan.id, app.id, loan.amount, dest, method, 'asaas',
+    await insert.run(loan.id, app.id, loan.amount, dest, 'pix', 'asaas',
       tr.id || null, tr.status || 'PENDING', 'pending', null, nowISO());
     return { ok: true, providerTransferId: tr.id, status: tr.status };
   } catch (e) {
-    await insert.run(loan.id, app.id, loan.amount, dest, app.pix_key ? 'pix' : 'bank_account',
+    await insert.run(loan.id, app.id, loan.amount, dest, 'pix',
       'asaas', null, null, 'failed', `O Asaas recusou a operação: ${e.message}`, nowISO());
     return { ok: false, error: e.message };
   }
@@ -741,13 +773,11 @@ async function buildCustomerOverview(cpfRaw) {
       addressNeighborhood: src ? src.address_neighborhood : null,
       addressCity: src ? src.address_city : null,
       addressState: src ? src.address_state : null,
-      bankName: src ? src.bank_name : null,
-      bankAgency: src ? src.bank_agency : null,
-      bankAccount: src ? src.bank_account : null,
-      bankAccountType: src ? src.bank_account_type : null,
       pixKey: src ? src.pix_key : null,
       hasProof: !!((profile && (profile.proof_data || profile.proof_path)) || (lastApp && (lastApp.proof_data || lastApp.proof_path))),
       proofFileName: (profile && profile.proof_filename) || (lastApp && lastApp.proof_filename) || null,
+      hasIdDocument: !!((profile && profile.id_document_data) || (lastApp && lastApp.id_document_data)),
+      idDocumentFileName: (profile && profile.id_document_filename) || (lastApp && lastApp.id_document_filename) || null,
     },
     asaas: {
       connected: asaasConnected,
@@ -940,18 +970,15 @@ route('GET', '/api/my-account', async (req, res) => {
       addressCep: profile.address_cep, addressStreet: profile.address_street,
       addressNumber: profile.address_number, addressComplement: profile.address_complement,
       addressNeighborhood: profile.address_neighborhood, addressCity: profile.address_city,
-      addressState: profile.address_state, bankName: profile.bank_name,
-      bankAgency: profile.bank_agency, bankAccount: profile.bank_account,
-      bankAccountType: profile.bank_account_type, pixKey: profile.pix_key,
+      addressState: profile.address_state, pixKey: profile.pix_key,
       hasProof: !!(profile.proof_data || profile.proof_path), proofFileName: profile.proof_filename,
+      hasIdDocument: !!profile.id_document_data, idDocumentFileName: profile.id_document_filename,
     } : null,
     applications: apps.map((a) => {
       // Parcelas efetivas do pedido aprovado: as parcelas escolhidas na
-      // aprovação, exceto quando o cliente manteve o valor pedido (aí valem
-      // as parcelas que ele pediu). Antes da aprovação, valem as pedidas.
-      const effInstallments = a.status === 'approved' && a.acceptance_choice === 'requested'
-        ? a.installments
-        : (a.approved_installments || a.installments);
+      // aprovação ou no aceite do cliente (guardadas em approved_installments).
+      // Antes da aprovação, valem as pedidas.
+      const effInstallments = a.approved_installments || a.installments;
       const effAmount = a.approved_amount || a.amount;
       return {
         id: a.id, amount: a.amount, approvedAmount: a.approved_amount || null,
@@ -982,7 +1009,7 @@ route('GET', '/api/my-applications', async (req, res) => {
   });
 });
 
-// Notificações do cliente: pedidos aprovados por valor maior que o pedido,
+// Notificações do cliente: pedidos aprovados por valor diferente do pedido,
 // aguardando o cliente aceitar o valor aprovado ou manter o valor pedido.
 route('GET', '/api/client/notifications', async (req, res) => {
   const c = await clientFromSession(req, res); if (!c) return;
@@ -1025,11 +1052,21 @@ route('POST', '/api/client/applications/:id/respond-acceptance', async (req, res
   }
   const proposed = app.proposed_amount || app.approved_amount;
   const chosenAmount = b.choice === 'approved' ? proposed : app.amount;
-  // Valor aprovado → valor aprovado + parcelas escolhidas pelo administrador;
-  // valor pedido → valor pedido + parcelas que o cliente pediu.
-  const chosenInstallments = b.choice === 'approved'
-    ? (app.approved_installments || app.installments)
-    : app.installments;
+  // Parcelas: o cliente pode ajustar a quantidade no cartão de aceite
+  // (só 5, 10, 13, 15, 20, 25 ou 30); a quantidade escolhida vale para o
+  // valor que ele escolheu receber. Sem escolha, valem as parcelas da
+  // aprovação (valor aprovado) ou as parcelas pedidas (valor pedido).
+  let chosenInstallments;
+  if (b.installments !== undefined && b.installments !== null && b.installments !== '') {
+    chosenInstallments = Number(b.installments);
+    if (!APPROVAL_INSTALLMENTS.includes(chosenInstallments)) {
+      return sendError(res, 400, 'A quantidade de parcelas deve ser 5, 10, 13, 15, 20, 25 ou 30.');
+    }
+  } else {
+    chosenInstallments = b.choice === 'approved'
+      ? (app.approved_installments || app.installments)
+      : app.installments;
+  }
   const result = await createLoanFromApproval(app, chosenAmount, chosenInstallments);
   await db.prepare('UPDATE loan_applications SET acceptance_choice = ?, acceptance_responded_at = ? WHERE id = ?')
     .run(b.choice, nowISO(), app.id);
@@ -1046,6 +1083,10 @@ route('POST', '/api/update-client-profile', async (req, res) => {
   if (b.proof) {
     try { proof = saveProof(b.proof); } catch (e) { return sendError(res, 400, e.message); }
   }
+  let idDocument = null;
+  if (b.idDocument) {
+    try { idDocument = saveIdDocument(b.idDocument); } catch (e) { return sendError(res, 400, e.message); }
+  }
   const old = await profileRow(c.id);
   const row = {
     address_cep: b.addressCep || (old && old.address_cep),
@@ -1055,43 +1096,43 @@ route('POST', '/api/update-client-profile', async (req, res) => {
     address_neighborhood: b.addressNeighborhood || (old && old.address_neighborhood),
     address_city: b.addressCity || (old && old.address_city),
     address_state: b.addressState || (old && old.address_state),
-    bank_name: b.bankName || (old && old.bank_name),
-    bank_agency: b.bankAgency || (old && old.bank_agency),
-    bank_account: b.bankAccount || (old && old.bank_account),
-    bank_account_type: b.bankAccountType || (old && old.bank_account_type),
     pix_key: b.pixKey !== undefined ? b.pixKey : (old && old.pix_key),
     proof_path: proof ? proof.filename : (old && old.proof_path),
     proof_data: proof ? proof.data : (old && old.proof_data),
     proof_filename: proof ? proof.filename : (old && old.proof_filename),
     proof_mimetype: proof ? proof.mimetype : (old && old.proof_mimetype),
+    id_document_data: idDocument ? idDocument.data : (old && old.id_document_data),
+    id_document_filename: idDocument ? idDocument.filename : (old && old.id_document_filename),
+    id_document_mimetype: idDocument ? idDocument.mimetype : (old && old.id_document_mimetype),
   };
+  if (!row.pix_key) return sendError(res, 400, 'Informe a chave Pix para o depósito.');
   await db.prepare(`INSERT INTO client_profiles (client_account_id, address_cep, address_street, address_number,
-    address_complement, address_neighborhood, address_city, address_state, bank_name, bank_agency,
-    bank_account, bank_account_type, pix_key, proof_path, proof_data, proof_filename, proof_mimetype, updated_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    address_complement, address_neighborhood, address_city, address_state,
+    pix_key, proof_path, proof_data, proof_filename, proof_mimetype,
+    id_document_data, id_document_filename, id_document_mimetype, updated_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(client_account_id) DO UPDATE SET address_cep = excluded.address_cep,
     address_street = excluded.address_street, address_number = excluded.address_number,
     address_complement = excluded.address_complement, address_neighborhood = excluded.address_neighborhood,
     address_city = excluded.address_city, address_state = excluded.address_state,
-    bank_name = excluded.bank_name, bank_agency = excluded.bank_agency,
-    bank_account = excluded.bank_account, bank_account_type = excluded.bank_account_type,
     pix_key = excluded.pix_key, proof_path = excluded.proof_path,
     proof_data = excluded.proof_data,
     proof_filename = excluded.proof_filename, proof_mimetype = excluded.proof_mimetype,
+    id_document_data = excluded.id_document_data,
+    id_document_filename = excluded.id_document_filename, id_document_mimetype = excluded.id_document_mimetype,
     updated_at = excluded.updated_at`)
     .run(c.id, row.address_cep, row.address_street, row.address_number, row.address_complement,
-      row.address_neighborhood, row.address_city, row.address_state, row.bank_name, row.bank_agency,
-      row.bank_account, row.bank_account_type, row.pix_key, row.proof_path, row.proof_data, row.proof_filename,
-      row.proof_mimetype, nowISO());
+      row.address_neighborhood, row.address_city, row.address_state,
+      row.pix_key, row.proof_path, row.proof_data, row.proof_filename,
+      row.proof_mimetype, row.id_document_data, row.id_document_filename, row.id_document_mimetype, nowISO());
   syncAsaasCustomer({
     name: c.name, cpf: c.cpf, email: c.email, phone: c.phone,
     address_cep: row.address_cep, address_street: row.address_street,
     address_number: row.address_number, address_neighborhood: row.address_neighborhood,
     address_city: row.address_city, address_state: row.address_state,
-    bank_name: row.bank_name, bank_agency: row.bank_agency, bank_account: row.bank_account,
     pix_key: row.pix_key,
   }).catch(() => {});
-  sendJSON(res, 200, { ok: true, profile: { ...row, hasProof: !!(row.proof_data || row.proof_path) } });
+  sendJSON(res, 200, { ok: true, profile: { ...row, hasProof: !!(row.proof_data || row.proof_path), hasIdDocument: !!row.id_document_data } });
 });
 
 route('GET', '/api/my-proof', async (req, res) => {
@@ -1099,6 +1140,13 @@ route('GET', '/api/my-proof', async (req, res) => {
   const p = await profileRow(c.id);
   if (!p || !(p.proof_data || p.proof_path)) return sendError(res, 404, 'Nenhum comprovante salvo.');
   sendProof(res, p);
+});
+
+route('GET', '/api/my-id-document', async (req, res) => {
+  const c = await clientFromSession(req, res); if (!c) return;
+  const p = await profileRow(c.id);
+  if (!p || !p.id_document_data) return sendError(res, 404, 'Nenhum documento de identificação salvo.');
+  sendIdDocument(res, p);
 });
 
 route('POST', '/api/update-client-account', async (req, res) => {
@@ -1129,7 +1177,6 @@ route('POST', '/api/sync-my-asaas', async (req, res) => {
     address_cep: p && p.address_cep, address_street: p && p.address_street,
     address_number: p && p.address_number, address_neighborhood: p && p.address_neighborhood,
     address_city: p && p.address_city, address_state: p && p.address_state,
-    bank_name: p && p.bank_name, bank_agency: p && p.bank_agency, bank_account: p && p.bank_account,
     pix_key: p && p.pix_key,
   });
   sendJSON(res, 200, { ok: r.ok, ...r });
@@ -1174,17 +1221,12 @@ route('POST', '/api/submit-application', async (req, res) => {
     city: b.addressCity || (profile && profile.address_city),
     state: b.addressState || (profile && profile.address_state),
   };
-  const bank = {
-    name: b.bankName || (profile && profile.bank_name),
-    agency: b.bankAgency || (profile && profile.bank_agency),
-    account: b.bankAccount || (profile && profile.bank_account),
-    type: b.bankAccountType || (profile && profile.bank_account_type) || 'corrente',
-  };
   if (!address.cep || !address.street || !address.number || !address.neighborhood || !address.city || !address.state) {
     return sendError(res, 400, 'Informe o endereço completo com CEP, rua, número, bairro, cidade e estado.');
   }
-  if (!bank.name || !bank.agency || !bank.account) {
-    return sendError(res, 400, 'Informe o banco, a agência e a conta para o depósito.');
+  const pixKey = String(b.pixKey !== undefined ? b.pixKey : (profile && profile.pix_key) || '').trim();
+  if (!pixKey) {
+    return sendError(res, 400, 'Informe a chave Pix para o depósito.');
   }
   let proof = null;
   if (b.proof) {
@@ -1194,43 +1236,54 @@ route('POST', '/api/submit-application', async (req, res) => {
   } else {
     return sendError(res, 400, 'Envie o comprovante de endereço (foto ou PDF).');
   }
-  const pixKey = b.pixKey !== undefined ? b.pixKey : (profile && profile.pix_key) || '';
+  let idDocument = null;
+  if (b.idDocument) {
+    try { idDocument = saveIdDocument(b.idDocument); } catch (e) { return sendError(res, 400, e.message); }
+  } else if (profile && profile.id_document_data) {
+    idDocument = { data: profile.id_document_data, filename: profile.id_document_filename, mimetype: profile.id_document_mimetype };
+  } else {
+    return sendError(res, 400, 'Envie o documento de identificação com foto (RG ou CNH).');
+  }
   const info = await db.prepare(`INSERT INTO loan_applications
     (client_account_id, full_name, cpf, email, phone, address_cep, address_street, address_number,
      address_complement, address_neighborhood, address_city, address_state, proof_path, proof_data, proof_filename,
-     proof_mimetype, bank_name, bank_agency, bank_account, bank_account_type, pix_key, amount, installments,
+     proof_mimetype, id_document_data, id_document_filename, id_document_mimetype,
+     bank_name, bank_agency, bank_account, bank_account_type, pix_key, amount, installments,
      status, created_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)`)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', '', '', 'corrente', ?, ?, ?, 'pending', ?)`)
     .run(account ? account.id : null, fullName, cpf, email, phone, address.cep, address.street,
       address.number, address.complement, address.neighborhood, address.city, address.state,
-      proof.filename, proof.data, proof.filename, proof.mimetype, bank.name, bank.agency, bank.account, bank.type,
+      proof.filename, proof.data, proof.filename, proof.mimetype,
+      idDocument.data, idDocument.filename, idDocument.mimetype,
       pixKey, amount, installments, nowISO());
   const appId = Number(info.lastInsertRowid);
   // Salva/atualiza o perfil do cliente com os dados da solicitação.
   if (account) {
     await db.prepare(`INSERT INTO client_profiles (client_account_id, address_cep, address_street, address_number,
-      address_complement, address_neighborhood, address_city, address_state, bank_name, bank_agency,
-      bank_account, bank_account_type, pix_key, proof_path, proof_data, proof_filename, proof_mimetype, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      address_complement, address_neighborhood, address_city, address_state,
+      pix_key, proof_path, proof_data, proof_filename, proof_mimetype,
+      id_document_data, id_document_filename, id_document_mimetype, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(client_account_id) DO UPDATE SET address_cep = excluded.address_cep,
       address_street = excluded.address_street, address_number = excluded.address_number,
       address_complement = excluded.address_complement, address_neighborhood = excluded.address_neighborhood,
       address_city = excluded.address_city, address_state = excluded.address_state,
-      bank_name = excluded.bank_name, bank_agency = excluded.bank_agency,
-      bank_account = excluded.bank_account, bank_account_type = excluded.bank_account_type,
       pix_key = excluded.pix_key, proof_path = excluded.proof_path,
       proof_data = excluded.proof_data,
       proof_filename = excluded.proof_filename, proof_mimetype = excluded.proof_mimetype,
+      id_document_data = excluded.id_document_data,
+      id_document_filename = excluded.id_document_filename, id_document_mimetype = excluded.id_document_mimetype,
       updated_at = excluded.updated_at`)
       .run(account.id, address.cep, address.street, address.number, address.complement,
-        address.neighborhood, address.city, address.state, bank.name, bank.agency, bank.account,
-        bank.type, pixKey, proof.filename, proof.data, proof.filename, proof.mimetype, nowISO());
+        address.neighborhood, address.city, address.state,
+        pixKey, proof.filename, proof.data, proof.filename, proof.mimetype,
+        idDocument.data, idDocument.filename, idDocument.mimetype, nowISO());
   }
   syncAsaasCustomer({
     name: fullName, cpf, email, phone,
     address_cep: address.cep, address_street: address.street, address_number: address.number,
     address_neighborhood: address.neighborhood, address_city: address.city, address_state: address.state,
-    bank_name: bank.name, bank_agency: bank.agency, bank_account: bank.account, pix_key: pixKey,
+    pix_key: pixKey,
   }).catch(() => {});
   sendJSON(res, 200, {
     ok: true, id: appId,
@@ -1375,8 +1428,7 @@ route('POST', '/api/generate-charge', async (req, res) => {
         address_number: app ? app.address_number : undefined,
         address_neighborhood: app ? app.address_neighborhood : undefined,
         address_city: app ? app.address_city : undefined, address_state: app ? app.address_state : undefined,
-        bank_name: app ? app.bank_name : undefined, bank_agency: app ? app.bank_agency : undefined,
-        bank_account: app ? app.bank_account : undefined, pix_key: app ? app.pix_key : undefined,
+        pix_key: app ? app.pix_key : undefined,
       });
       const customerId = cust.asaasCustomerId;
       if (!customerId) throw new Error('Não foi possível criar o cliente no Asaas.');
@@ -1464,6 +1516,7 @@ route('GET', '/api/applications', async (req, res) => {
     installmentAmount: clientInstallment(x.amount, x.installments),
     totalToPay: round2(clientInstallment(x.amount, x.installments) * x.installments),
     hasProof: !!(x.proof_data || x.proof_path),
+    hasIdDocument: !!x.id_document_data,
   }));
   sendJSON(res, 200, { ok: true, applications: apps });
 });
@@ -1482,6 +1535,7 @@ route('GET', '/api/application/:id', async (req, res, params) => {
       installmentAmount: clientInstallment(app.amount, app.installments),
       totalToPay: round2(clientInstallment(app.amount, app.installments) * app.installments),
       hasProof: !!(app.proof_data || app.proof_path),
+      hasIdDocument: !!app.id_document_data,
     },
     transfers,
   });
@@ -1494,10 +1548,29 @@ route('GET', '/api/application/:id/proof', async (req, res, params) => {
   sendProof(res, app);
 });
 
+route('GET', '/api/application/:id/id-document', async (req, res, params) => {
+  const a = await adminFromSession(req, res); if (!a) return;
+  const app = await db.prepare('SELECT * FROM loan_applications WHERE id = ?').get(params.id);
+  if (!app || !app.id_document_data) return sendError(res, 404, 'Documento de identificação não encontrado.');
+  sendIdDocument(res, app);
+});
+
+// Documento de identificação do cliente na ficha (perfil ou último pedido).
+route('GET', '/api/admin/id-document/:cpf', async (req, res, params) => {
+  const a = await adminFromSession(req, res); if (!a) return;
+  const cpf = digits(params.cpf);
+  const account = await db.prepare('SELECT * FROM client_accounts WHERE cpf = ?').get(cpf);
+  const profile = account ? await profileRow(account.id) : null;
+  if (profile && profile.id_document_data) return sendIdDocument(res, profile);
+  const lastApp = await db.prepare('SELECT * FROM loan_applications WHERE cpf = ? AND id_document_data IS NOT NULL ORDER BY id DESC LIMIT 1').get(cpf);
+  if (lastApp && lastApp.id_document_data) return sendIdDocument(res, lastApp);
+  return sendError(res, 404, 'Documento de identificação não encontrado.');
+});
+
 // Cria o empréstimo a partir de um pedido aprovado, com o valor escolhido
 // (o valor aprovado pelo administrador, ou o valor pedido, quando o cliente
 // escolhe manter o pedido) e a quantidade de parcelas escolhida. Usado tanto
-// pela aprovação direta (valor igual ou menor que o solicitado) quanto pela
+// pela aprovação direta (valor igual ao solicitado) quanto pela
 // resposta de aceite do cliente.
 async function createLoanFromApproval(app, chosenAmount, chosenInstallments) {
   // Cadastra o cliente no registro do operador, se ainda não existir.
@@ -1529,7 +1602,6 @@ async function createLoanFromApproval(app, chosenAmount, chosenInstallments) {
     address_cep: app.address_cep, address_street: app.address_street,
     address_number: app.address_number, address_neighborhood: app.address_neighborhood,
     address_city: app.address_city, address_state: app.address_state,
-    bank_name: app.bank_name, bank_agency: app.bank_agency, bank_account: app.bank_account,
     pix_key: app.pix_key,
   }).catch(() => {});
   return { loanId, loan, disbursement: disb };
@@ -1558,11 +1630,12 @@ route('POST', '/api/review-application', async (req, res) => {
   if (!APPROVAL_INSTALLMENTS.includes(approvedInstallments)) {
     return sendError(res, 400, 'A quantidade de parcelas na aprovação deve ser 5, 10, 13, 15, 20, 25 ou 30.');
   }
-  // Valor aprovado MAIOR que o solicitado: o empréstimo NÃO é criado agora.
-  // O pedido fica aguardando o cliente aceitar o valor aprovado ou manter
-  // o valor pedido — só depois da escolha o empréstimo é criado e o valor
-  // é enviado. Valor igual ou menor segue o fluxo direto de sempre.
-  if (approvedAmount > app.amount) {
+  // Valor aprovado DIFERENTE do solicitado (maior ou menor): o empréstimo
+  // NÃO é criado agora. O pedido fica aguardando o cliente aceitar o valor
+  // aprovado ou manter o valor pedido — só depois da escolha o empréstimo
+  // é criado e o valor é enviado. Valor igual ao solicitado segue o fluxo
+  // direto de sempre.
+  if (approvedAmount !== app.amount) {
     await db.prepare('UPDATE loan_applications SET status = ?, approved_amount = ?, proposed_amount = ?, approved_installments = ? WHERE id = ?')
       .run('awaiting_acceptance', approvedAmount, approvedAmount, approvedInstallments, app.id);
     await db.prepare('INSERT INTO admin_audit (action, admin_id, target_loan_id, amount, details, created_at) VALUES (?, ?, ?, ?, ?, ?)')
@@ -1957,7 +2030,7 @@ route('POST', '/api/send-transfer', async (req, res) => {
     return sendError(res, 400, 'Este envio já está concluído ou em processamento no Asaas.');
   }
   const app = await db.prepare('SELECT * FROM loan_applications WHERE loan_id = ? ORDER BY id DESC LIMIT 1').get(loan.id)
-    || { id: null, pix_key: '', bank_name: '', bank_agency: '', bank_account: '', bank_account_type: 'corrente' };
+    || { id: null, pix_key: '' };
   const r = await attemptDisbursement(loan, app);
   if (r.ok) return sendJSON(res, 200, { ok: true, ...r });
   sendError(res, 400, r.error || 'Não foi possível enviar pelo Asaas.');
@@ -2025,7 +2098,6 @@ async function syncAllCustomers() {
       address_cep: p && p.address_cep, address_street: p && p.address_street,
       address_number: p && p.address_number, address_neighborhood: p && p.address_neighborhood,
       address_city: p && p.address_city, address_state: p && p.address_state,
-      bank_name: p && p.bank_name, bank_agency: p && p.bank_agency, bank_account: p && p.bank_account,
       pix_key: p && p.pix_key,
     });
     r.ok ? done++ : failed++;
@@ -2037,7 +2109,6 @@ async function syncAllCustomers() {
       address_cep: p && p.address_cep, address_street: p && p.address_street,
       address_number: p && p.address_number, address_neighborhood: p && p.address_neighborhood,
       address_city: p && p.address_city, address_state: p && p.address_state,
-      bank_name: p && p.bank_name, bank_agency: p && p.bank_agency, bank_account: p && p.bank_account,
       pix_key: p && p.pix_key,
     });
     r.ok ? done++ : failed++;
@@ -2113,8 +2184,7 @@ route('POST', '/api/sync-asaas-customer', async (req, res) => {
     address_number: p && (p.address_number || p.addressNumber),
     address_neighborhood: p && (p.address_neighborhood || p.addressNeighborhood),
     address_city: p && (p.address_city || p.addressCity), address_state: p && (p.address_state || p.addressState),
-    bank_name: p && (p.bank_name || p.bankName), bank_agency: p && (p.bank_agency || p.bankAgency),
-    bank_account: p && (p.bank_account || p.bankAccount), pix_key: p && (p.pix_key || p.pixKey),
+    pix_key: p && (p.pix_key || p.pixKey),
   });
   sendJSON(res, 200, { ok: r.ok, ...r });
 });

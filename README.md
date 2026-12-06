@@ -7,8 +7,11 @@ Não precisa de cartão de crédito em nenhum dos dois serviços.
 É a mesma aplicação do pacote standalone (`agora-emprestimos-deploy/`):
 mesmas regras (juros de 7% sobre o valor total em cada parcela, pedidos de
 R$ 10 a R$ 500, parcelas de aprovação 5, 10, 13, 15, 20, 25 ou 30, aceite do
-cliente quando o valor aprovado é maior que o pedido, atendimento
-automatizado, cancelamento e exclusão de empréstimos, integração Asaas).
+cliente quando o valor aprovado é diferente do pedido (maior ou menor) — o
+cliente escolhe o valor e a quantidade de parcelas no cartão de aceite —,
+depósito só via chave Pix, documento de identificação com foto (RG ou CNH)
+obrigatório no cadastro, atendimento automatizado, cancelamento e exclusão
+de empréstimos, integração Asaas).
 O que mudou foi só a forma de guardar os dados e de servir a aplicação —
 nada de regra de negócio.
 

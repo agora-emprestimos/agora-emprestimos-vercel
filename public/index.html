@@ -308,13 +308,19 @@ async function renderClient(app) {
   else if (state.clientTab === 'atendimento') renderClientSupport(body);
   else renderClientAccount(body);
   // Atualização automática na aba Acompanhar: a notificação de aceite
-  // aparece para o cliente na hora, sem ele precisar recarregar.
+  // aparece para o cliente na hora, sem ele precisar recarregar. Só
+  // redesenha a tela quando algo mudou (novo pedido, mudança de status ou
+  // nova notificação), para não desfazer a escolha de parcelas do cliente
+  // no cartão de aceite.
   if (state.clientTab === 'acompanhar') {
     clientTimer = setInterval(async () => {
       try {
-        myData = await api('/api/my-account');
-        state.pendingAcceptance = (await api('/api/client/notifications')).notifications || [];
-        if (state.clientTab === 'acompanhar' && $('#client-body')) renderClientTrack($('#client-body'));
+        const fresh = await api('/api/my-account');
+        const freshN = (await api('/api/client/notifications')).notifications || [];
+        const sig = JSON.stringify((fresh.applications || []).map((x) => [x.id, x.status, x.approvedAmount])) + '|' + freshN.length;
+        const oldSig = JSON.stringify(((myData && myData.applications) || []).map((x) => [x.id, x.status, x.approvedAmount])) + '|' + (state.pendingAcceptance || []).length;
+        myData = fresh; state.pendingAcceptance = freshN;
+        if (sig !== oldSig && state.clientTab === 'acompanhar') renderClient($('#app'));
       } catch {}
     }, 5000);
   }
@@ -323,6 +329,10 @@ async function renderClient(app) {
 function proofInputHTML() {
   return `<label>Comprovante de endereço (foto ou PDF) ${myData.profile && myData.profile.hasProof ? '— já existe um comprovante salvo, só envie outro se quiser trocar' : ''}</label>
   <input type="file" id="f-proof" accept="image/*,.pdf">`;
+}
+function idDocumentInputHTML() {
+  return `<label>Documento de identificação com foto (RG ou CNH) ${myData.profile && myData.profile.hasIdDocument ? '— já existe um documento salvo, só envie outro se quiser trocar' : ''}</label>
+  <input type="file" id="f-id-document" accept="image/*">`;
 }
 async function readProofFile(input) {
   if (!input.files || !input.files[0]) return null;
@@ -361,13 +371,10 @@ function renderClientRequest(body) {
         <div><label>Bairro</label><input name="addressNeighborhood" required value="${esc(p.addressNeighborhood || '')}"></div>
         <div><label>Cidade</label><input name="addressCity" required value="${esc(p.addressCity || '')}"></div>
         <div><label>Estado (UF)</label><input name="addressState" required maxlength="2" value="${esc(p.addressState || '')}"></div>
-        <div><label>Banco</label><input name="bankName" required value="${esc(p.bankName || '')}"></div>
-        <div><label>Agência</label><input name="bankAgency" required value="${esc(p.bankAgency || '')}"></div>
-        <div><label>Conta</label><input name="bankAccount" required value="${esc(p.bankAccount || '')}"></div>
-        <div><label>Tipo da conta</label><select name="bankAccountType"><option value="corrente" ${p.bankAccountType !== 'poupanca' ? 'selected' : ''}>Corrente</option><option value="poupanca" ${p.bankAccountType === 'poupanca' ? 'selected' : ''}>Poupança</option></select></div>
-        <div><label>Chave Pix para o depósito</label><input name="pixKey" value="${esc(p.pixKey || '')}"></div>
+        <div><label>Chave Pix para o depósito</label><input name="pixKey" required value="${esc(p.pixKey || '')}"></div>
       </div>
       ${proofInputHTML()}
+      ${idDocumentInputHTML()}
       <div style="margin-top:14px"><button class="btn" type="submit">Enviar para análise</button></div>
     </form>
   </div>`;
@@ -387,6 +394,10 @@ function renderClientRequest(body) {
     fd.amount = Number(fd.amount); fd.installments = Number(fd.installments);
     const proof = await readProofFile($('#f-proof'));
     if (proof) fd.proof = proof;
+    const idDocument = await readProofFile($('#f-id-document'));
+    if (idDocument) fd.idDocument = idDocument;
+    if (!p.hasIdDocument && !idDocument) { const m = $('#msg2'); m.innerHTML = `<div class="err">Envie o documento de identificação com foto (RG ou CNH).</div>`; return; }
+    if (!fd.pixKey) { const m = $('#msg2'); m.innerHTML = `<div class="err">Informe a chave Pix para o depósito.</div>`; return; }
     try {
       const r = await api('/api/submit-application', { method: 'POST', body: JSON.stringify(fd) });
       showOk(`Pedido enviado para análise! Parcela de ${BRL(r.installmentAmount)}, total ${BRL(r.totalToPay)}.`);
@@ -411,9 +422,12 @@ function renderClientTrack(body) {
     <p>Escolha o valor que você quer receber no pedido #${a.id}:</p>
     <p class="small">Valor aprovado: ${BRL(approved)} em ${approvedN}x de ${BRL(pApproved)} — total ${BRL(pApproved * approvedN)}</p>
     <p class="small">Valor pedido: ${BRL(a.amount)} em ${a.installments}x de ${BRL(pRequested)} — total ${BRL(pRequested * a.installments)}</p>
+    <label>Quantidade de parcelas para o valor que você escolher</label>
+    <select data-accept-installments="${a.id}">${APPROVAL_INSTALLMENTS.map((n) => `<option value="${n}" ${n === approvedN ? 'selected' : ''}>${n} parcelas</option>`).join('')}</select>
+    <p class="small" id="accept-sim-${a.id}"></p>
     <div class="row">
-      <button class="btn" data-accept="${a.id}:approved">Aceitar ${BRL(approved)} em ${approvedN}x (valor aprovado)</button>
-      <button class="btn ghost" data-accept="${a.id}:requested">Manter ${BRL(a.amount)} em ${a.installments}x (valor pedido)</button>
+      <button class="btn" data-accept="${a.id}:approved">Aceitar ${BRL(approved)} (valor aprovado)</button>
+      <button class="btn ghost" data-accept="${a.id}:requested">Manter ${BRL(a.amount)} (valor pedido)</button>
     </div>
     <p class="small">O empréstimo só é criado e o valor só é enviado depois da sua escolha.</p>
   </div>`;
@@ -426,7 +440,7 @@ function renderClientTrack(body) {
         <span class="badge ${a.status === 'approved' ? 'synced' : a.status === 'rejected' ? 'failed' : 'pending'}">${a.status === 'approved' ? 'Aprovado' : a.status === 'rejected' ? 'Recusado' : a.status === 'awaiting_acceptance' ? 'Aguardando seu aceite' : 'Em análise'}</span>
       </div>
       ${a.status === 'awaiting_acceptance' ? `<p><strong>Aprovado por ${BRL(a.proposedAmount || a.approvedAmount)}</strong> — escolha o valor que você quer receber no cartão acima.</p>` : ''}
-      ${a.status === 'approved' && a.acceptanceChoice ? `<p>Você escolheu receber <strong>${BRL(a.approvedAmount)}</strong> em ${a.acceptanceChoice === 'approved' ? (a.approvedInstallments || a.installments) : a.installments}x (${a.acceptanceChoice === 'approved' ? 'valor aprovado' : 'valor pedido'})</p>` : ''}
+      ${a.status === 'approved' && a.acceptanceChoice ? `<p>Você escolheu receber <strong>${BRL(a.approvedAmount)}</strong> em ${a.approvedInstallments || a.installments}x (${a.acceptanceChoice === 'approved' ? 'valor aprovado' : 'valor pedido'})</p>` : ''}
       ${a.status === 'approved' && a.approvedAmount !== null && a.approvedAmount !== undefined && a.approvedAmount !== a.amount
         ? `<p>Valor solicitado: <strong>${BRL(a.amount)}</strong> em ${a.installments}x · Valor aprovado: <strong>${BRL(a.approvedAmount)}</strong> em ${a.approvedInstallments || a.installments}x</p>`
         : a.status === 'approved' ? `<p>Valor aprovado: <strong>${BRL(a.approvedAmount ?? a.amount)}</strong> em ${a.approvedInstallments || a.installments}x</p>` : ''}
@@ -450,12 +464,28 @@ function renderClientTrack(body) {
       </table>
     </div>`).join('')}
   </div>`;
+  $$('[data-accept-installments]', body).forEach((sel) => {
+    const appId = Number(sel.dataset.acceptInstallments);
+    const a = awaiting.find((x) => x.id === appId);
+    if (!a) return;
+    const approved = a.proposedAmount || a.approvedAmount;
+    const update = () => {
+      const n = Number(sel.value);
+      const pA = installmentOf(approved, n);
+      const pR = installmentOf(a.amount, n);
+      const el = document.getElementById('accept-sim-' + appId);
+      if (el) el.textContent = `Com ${n} parcelas: valor aprovado ${BRL(approved)} em ${n}x de ${BRL(pA)} (total ${BRL(pA * n)}) · valor pedido ${BRL(a.amount)} em ${n}x de ${BRL(pR)} (total ${BRL(pR * n)})`;
+    };
+    sel.onchange = update; update();
+  });
   $$('[data-accept]', body).forEach((b) => b.onclick = async () => {
     const [appId, choice] = b.dataset.accept.split(':');
+    const sel = document.querySelector(`[data-accept-installments="${appId}"]`);
+    const installments = sel ? Number(sel.value) : undefined;
     if (!confirm(choice === 'approved' ? 'Confirmar que você quer receber o valor aprovado?' : 'Confirmar que você quer manter o valor pedido?')) return;
     try {
-      const r = await api(`/api/client/applications/${appId}/respond-acceptance`, { method: 'POST', body: JSON.stringify({ choice }) });
-      showOk(`Você escolheu receber ${BRL(r.chosenAmount)}. Empréstimo #${r.loanId} criado.`);
+      const r = await api(`/api/client/applications/${appId}/respond-acceptance`, { method: 'POST', body: JSON.stringify({ choice, installments }) });
+      showOk(`Você escolheu receber ${BRL(r.chosenAmount)} em ${r.chosenInstallments}x. Empréstimo #${r.loanId} criado.`);
       myData = await api('/api/my-account');
       state.pendingAcceptance = (await api('/api/client/notifications')).notifications || [];
       renderClient($('#app'));
@@ -524,7 +554,7 @@ function renderClientProfile(body) {
   const sync = myData.asaasSync;
   body.innerHTML = `
   <div class="card"><h2>Meus dados</h2>
-    <p class="small">Estes dados ficam salvos e já vêm preenchidos na próxima solicitação. O comprovante salvo é reutilizado sem precisar enviar de novo.</p>
+    <p class="small">Estes dados ficam salvos e já vêm preenchidos na próxima solicitação. O comprovante e o documento de identificação salvos são reutilizados sem precisar enviar de novo.</p>
     ${sync ? `<p>Sincronização com o Asaas: <span class="badge ${sync.status === 'synced' ? 'synced' : sync.status === 'failed' ? 'failed' : 'pending'}">${sync.status === 'synced' ? 'Sincronizado' : sync.status === 'failed' ? 'Falhou' : 'Pendente'}</span> ${sync.errorMessage ? esc(sync.errorMessage) : ''}</p>` : '<p class="small">Ainda não sincronizado com o Asaas.</p>'}
     <div class="row"><button class="btn sm" id="btn-sync-me">Sincronizar com o Asaas</button></div>
     <div id="msg2"></div>
@@ -537,14 +567,12 @@ function renderClientProfile(body) {
         <div><label>Bairro</label><input name="addressNeighborhood" value="${esc(p.addressNeighborhood || '')}"></div>
         <div><label>Cidade</label><input name="addressCity" value="${esc(p.addressCity || '')}"></div>
         <div><label>Estado (UF)</label><input name="addressState" maxlength="2" value="${esc(p.addressState || '')}"></div>
-        <div><label>Banco</label><input name="bankName" value="${esc(p.bankName || '')}"></div>
-        <div><label>Agência</label><input name="bankAgency" value="${esc(p.bankAgency || '')}"></div>
-        <div><label>Conta</label><input name="bankAccount" value="${esc(p.bankAccount || '')}"></div>
-        <div><label>Tipo da conta</label><select name="bankAccountType"><option value="corrente" ${p.bankAccountType !== 'poupanca' ? 'selected' : ''}>Corrente</option><option value="poupanca" ${p.bankAccountType === 'poupanca' ? 'selected' : ''}>Poupança</option></select></div>
-        <div><label>Chave Pix</label><input name="pixKey" value="${esc(p.pixKey || '')}"></div>
+        <div><label>Chave Pix para o depósito</label><input name="pixKey" required value="${esc(p.pixKey || '')}"></div>
       </div>
       ${p.hasProof ? `<p class="small">Comprovante salvo: ${esc(p.proofFileName || '')} — <button type="button" class="btn ghost sm" id="btn-view-proof">Ver comprovante</button></p>` : '<p class="small">Nenhum comprovante salvo.</p>'}
       ${proofInputHTML()}
+      ${p.hasIdDocument ? `<p class="small">Documento de identificação salvo: ${esc(p.idDocumentFileName || '')} — <button type="button" class="btn ghost sm" id="btn-view-id-document">Ver documento</button></p>` : '<p class="small">Nenhum documento de identificação salvo.</p>'}
+      ${idDocumentInputHTML()}
       <div style="margin-top:14px"><button class="btn" type="submit">Salvar meus dados</button></div>
     </form>
   </div>`;
@@ -554,11 +582,15 @@ function renderClientProfile(body) {
   };
   const vp = $('#btn-view-proof');
   if (vp) vp.onclick = () => openModal(`<h3>Comprovante salvo</h3>${(p.proofFileName || '').toLowerCase().endsWith('.pdf') ? `<iframe class="proof-viewer" src="/api/my-proof"></iframe>` : `<img class="proof-viewer" src="/api/my-proof" alt="Comprovante">`}<div class="row" style="margin-top:10px"><button class="btn" onclick="window.open('/api/my-proof','_blank')">Abrir em tela cheia</button><button class="btn ghost" onclick="document.querySelector('#modal').classList.remove('open')">Fechar</button></div>`, true);
+  const vid = $('#btn-view-id-document');
+  if (vid) vid.onclick = () => openModal(`<h3>Documento de identificação salvo</h3><img class="proof-viewer" src="/api/my-id-document" alt="Documento de identificação"><div class="row" style="margin-top:10px"><button class="btn" onclick="window.open('/api/my-id-document','_blank')">Abrir em tela cheia</button><button class="btn ghost" onclick="document.querySelector('#modal').classList.remove('open')">Fechar</button></div>`, true);
   $('#f-prof').addEventListener('submit', async (e) => {
     e.preventDefault();
     const fd = Object.fromEntries(new FormData(e.target));
     const proof = await readProofFile($('#f-proof'));
     if (proof) fd.proof = proof;
+    const idDocument = await readProofFile($('#f-id-document'));
+    if (idDocument) fd.idDocument = idDocument;
     try { await api('/api/update-client-profile', { method: 'POST', body: JSON.stringify(fd) }); showOk('Dados salvos.'); myData = await api('/api/my-account'); }
     catch (err) { const m = $('#msg2'); m.innerHTML = `<div class="err">${esc(err.message)}</div>`; }
   });
@@ -657,7 +689,7 @@ async function renderAdminPedidos(body) {
       <p><strong>${BRL(a.amount)}</strong> em ${a.installments}x de ${BRL(a.installmentAmount)} · total ${BRL(a.totalToPay)}</p>
       <p class="small">CPF ${esc(fmtCPF(a.cpf))} · Tel ${esc(a.phone)} · ${esc(a.email)}</p>
       <p class="small">${esc(a.address_street)}, ${esc(a.address_number)} — ${esc(a.address_neighborhood)}, ${esc(a.address_city)}/${esc(a.address_state)} · CEP ${esc(a.address_cep)}</p>
-      <p class="small">Comprovante: ${a.hasProof ? esc(a.proof_mimetype || '') + ' · ' + esc(a.proof_filename || '') : 'não enviado'} · Depósito: ${esc(a.bank_name)} · Ag. ${esc(a.bank_agency)} · Conta ${esc(a.bank_account)} (${esc(a.bank_account_type)}) ${a.pix_key ? '· Pix ' + esc(a.pix_key) : ''}</p>
+      <p class="small">Comprovante: ${a.hasProof ? esc(a.proof_mimetype || '') + ' · ' + esc(a.proof_filename || '') : 'não enviado'} · Documento de identificação: ${a.hasIdDocument ? 'enviado' : 'não enviado'} · Depósito via Pix: ${esc(a.pix_key || 'não informado')}</p>
       <div class="row"><button class="btn sm" data-detail="${a.id}">Ver detalhes</button></div>
     </div>`;
     }).join('');
@@ -677,17 +709,18 @@ async function openApplicationDetail(id) {
   <p><strong>Valor solicitado: ${BRL(a.amount)}</strong> em ${a.installments}x de ${BRL(a.installmentAmount)} · total ${BRL(a.totalToPay)}</p>
   ${a.approved_amount ? `<p>Valor aprovado: <strong>${BRL(a.approved_amount)}</strong> em ${a.approvedInstallments || a.installments}x</p>` : ''}
   ${a.status === 'awaiting_acceptance' ? `<div class="card" style="border:2px solid #2e7d32;background:#f1f8f1"><strong>Aguardando aceite do cliente.</strong><br>Você aprovou ${BRL(a.proposed_amount || a.approved_amount)} em ${a.approvedInstallments || a.installments}x (pedido ${BRL(a.amount)} em ${a.installments}x). O empréstimo ainda não foi criado e o valor ainda não foi enviado — o cliente vai escolher entre o valor aprovado e o valor pedido na área dele.</div>` : ''}
-  ${a.status === 'approved' && a.acceptance_choice ? `<p><strong>Escolha do cliente:</strong> recebeu ${BRL(a.approved_amount)} em ${a.acceptance_choice === 'approved' ? (a.approvedInstallments || a.installments) : a.installments}x (${a.acceptance_choice === 'approved' ? 'aceitou o valor aprovado' : 'manteve o valor pedido'})${a.acceptance_responded_at ? ' em ' + new Date(a.acceptance_responded_at).toLocaleString('pt-BR') : ''}.</p>` : ''}
+  ${a.status === 'approved' && a.acceptance_choice ? `<p><strong>Escolha do cliente:</strong> recebeu ${BRL(a.approved_amount)} em ${a.approvedInstallments || a.installments}x (${a.acceptance_choice === 'approved' ? 'aceitou o valor aprovado' : 'manteve o valor pedido'})${a.acceptance_responded_at ? ' em ' + new Date(a.acceptance_responded_at).toLocaleString('pt-BR') : ''}.</p>` : ''}
   <p class="small">CPF ${esc(fmtCPF(a.cpf))} · Tel ${esc(a.phone)} · ${esc(a.email)}</p>
   <p class="small">Endereço: ${esc(a.address_street)}, ${esc(a.address_number)}${a.address_complement ? ' — ' + esc(a.address_complement) : ''} — ${esc(a.address_neighborhood)}, ${esc(a.address_city)}/${esc(a.address_state)} · CEP ${esc(a.address_cep)}</p>
-  <p class="small">Depósito: ${esc(a.bank_name)} · Ag. ${esc(a.bank_agency)} · Conta ${esc(a.bank_account)} (${esc(a.bank_account_type)}) ${a.pix_key ? '· Pix ' + esc(a.pix_key) : ''}</p>
+  <p class="small">Depósito via Pix: ${esc(a.pix_key || 'não informado')}</p>
   <div class="row" style="margin:10px 0"><button class="btn ghost sm" id="btn-view-asaas">Ver cadastro no Asaas</button></div>
   ${a.hasProof ? `<h3>Comprovante (${esc(a.proof_filename || '')})</h3>${isPdf ? `<iframe class="proof-viewer" src="/api/application/${a.id}/proof"></iframe>` : `<img class="proof-viewer" src="/api/application/${a.id}/proof" alt="Comprovante">`}<div class="row" style="margin-top:8px"><button class="btn ghost sm" onclick="window.open('/api/application/${a.id}/proof','_blank')">Abrir em tela cheia</button></div>` : '<p class="small">Sem comprovante.</p>'}
+  ${a.hasIdDocument ? `<h3>Documento de identificação</h3><img class="proof-viewer" src="/api/application/${a.id}/id-document" alt="Documento de identificação"><div class="row" style="margin-top:8px"><button class="btn ghost sm" onclick="window.open('/api/application/${a.id}/id-document','_blank')">Abrir em tela cheia</button></div>` : '<p class="small">Sem documento de identificação.</p>'}
   ${(r.transfers || []).length ? `<h3>Envios do valor</h3>${r.transfers.map((t) => `<p class="small">${BRL(t.amount)} · ${esc(t.destination)} · ${esc(t.status)}${t.provider_transfer_id ? ' · Asaas ' + esc(t.provider_transfer_id) : ''}${t.error_message ? ' · ' + esc(t.error_message) : ''}</p>`).join('')}` : ''}
   <div id="review-msg"></div>
   ${a.status === 'pending' ? `
   <h3>Aprovar com valor e parcelas diferentes?</h3>
-  <p class="small">Você pode aprovar um valor maior ou menor que o solicitado, de R$ 10,00 a R$ 500,00, e alterar a quantidade de parcelas: só 5, 10, 13, 15, 20, 25 ou 30 parcelas (30 é o máximo). As parcelas são recalculadas com a mesma regra de 7% sobre o valor total. Se o valor aprovado for maior que o pedido, o cliente recebe uma notificação e escolhe entre o valor aprovado (com as novas parcelas) e o valor pedido (com as parcelas pedidas) — o empréstimo só é criado depois da escolha dele.</p>
+  <p class="small">Você pode aprovar um valor maior ou menor que o solicitado, de R$ 10,00 a R$ 500,00, e alterar a quantidade de parcelas: só 5, 10, 13, 15, 20, 25 ou 30 parcelas (30 é o máximo). As parcelas são recalculadas com a mesma regra de 7% sobre o valor total. Se o valor aprovado for diferente do pedido, o cliente recebe uma notificação e escolhe entre o valor aprovado (com as novas parcelas) e o valor pedido (com as parcelas pedidas) — e pode ajustar a quantidade de parcelas no cartão de aceite. O empréstimo só é criado depois da escolha dele.</p>
   <label>Valor aprovado (R$)</label>
   <input id="approved-amount" type="number" min="10" max="500" step="0.01" value="${a.amount}">
   <label>Quantidade de parcelas</label>
@@ -723,7 +756,7 @@ async function openApplicationDetail(id) {
       const r2 = await api('/api/review-application', { method: 'POST', body: JSON.stringify({ id: a.id, approve: true, approvedAmount: v, approvedInstallments: n }) });
       closeModal();
       if (r2.status === 'awaiting_acceptance') {
-        showOk(`Pedido aprovado por ${BRL(r2.approvedAmount)} em ${r2.approvedInstallments}x — maior que o pedido de ${BRL(r2.requestedAmount)} em ${r2.requestedInstallments}x. O cliente foi notificado e vai escolher o valor; o empréstimo só será criado depois da escolha dele.`);
+        showOk(`Pedido aprovado por ${BRL(r2.approvedAmount)} em ${r2.approvedInstallments}x — diferente do pedido de ${BRL(r2.requestedAmount)} em ${r2.requestedInstallments}x. O cliente foi notificado e vai escolher o valor; o empréstimo só será criado depois da escolha dele.`);
       } else {
         showOk(`Pedido aprovado com ${BRL(r2.approvedAmount)} em ${r2.approvedInstallments}x. Empréstimo #${r2.loanId} criado.${r2.disbursement && r2.disbursement.ok ? ' Envio ao cliente feito pelo Asaas.' : ' Envio ao cliente ficou pendente — veja a aba Asaas.'}`);
       }
@@ -1030,8 +1063,9 @@ async function openCustomerOverview(cpf) {
   <div id="ov-msg"></div>
   <h3>Cadastro no Agora</h3>
   <p class="small">${esc(addr) || 'Endereço não informado.'}</p>
-  <p class="small">Depósito: ${esc(p.bankName || '')} · Ag. ${esc(p.bankAgency || '')} · Conta ${esc(p.bankAccount || '')}${p.bankAccountType ? ' (' + esc(p.bankAccountType) + ')' : ''}${p.pixKey ? ' · Pix ' + esc(p.pixKey) : ''}</p>
+  <p class="small">Depósito via Pix: ${esc(p.pixKey || 'não informado')}</p>
   <p class="small">Comprovante de endereço: ${p.hasProof ? esc(p.proofFileName || 'enviado') : 'não enviado'}</p>
+  <p class="small">Documento de identificação: ${p.hasIdDocument ? esc(p.idDocumentFileName || 'enviado') : 'não enviado'} ${p.hasIdDocument ? `— <button class="btn ghost sm" onclick="window.open('/api/admin/id-document/${esc(p.cpf)}','_blank')">Ver documento</button>` : ''}</p>
   <h3>Cadastro no Asaas</h3>
   ${as.connected
     ? `<p class="small">Ambiente: ${esc(as.environment)}${as.accountName ? ' · ' + esc(as.accountName) : ''}</p>

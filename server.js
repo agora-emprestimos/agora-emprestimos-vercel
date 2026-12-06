@@ -1,0 +1,2178 @@
+// Agora Empréstimos — versão Vercel (serverless) + Turso (libSQL).
+// Serve o frontend em public/ e uma API JSON. O banco é libSQL: local
+// (arquivo data/agora.db) quando TURSO_DATABASE_URL não está definida, ou
+// remoto no Turso quando ela aponta para uma URL libsql://.
+// O disco da Vercel é efêmero: comprovantes vão para o banco (base64) e
+// nenhum arquivo é gravado em runtime. Nenhuma credencial, CPF, e-mail ou
+// chave é embutida no código: a chave do Asaas vem só da tela de
+// configurações do administrador (ou da variável ASAAS_API_KEY, opcional).
+'use strict';
+
+const http = require('node:http');
+const fs = require('node:fs');
+const path = require('node:path');
+const crypto = require('node:crypto');
+const { createClient } = require('@libsql/client');
+
+const PORT = parseInt(process.env.PORT || '3000', 10);
+const HOST = process.env.HOST || '0.0.0.0';
+const DATA_DIR = path.join(__dirname, 'data');
+const PUBLIC_DIR = path.join(__dirname, 'public');
+// URL do banco: TURSO_DATABASE_URL (libsql://... no Turso) ou, sem ela,
+// um arquivo libSQL local em data/agora.db (desenvolvimento/testes).
+const DB_URL = process.env.TURSO_DATABASE_URL || `file:${path.join(DATA_DIR, 'agora.db')}`;
+if (DB_URL.startsWith('file:')) fs.mkdirSync(DATA_DIR, { recursive: true });
+
+const client = createClient({
+  url: DB_URL,
+  authToken: process.env.TURSO_AUTH_TOKEN || undefined,
+});
+
+// Adaptador com a mesma forma de uso do node:sqlite (prepare/get/all/run/
+// exec), mas assíncrono: todo uso precisa de await. As linhas voltam como
+// objetos ({ coluna: valor }) e run() devolve { lastInsertRowid, changes }.
+// O lastInsertRowid do libsql é bigint e aqui vira Number.
+function makeStatement(executor) {
+  return (sql) => ({
+    async get(...args) {
+      const r = await executor({ sql, args });
+      return r.rows.length ? r.rows[0] : undefined;
+    },
+    async all(...args) {
+      const r = await executor({ sql, args });
+      return r.rows;
+    },
+    async run(...args) {
+      const r = await executor({ sql, args });
+      return {
+        lastInsertRowid: r.lastInsertRowid === undefined || r.lastInsertRowid === null
+          ? undefined : Number(r.lastInsertRowid),
+        changes: r.rowsAffected,
+      };
+    },
+  });
+}
+const db = {
+  prepare: makeStatement((q) => client.execute(q)),
+  async exec(sql) { await client.executeMultiple(sql); },
+  // Transação de escrita (usada na exclusão de empréstimo). O cliente
+  // remoto não mantém BEGIN/COMMIT entre requisições HTTP, por isso a
+  // transação interativa precisa envolver todas as escritas.
+  async transaction(fn) {
+    const tx = await client.transaction('write');
+    const txDb = {
+      prepare: makeStatement((q) => tx.execute(q)),
+      async exec(sql) { await tx.executeMultiple(sql); },
+    };
+    try {
+      const out = await fn(txDb);
+      await tx.commit();
+      return out;
+    } catch (e) {
+      try { await tx.rollback(); } catch {}
+      throw e;
+    }
+  },
+};
+
+// ------------------------------------------------------------- banco de dados
+// Esquema e migrações. Roda uma vez por processo (local) ou na
+// primeira requisição (serverless); executeMultiple é idempotente
+// (CREATE TABLE IF NOT EXISTS / ALTER com try/catch).
+async function initDb() {
+  await db.exec(`
+  CREATE TABLE IF NOT EXISTS admin_accounts (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL,
+    email TEXT NOT NULL UNIQUE,
+    cpf TEXT NOT NULL UNIQUE,
+    password_hash TEXT NOT NULL,
+    salt TEXT NOT NULL,
+    created_at TEXT NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS client_accounts (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL,
+    cpf TEXT NOT NULL UNIQUE,
+    email TEXT NOT NULL UNIQUE,
+    phone TEXT NOT NULL UNIQUE,
+    password_hash TEXT NOT NULL,
+    salt TEXT NOT NULL,
+    created_at TEXT NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS client_profiles (
+    client_account_id INTEGER PRIMARY KEY,
+    address_cep TEXT,
+    address_street TEXT,
+    address_number TEXT,
+    address_complement TEXT,
+    address_neighborhood TEXT,
+    address_city TEXT,
+    address_state TEXT,
+    bank_name TEXT,
+    bank_agency TEXT,
+    bank_account TEXT,
+    bank_account_type TEXT,
+    pix_key TEXT,
+    proof_path TEXT,
+    proof_data TEXT,
+    proof_filename TEXT,
+    proof_mimetype TEXT,
+    updated_at TEXT,
+    FOREIGN KEY (client_account_id) REFERENCES client_accounts(id)
+  );
+  CREATE TABLE IF NOT EXISTS clients (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL,
+    cpf TEXT NOT NULL UNIQUE,
+    email TEXT,
+    phone TEXT,
+    notes TEXT,
+    limit_amount REAL,
+    approved_status TEXT DEFAULT 'pending',
+    created_at TEXT NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS loan_applications (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    client_account_id INTEGER,
+    full_name TEXT NOT NULL,
+    cpf TEXT NOT NULL,
+    email TEXT NOT NULL,
+    phone TEXT NOT NULL,
+    address_cep TEXT NOT NULL,
+    address_street TEXT NOT NULL,
+    address_number TEXT NOT NULL,
+    address_complement TEXT,
+    address_neighborhood TEXT NOT NULL,
+    address_city TEXT NOT NULL,
+    address_state TEXT NOT NULL,
+    proof_path TEXT,
+    proof_data TEXT,
+    proof_filename TEXT,
+    proof_mimetype TEXT,
+    bank_name TEXT NOT NULL,
+    bank_agency TEXT NOT NULL,
+    bank_account TEXT NOT NULL,
+    bank_account_type TEXT NOT NULL,
+    pix_key TEXT,
+    amount REAL NOT NULL,
+    installments INTEGER NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending',
+    loan_id INTEGER,
+    created_at TEXT NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS loans (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    client_id INTEGER,
+    client_account_id INTEGER,
+    client_name TEXT NOT NULL,
+    client_cpf TEXT NOT NULL,
+    amount REAL NOT NULL,
+    installments INTEGER NOT NULL,
+    installment_amount REAL NOT NULL,
+    total_to_pay REAL NOT NULL,
+    model TEXT NOT NULL DEFAULT 'client',
+    daily_amount REAL,
+    start_date TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'active',
+    created_at TEXT NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS payments (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    loan_id INTEGER NOT NULL,
+    installment INTEGER NOT NULL,
+    amount REAL NOT NULL,
+    method TEXT NOT NULL,
+    paid_at TEXT NOT NULL,
+    created_at TEXT NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS installment_charges (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    loan_id INTEGER NOT NULL,
+    installment INTEGER NOT NULL,
+    amount REAL NOT NULL,
+    due_date TEXT NOT NULL,
+    method TEXT NOT NULL,
+    code TEXT,
+    barcode TEXT,
+    provider TEXT NOT NULL DEFAULT 'local',
+    provider_payment_id TEXT,
+    provider_status TEXT,
+    created_at TEXT NOT NULL,
+    UNIQUE (loan_id, installment, method)
+  );
+  CREATE TABLE IF NOT EXISTS loan_transfers (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    loan_id INTEGER NOT NULL,
+    application_id INTEGER,
+    amount REAL NOT NULL,
+    destination TEXT NOT NULL,
+    method TEXT NOT NULL,
+    provider TEXT NOT NULL DEFAULT 'local',
+    provider_transfer_id TEXT,
+    provider_status TEXT,
+    status TEXT NOT NULL DEFAULT 'pending',
+    error_message TEXT,
+    created_at TEXT NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS cash_entries (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    type TEXT NOT NULL,
+    amount REAL NOT NULL,
+    method TEXT NOT NULL,
+    description TEXT,
+    date TEXT NOT NULL,
+    created_at TEXT NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS asaas_settings (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    account_cpf TEXT NOT NULL,
+    environment TEXT NOT NULL,
+    api_key TEXT NOT NULL,
+    account_name TEXT,
+    last_checked_at TEXT,
+    created_at TEXT NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS asaas_customer_syncs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    cpf TEXT NOT NULL UNIQUE,
+    asaas_customer_id TEXT,
+    status TEXT NOT NULL DEFAULT 'pending',
+    error_message TEXT,
+    synced_at TEXT,
+    updated_at TEXT NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS auth_sessions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    token TEXT NOT NULL UNIQUE,
+    role TEXT NOT NULL,
+    account_id INTEGER NOT NULL,
+    created_at TEXT NOT NULL,
+    expires_at TEXT NOT NULL
+  );
+  `);
+  try { await db.exec('ALTER TABLE loan_applications ADD COLUMN approved_amount REAL'); } catch {}
+  try { await db.exec('ALTER TABLE loan_applications ADD COLUMN proposed_amount REAL'); } catch {}
+  try { await db.exec('ALTER TABLE loan_applications ADD COLUMN acceptance_choice TEXT'); } catch {}
+  try { await db.exec('ALTER TABLE loan_applications ADD COLUMN acceptance_responded_at TEXT'); } catch {}
+  try { await db.exec('ALTER TABLE loan_applications ADD COLUMN approved_installments INTEGER'); } catch {}
+  await db.exec(`
+  CREATE TABLE IF NOT EXISTS support_answers (
+    key TEXT PRIMARY KEY,
+    topic TEXT NOT NULL,
+    keywords TEXT NOT NULL,
+    answer TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS support_chats (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    client_account_id INTEGER NOT NULL UNIQUE,
+    messages TEXT NOT NULL DEFAULT '[]',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS admin_audit (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    action TEXT NOT NULL,
+    admin_id INTEGER,
+    target_loan_id INTEGER,
+    amount REAL,
+    details TEXT,
+    created_at TEXT NOT NULL
+  );
+  `);
+  try { await db.exec('ALTER TABLE cash_entries ADD COLUMN loan_id INTEGER'); } catch {}
+  // Comprovante de endereço em base64 (o disco da Vercel é efêmero).
+  try { await db.exec('ALTER TABLE client_profiles ADD COLUMN proof_data TEXT'); } catch {}
+  try { await db.exec('ALTER TABLE loan_applications ADD COLUMN proof_data TEXT'); } catch {}
+  await seedSupportAnswers();
+}
+
+// Garante initDb() uma única vez por processo, mesmo com requisições
+// concorrentes no cold start (serverless).
+let initPromise = null;
+function ensureInit() {
+  if (!initPromise) initPromise = initDb();
+  return initPromise;
+}
+
+// Migração leve: valor aprovado (pode diferir do valor solicitado).
+// Aceite do cliente: quando o administrador aprova um valor MAIOR que o
+// solicitado, o empréstimo só é criado depois que o cliente escolhe entre
+// o valor aprovado e o valor pedido. proposed_amount guarda o valor
+// aprovado proposto; acceptance_choice ('approved' | 'requested') registra
+// a escolha do cliente.
+// Parcelas na aprovação: quando o administrador aprova um valor diferente
+// do solicitado, ele também pode alterar a quantidade de parcelas. Só são
+// permitidas 5, 10, 13, 15, 20, 25 ou 30 parcelas (30 é o máximo).
+
+const APPROVAL_INSTALLMENTS = [5, 10, 13, 15, 20, 25, 30];
+// Quantidade padrão na aprovação: a que o cliente pediu, se for uma das
+// permitidas; senão, a opção permitida mais próxima abaixo dela.
+function defaultApprovalInstallments(requested) {
+  const n = Number(requested);
+  if (APPROVAL_INSTALLMENTS.includes(n)) return n;
+  const below = APPROVAL_INSTALLMENTS.filter((x) => x <= n);
+  return below.length ? below[below.length - 1] : APPROVAL_INSTALLMENTS[0];
+}
+
+
+// Respostas pré-definidas do atendimento automático (editáveis na aba Atendimento).
+const DEFAULT_SUPPORT_ANSWERS = [
+  { key: 'pedir', topic: 'Como pedir um empréstimo',
+    keywords: 'pedir,solicitar,como pego,como faco,quero um emprestimo,pedido,como pedir',
+    answer: 'Para pedir um empréstimo, entre na área do cliente, toque em “Solicitar” e informe o valor de R$ 10,00 a R$ 500,00, o número de parcelas diárias (de 5 a 60), seu endereço completo com comprovante e a conta ou chave Pix para o depósito. O pedido vai para a análise do administrador e você acompanha o resultado na aba “Acompanhar”.' },
+  { key: 'juros', topic: 'Juros e parcelas',
+    keywords: 'juros,parcela,taxa,quanto custa,simular,simulacao,valor da parcela',
+    answer: 'Os juros são de 7% sobre o valor total em cada parcela. A parcela é calculada assim: (valor total ÷ nº de parcelas) + 7% do valor total. Exemplo: R$ 100,00 em 5 parcelas = R$ 27,00 por parcela, total de R$ 135,00. As parcelas são diárias.' },
+  { key: 'pagar', topic: 'Como pagar a parcela por Pix',
+    keywords: 'pagar,pix,boleto,pagamento,como pago,codigo,copia e cola,qr code',
+    answer: 'Para pagar uma parcela, abra a aba “Acompanhar”, toque em “Pagar via Pix” na parcela e copie o código Pix ou use o QR Code. Você também pode pagar por boleto. Depois do pagamento, a baixa aparece na sua área do cliente.' },
+  { key: 'prazo', topic: 'Prazo de análise e aprovação',
+    keywords: 'aprova,analise,prazo,demora,quando,aprovacao,analisado',
+    answer: 'A análise é feita pelo administrador: ele confere seus dados, o comprovante de endereço e a conta para depósito e aprova ou recusa o pedido. Assim que a análise termina, o resultado aparece na aba “Acompanhar”. Se aprovado, o valor é enviado para a sua conta ou chave Pix.' },
+  { key: 'limite', topic: 'Limite de crédito',
+    keywords: 'limite,credito,aprovado,quanto posso pedir',
+    answer: 'O limite de crédito é definido pelo administrador na análise de cada cliente, de R$ 10,00 a R$ 500,00. Você só consegue pedir até o seu limite aprovado, que aparece na sua área do cliente. Se ainda não tiver limite, sua análise está em andamento.' },
+  { key: 'documentos', topic: 'Documentos necessários',
+    keywords: 'documento,comprovante,endereco,conta,banco,preciso de que,rg,cpf',
+    answer: 'Para pedir um empréstimo você precisa de: CPF válido, e-mail, telefone com DDD, endereço completo com comprovante de endereço (foto ou PDF) e conta bancária com chave Pix para o depósito. Seus dados ficam salvos e já vêm preenchidos na próxima solicitação.' },
+  { key: 'aprovado', topic: 'Falar sobre um empréstimo aprovado',
+    keywords: 'aprovado,recebi,deposito,recebi o valor,emprestimo aprovado,caiu,liberado',
+    answer: 'Quando seu empréstimo é aprovado, o valor é enviado para a sua conta ou chave Pix informada no pedido. O administrador pode aprovar um valor maior ou menor que o pedido, dentro de R$ 10,00 a R$ 500,00 — nesse caso, você vê o valor solicitado e o valor aprovado na aba “Acompanhar”, e as parcelas já são calculadas com o valor aprovado.' },
+  { key: 'senha', topic: 'Senha e conta',
+    keywords: 'senha,esqueci,trocar senha,minha conta,cadastro,telefone,troquei de numero',
+    answer: 'Se esqueceu a senha, toque em “Esqueci minha senha” na tela de entrada e informe CPF, e-mail e telefone do mesmo cadastro para criar uma nova senha. Se trocou de número, use “Troquei meu número” com e-mail, CPF e senha. Na aba “Minha conta” você também pode trocar nome, telefone e senha.' },
+  { key: 'cancelar', topic: 'Cancelar um empréstimo',
+    keywords: 'cancelar,cancelamento,desistir,quero cancelar',
+    answer: 'Para cancelar um empréstimo, fale com o administrador: só ele pode cancelar. O empréstimo cancelado para de gerar cobranças, mas fica registrado no histórico. Se já pagou alguma parcela, o valor pago não é devolvido automaticamente — combine com o administrador.' },
+];
+const SUPPORT_FALLBACK = 'Desculpe, não encontrei uma resposta exata para isso. Você pode escolher um dos assuntos abaixo ou tentar perguntar de outra forma: Como pedir um empréstimo; Juros e parcelas; Como pagar a parcela por Pix; Prazo de análise e aprovação; Limite de crédito; Documentos necessários; Empréstimo aprovado; Senha e conta; Cancelar um empréstimo.';
+async function seedSupportAnswers() {
+  const count = (await db.prepare('SELECT COUNT(*) AS n FROM support_answers').get()).n;
+  if (count > 0) return;
+  const ins = db.prepare('INSERT INTO support_answers (key, topic, keywords, answer, updated_at) VALUES (?, ?, ?, ?, ?)');
+  for (const a of DEFAULT_SUPPORT_ANSWERS) await ins.run(a.key, a.topic, a.keywords, a.answer, nowISO());
+}
+ // seedSupportAnswers() é chamado após os helpers, abaixo.
+
+// ------------------------------------------------------------------ helpers
+const nowISO = () => new Date().toISOString();
+const todayStr = () => {
+  const d = new Date();
+  return d.toISOString().slice(0, 10);
+};
+const addDays = (dateStr, days) => {
+  const d = new Date(dateStr + 'T12:00:00Z');
+  d.setUTCDate(d.getUTCDate() + days);
+  return d.toISOString().slice(0, 10);
+};
+const digits = (s) => String(s || '').replace(/\D/g, '');
+const round2 = (n) => Math.round((n + Number.EPSILON) * 100) / 100;
+
+function hashPassword(password, salt) {
+  return crypto.scryptSync(password, salt, 64).toString('hex');
+}
+function newSalt() { return crypto.randomBytes(16).toString('hex'); }
+function newToken() { return crypto.randomBytes(32).toString('hex'); }
+
+function validCPF(cpfRaw) {
+  const cpf = digits(cpfRaw);
+  if (cpf.length !== 11 || /^(\d)\1{10}$/.test(cpf)) return false;
+  const calc = (base, factor) => {
+    let sum = 0;
+    for (let i = 0; i < base.length; i++) sum += parseInt(base[i], 10) * (factor - i);
+    const r = sum % 11;
+    return r < 2 ? 0 : 11 - r;
+  };
+  return calc(cpf.slice(0, 9), 10) === parseInt(cpf[9], 10) &&
+         calc(cpf.slice(0, 10), 11) === parseInt(cpf[10], 10);
+}
+function validEmail(email) {
+  return /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(String(email || ''));
+}
+function fmtCPF(cpf) {
+  const d = digits(cpf);
+  return d.length === 11 ? `${d.slice(0,3)}.${d.slice(3,6)}.${d.slice(6,9)}-${d.slice(9)}` : cpf;
+}
+function fmtBRL(n) {
+  return Number(n || 0).toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' });
+}
+function clientInstallment(amount, installments) {
+  // Regra confirmada: parcela = (total / nº parcelas) + 7% do valor total
+  return round2(amount / installments + 0.07 * amount);
+}
+function sendJSON(res, status, obj) {
+  const body = JSON.stringify(obj);
+  res.writeHead(status, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Content-Length': Buffer.byteLength(body),
+  });
+  res.end(body);
+}
+function sendError(res, status, message) { sendJSON(res, status, { ok: false, error: message }); }
+
+function readBody(req) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let size = 0;
+    req.on('data', (c) => {
+      size += c.length;
+      if (size > 8 * 1024 * 1024) { reject(new Error('Corpo muito grande')); req.destroy(); return; }
+      chunks.push(c);
+    });
+    req.on('end', () => {
+      const raw = Buffer.concat(chunks).toString('utf8');
+      if (!raw) return resolve({});
+      try { resolve(JSON.parse(raw)); } catch { reject(new Error('JSON inválido')); }
+    });
+    req.on('error', reject);
+  });
+}
+
+async function getSession(req) {
+  const auth = req.headers.authorization || '';
+  const m = auth.match(/^Bearer\s+(.+)$/);
+  if (!m) return null;
+  const row = await db.prepare('SELECT * FROM auth_sessions WHERE token = ?').get(m[1]);
+  if (!row) return null;
+  if (new Date(row.expires_at) < new Date()) {
+    await db.prepare('DELETE FROM auth_sessions WHERE token = ?').run(m[1]);
+    return null;
+  }
+  return row;
+}
+async function requireRole(req, res, role) {
+  const s = await getSession(req);
+  if (!s) { sendError(res, 401, 'Sessão expirada ou inválida. Entre novamente.'); return null; }
+  if (role && s.role !== role) { sendError(res, 403, 'Acesso negado.'); return null; }
+  return s;
+}
+async function createSession(role, accountId) {
+  const token = newToken();
+  const expires = new Date(Date.now() + 30 * 24 * 3600 * 1000).toISOString();
+  await db.prepare('INSERT INTO auth_sessions (token, role, account_id, created_at, expires_at) VALUES (?, ?, ?, ?, ?)')
+    .run(token, role, accountId, nowISO(), expires);
+  return token;
+}
+// Comprovante de endereço: o conteúdo vai para o banco em base64
+// (coluna proof_data), nunca para arquivo em disco — o disco da Vercel é
+// efêmero e some a cada invocação serverless. Limite de 3 MB: o corpo da
+// requisição na Vercel grátis aceita no máximo 4,5 MB e o base64 aumenta o
+// tamanho em ~33% (3 MB de arquivo viram ~4 MB de JSON).
+function saveProof(proof) {
+  if (!proof || !proof.dataBase64) return null;
+  const buf = Buffer.from(proof.dataBase64, 'base64');
+  if (buf.length > 3 * 1024 * 1024) throw new Error('Comprovante muito grande (máx. 3 MB).');
+  return { data: proof.dataBase64, filename: proof.fileName || 'comprovante', mimetype: proof.mimeType || 'application/octet-stream' };
+}
+// Serve um comprovante guardado no banco (base64) como arquivo.
+function sendProof(res, row) {
+  if (!row || !row.proof_data) { sendError(res, 404, 'Nenhum comprovante salvo.'); return; }
+  const buf = Buffer.from(row.proof_data, 'base64');
+  res.writeHead(200, {
+    'Content-Type': row.proof_mimetype || 'application/octet-stream',
+    'Content-Length': buf.length,
+    'Content-Disposition': `inline; filename="${row.proof_filename || 'comprovante'}"`,
+  });
+  res.end(buf);
+}
+
+// -------------------------------------------------------------------- Asaas
+async function getAsaasSettings() {
+  const row = await db.prepare('SELECT * FROM asaas_settings WHERE id = 1').get();
+  if (row) return row;
+  if (process.env.ASAAS_API_KEY) {
+    return {
+      account_cpf: process.env.ASAAS_ACCOUNT_CPF || '',
+      environment: process.env.ASAAS_ENV || 'sandbox',
+      api_key: process.env.ASAAS_API_KEY,
+      account_name: null,
+    };
+  }
+  return null;
+}
+function asaasBase(env) {
+  return env === 'production' ? 'https://api.asaas.com/v3' : 'https://api-sandbox.asaas.com/v3';
+}
+async function asaasRequest(settings, method, endpoint, body) {
+  const url = asaasBase(settings.environment) + endpoint;
+  const headers = { 'access_token': settings.api_key, 'Content-Type': 'application/json' };
+  const init = { method, headers };
+  if (body !== undefined) init.body = JSON.stringify(body);
+  const res = await fetch(url, init);
+  const text = await res.text();
+  let data = null;
+  try { data = JSON.parse(text); } catch { /* resposta não-JSON */ }
+  if (!res.ok) {
+    const msg = (data && (data.errors && data.errors[0] && (data.errors[0].description || data.errors[0].code))) ||
+      (data && data.message) || `Asaas respondeu ${res.status}`;
+    throw new Error(String(msg));
+  }
+  return data;
+}
+async function upsertAsaasSync(cpf, status, asaasId, error) {
+  const now = nowISO();
+  const existing = await db.prepare('SELECT id FROM asaas_customer_syncs WHERE cpf = ?').get(digits(cpf));
+  if (existing) {
+    await db.prepare(`UPDATE asaas_customer_syncs SET status = ?, asaas_customer_id = COALESCE(?, asaas_customer_id),
+      error_message = ?, synced_at = ?, updated_at = ? WHERE cpf = ?`)
+      .run(status, asaasId || null, error || null, status === 'synced' ? now : null, now, digits(cpf));
+  } else {
+    await db.prepare(`INSERT INTO asaas_customer_syncs (cpf, asaas_customer_id, status, error_message, synced_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?)`)
+      .run(digits(cpf), asaasId || null, status, error || null, status === 'synced' ? now : null, now);
+  }
+}
+function pixKeyType(key) {
+  const k = String(key || '').trim();
+  if (/^\d{11}$/.test(digits(k)) && digits(k).length === 11 && !k.includes('@')) return 'CPF';
+  if (/^\d{14}$/.test(digits(k))) return 'CNPJ';
+  if (k.includes('@')) return 'EMAIL';
+  if (/^\+?55?\d{10,11}$/.test(digits(k))) return 'PHONE';
+  return 'EVP';
+}
+async function syncAsaasCustomer(data) {
+  // data: {name, cpf, email, phone, address_cep, address_street, address_number,
+  //  address_neighborhood, address_city, address_state, bank_name, bank_agency,
+  //  bank_account, pix_key}
+  const settings = await getAsaasSettings();
+  const cpf = digits(data.cpf);
+  if (!settings || !settings.api_key) {
+    await upsertAsaasSync(cpf, 'pending', null, 'Asaas não conectado.');
+    return { ok: false, pending: true };
+  }
+  try {
+    const found = await asaasRequest(settings, 'GET', `/customers?cpfCnpj=${cpf}`);
+    const notes = [
+      data.bank_name ? `Banco: ${data.bank_name} Ag. ${data.bank_agency || ''} Conta ${data.bank_account || ''}` : null,
+      data.pix_key ? `Pix: ${data.pix_key}` : null,
+      data.address_city && data.address_state ? `Cidade/UF: ${data.address_city}/${data.address_state}` : null,
+    ].filter(Boolean).join(' | ');
+    const payload = {
+      name: data.name,
+      cpfCnpj: cpf,
+      email: data.email || undefined,
+      mobilePhone: data.phone || undefined,
+      postalCode: data.address_cep ? digits(data.address_cep) : undefined,
+      address: data.address_street || undefined,
+      addressNumber: data.address_number || undefined,
+      complement: undefined,
+      province: data.address_neighborhood || undefined,
+      city: undefined,
+      observations: notes || undefined,
+    };
+    let customer;
+    if (found && found.data && found.data.length > 0) {
+      customer = await asaasRequest(settings, 'PUT', `/customers/${found.data[0].id}`, payload);
+    } else {
+      customer = await asaasRequest(settings, 'POST', '/customers', payload);
+    }
+    await upsertAsaasSync(cpf, 'synced', customer.id, null);
+    return { ok: true, asaasCustomerId: customer.id };
+  } catch (e) {
+    await upsertAsaasSync(cpf, 'failed', null, e.message);
+    return { ok: false, error: e.message };
+  }
+}
+async function attemptDisbursement(loan, app) {
+  const settings = await getAsaasSettings();
+  const dest = app.pix_key
+    ? `Pix ${app.pix_key}`
+    : `${app.bank_name} · Ag. ${app.bank_agency} · Conta ${app.bank_account}`;
+  const insert = db.prepare(`INSERT INTO loan_transfers
+    (loan_id, application_id, amount, destination, method, provider, provider_transfer_id, provider_status, status, error_message, created_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
+  if (!settings || !settings.api_key) {
+    await insert.run(loan.id, app.id, loan.amount, dest, app.pix_key ? 'pix' : 'bank_account',
+      'local', null, null, 'pending', 'Asaas não conectado: envio ainda não feito pelo Asaas. Conecte o Asaas na aba Asaas e use “Enviar pelo Asaas” neste envio, ou faça a transferência por fora e acompanhe por aqui.', nowISO());
+    return { ok: false, pending: true };
+  }
+  try {
+    let body;
+    let method = 'bank_account';
+    if (app.pix_key) {
+      method = 'pix';
+      body = { value: loan.amount, pixAddressKey: app.pix_key, pixKeyType: pixKeyType(app.pix_key) };
+    } else {
+      body = {
+        value: loan.amount,
+        bankAccount: {
+          bankName: app.bank_name,
+          agency: app.bank_agency,
+          account: app.bank_account,
+          accountType: app.bank_account_type === 'poupanca' ? 'POUPANCA' : 'CONTA_CORRENTE',
+        },
+      };
+    }
+    const tr = await asaasRequest(settings, 'POST', '/transfers', body);
+    await insert.run(loan.id, app.id, loan.amount, dest, method, 'asaas',
+      tr.id || null, tr.status || 'PENDING', 'pending', null, nowISO());
+    return { ok: true, providerTransferId: tr.id, status: tr.status };
+  } catch (e) {
+    await insert.run(loan.id, app.id, loan.amount, dest, app.pix_key ? 'pix' : 'bank_account',
+      'asaas', null, null, 'failed', `O Asaas recusou a operação: ${e.message}`, nowISO());
+    return { ok: false, error: e.message };
+  }
+}
+
+// ------------------------------------------------------------- loan helpers
+async function loanInstallments(loan) {
+  const paid = await db.prepare('SELECT installment, amount FROM payments WHERE loan_id = ?').all(loan.id);
+  const paidMap = new Map();
+  for (const p of paid) paidMap.set(p.installment, round2((paidMap.get(p.installment) || 0) + p.amount));
+  const charges = await db.prepare('SELECT * FROM installment_charges WHERE loan_id = ?').all(loan.id);
+  const chargeMap = new Map(charges.map((c) => [`${c.installment}:${c.method}`, c]));
+  const out = [];
+  for (let i = 1; i <= loan.installments; i++) {
+    const due = addDays(loan.start_date, i - 1);
+    const paidAmt = paidMap.get(i) || 0;
+    const remaining = round2(loan.installment_amount - paidAmt);
+    let status = 'upcoming';
+    if (remaining <= 0) status = 'paid';
+    else if (due < todayStr()) status = 'overdue';
+    out.push({
+      installment: i, dueDate: due, amount: loan.installment_amount,
+      paid: paidAmt, remaining, status,
+      pix: chargeMap.get(`${i}:pix`) || null,
+      boleto: chargeMap.get(`${i}:boleto`) || null,
+    });
+  }
+  return out;
+}
+async function loanSummary(loan) {
+  const paid = (await db.prepare('SELECT COALESCE(SUM(amount), 0) AS t FROM payments WHERE loan_id = ?').get(loan.id)).t;
+  const remaining = round2(loan.total_to_pay - paid);
+  const inst = await loanInstallments(loan);
+  const dueToday = inst.filter((x) => x.dueDate === todayStr() && x.status !== 'paid')
+    .reduce((s, x) => s + x.remaining, 0);
+  const overdue = inst.filter((x) => x.status === 'overdue')
+    .reduce((s, x) => s + x.remaining, 0);
+  return { ...loan, paid: round2(paid), remaining, dueToday: round2(dueToday), overdue: round2(overdue), installmentsDetail: inst };
+}
+async function getClientLimit(cpf) {
+  const row = await db.prepare('SELECT limit_amount, approved_status FROM clients WHERE cpf = ?').get(digits(cpf));
+  return row || null;
+}
+
+// ------------------------------------------------- cadastro consolidado do cliente
+// Inadimplência: (a) parcelas do app com vencimento passado e não pagas e
+// (b) cobranças do Asaas com status OVERDUE para esse cliente (quando conectado).
+// Os totais são mostrados separados: a cobrança do Asaas espelha a parcela do
+// app, então somar os dois contaria a mesma dívida duas vezes.
+async function computeDelinquency(cpf, settings) {
+  const d = digits(cpf);
+  const loans = await db.prepare('SELECT * FROM loans WHERE client_cpf = ? AND status = ?').all(d, 'active');
+  const overdueApp = [];
+  for (const loan of loans) {
+    for (const inst of await loanInstallments(loan)) {
+      if (inst.status !== 'overdue') continue;
+      overdueApp.push({
+        source: 'app', loanId: loan.id, installment: inst.installment,
+        dueDate: inst.dueDate, amount: inst.remaining, fullAmount: inst.amount,
+        paid: inst.paid,
+        asaasStatus: (inst.pix && inst.pix.provider_status) || (inst.boleto && inst.boleto.provider_status) || null,
+      });
+    }
+  }
+  let asaasOverdue = [];
+  let asaasOverdueError = null;
+  const sync = await db.prepare('SELECT * FROM asaas_customer_syncs WHERE cpf = ?').get(d);
+  const asaasConnected = !!(settings && settings.api_key);
+  const asaasChecked = asaasConnected && !!(sync && sync.asaas_customer_id);
+  if (asaasChecked) {
+    try {
+      const res = await asaasRequest(settings, 'GET', `/payments?customer=${encodeURIComponent(sync.asaas_customer_id)}&status=OVERDUE&limit=100`);
+      asaasOverdue = (res.data || []).map((p) => ({
+        source: 'asaas', asaasPaymentId: p.id, dueDate: p.dueDate || null,
+        amount: Number(p.value || 0), description: p.description || null,
+        status: p.status || 'OVERDUE', invoiceNumber: p.invoiceNumber || null,
+      }));
+    } catch (e) { asaasOverdueError = e.message; }
+  }
+  const allDates = [...overdueApp.map((x) => x.dueDate), ...asaasOverdue.map((x) => x.dueDate)].filter(Boolean);
+  return {
+    delinquent: overdueApp.length > 0 || asaasOverdue.length > 0,
+    overdueCount: overdueApp.length,
+    overdueTotal: round2(overdueApp.reduce((s, x) => s + x.amount, 0)),
+    asaasOverdueCount: asaasOverdue.length,
+    asaasOverdueTotal: round2(asaasOverdue.reduce((s, x) => s + x.amount, 0)),
+    oldestOverdueDate: allDates.length ? allDates.sort()[0] : null,
+    overdueInstallments: overdueApp,
+    asaasOverduePayments: asaasOverdue,
+    asaasOverdueError,
+    asaasChecked,
+  };
+}
+
+// Monta a visão consolidada de um cliente: cadastro do Agora, registro no
+// Asaas, inadimplência (app + Asaas), pedidos, empréstimos, totais e limite.
+async function buildCustomerOverview(cpfRaw) {
+  const cpf = digits(cpfRaw);
+  const settings = await getAsaasSettings();
+  const asaasConnected = !!(settings && settings.api_key);
+  const clientRow = await db.prepare('SELECT * FROM clients WHERE cpf = ?').get(cpf);
+  const account = await db.prepare('SELECT * FROM client_accounts WHERE cpf = ?').get(cpf);
+  const lastApp = await db.prepare('SELECT * FROM loan_applications WHERE cpf = ? ORDER BY id DESC LIMIT 1').get(cpf);
+  const profile = account ? await profileRow(account.id) : null;
+  const src = profile || lastApp;
+  const sync = await db.prepare('SELECT * FROM asaas_customer_syncs WHERE cpf = ?').get(cpf);
+  const delinquency = await computeDelinquency(cpf, settings);
+  const applications = (await db.prepare('SELECT * FROM loan_applications WHERE cpf = ? ORDER BY id DESC').all(cpf)).map((a) => ({
+    id: a.id, amount: a.amount, approvedAmount: a.approved_amount || null,
+    approvedInstallments: a.approved_installments || null, installments: a.installments,
+    installmentAmount: clientInstallment(a.approved_amount || a.amount, a.installments),
+    status: a.status, loanId: a.loan_id, createdAt: a.created_at,
+  }));
+  const loans = await Promise.all((await db.prepare('SELECT * FROM loans WHERE client_cpf = ? ORDER BY id DESC').all(cpf)).map(loanSummary));
+  return {
+    ok: true,
+    cpf,
+    found: !!(clientRow || account || lastApp),
+    profile: {
+      name: (clientRow && clientRow.name) || (account && account.name) || (lastApp && lastApp.full_name) || '',
+      cpf,
+      email: (clientRow && clientRow.email) || (account && account.email) || (lastApp && lastApp.email) || '',
+      phone: (clientRow && clientRow.phone) || (account && account.phone) || (lastApp && lastApp.phone) || '',
+      addressCep: src ? src.address_cep : null,
+      addressStreet: src ? src.address_street : null,
+      addressNumber: src ? src.address_number : null,
+      addressComplement: src ? src.address_complement : null,
+      addressNeighborhood: src ? src.address_neighborhood : null,
+      addressCity: src ? src.address_city : null,
+      addressState: src ? src.address_state : null,
+      bankName: src ? src.bank_name : null,
+      bankAgency: src ? src.bank_agency : null,
+      bankAccount: src ? src.bank_account : null,
+      bankAccountType: src ? src.bank_account_type : null,
+      pixKey: src ? src.pix_key : null,
+      hasProof: !!((profile && (profile.proof_data || profile.proof_path)) || (lastApp && (lastApp.proof_data || lastApp.proof_path))),
+      proofFileName: (profile && profile.proof_filename) || (lastApp && lastApp.proof_filename) || null,
+    },
+    asaas: {
+      connected: asaasConnected,
+      environment: asaasConnected ? settings.environment : null,
+      accountName: asaasConnected ? (settings.account_name || null) : null,
+      customerId: sync ? sync.asaas_customer_id : null,
+      status: sync ? sync.status : 'pending',
+      errorMessage: sync ? sync.error_message : (asaasConnected ? 'Cadastro ainda não enviado para a área de clientes do Asaas.' : 'Asaas não conectado.'),
+      syncedAt: sync ? sync.synced_at : null,
+      updatedAt: sync ? sync.updated_at : null,
+    },
+    delinquency,
+    applications,
+    loans,
+    totals: {
+      totalBorrowed: round2(loans.reduce((s, l) => s + l.amount, 0)),
+      totalPaid: round2(loans.reduce((s, l) => s + l.paid, 0)),
+      totalRemaining: round2(loans.reduce((s, l) => s + l.remaining, 0)),
+      loansCount: loans.length,
+      applicationsCount: applications.length,
+    },
+    limit: clientRow ? { clientId: clientRow.id, amount: clientRow.limit_amount, approvedStatus: clientRow.approved_status } : null,
+  };
+}
+
+// ------------------------------------------------------------------- rotas
+const routes = [];
+
+function route(method, pattern, handler) {
+  const parts = pattern.split('/').filter(Boolean);
+  routes.push({ method, parts, handler });
+}
+function matchRoute(method, pathname) {
+  const parts = pathname.split('/').filter(Boolean);
+  for (const r of routes) {
+    if (r.method !== method || r.parts.length !== parts.length) continue;
+    const params = {};
+    let ok = true;
+    for (let i = 0; i < parts.length; i++) {
+      if (r.parts[i].startsWith(':')) params[r.parts[i].slice(1)] = decodeURIComponent(parts[i]);
+      else if (r.parts[i] !== parts[i]) { ok = false; break; }
+    }
+    if (ok) return { handler: r.handler, params };
+  }
+  return null;
+}
+
+// ---- auth / setup
+route('GET', '/api/auth-status', async (req, res) => {
+  const hasAdmin = !!await db.prepare('SELECT id FROM admin_accounts LIMIT 1').get();
+  sendJSON(res, 200, { ok: true, hasAdmin });
+});
+
+route('POST', '/api/setup-admin', async (req, res) => {
+  const b = await readBody(req);
+  if (await db.prepare('SELECT id FROM admin_accounts LIMIT 1').get()) {
+    return sendError(res, 400, 'O administrador já foi cadastrado.');
+  }
+  if (!b.name || !validEmail(b.email) || !validCPF(b.cpf) || !b.password || b.password.length < 6) {
+    return sendError(res, 400, 'Informe nome, e-mail válido, CPF válido e uma senha com pelo menos 6 caracteres.');
+  }
+  const salt = newSalt();
+  const info = await db.prepare('INSERT INTO admin_accounts (name, email, cpf, password_hash, salt, created_at) VALUES (?, ?, ?, ?, ?, ?)')
+    .run(b.name.trim(), b.email.trim().toLowerCase(), digits(b.cpf), hashPassword(b.password, salt), salt, nowISO());
+  const token = await createSession('admin', Number(info.lastInsertRowid));
+  sendJSON(res, 200, { ok: true, token, role: 'admin', name: b.name.trim() });
+});
+
+route('POST', '/api/login', async (req, res) => {
+  const b = await readBody(req);
+  const email = String(b.email || '').trim().toLowerCase();
+  const cpf = digits(b.cpf);
+  const password = String(b.password || '');
+  if (!validEmail(email) || cpf.length !== 11 || !password) {
+    return sendError(res, 400, 'Informe e-mail, CPF e senha.');
+  }
+  const admin = await db.prepare('SELECT * FROM admin_accounts WHERE email = ? AND cpf = ?').get(email, cpf);
+  if (admin) {
+    if (hashPassword(password, admin.salt) !== admin.password_hash) {
+      return sendError(res, 401, 'E-mail, CPF ou senha não conferem. Verifique os dados do administrador e tente de novo.');
+    }
+    const token = await createSession('admin', admin.id);
+    return sendJSON(res, 200, { ok: true, token, role: 'admin', name: admin.name });
+  }
+  const client = await db.prepare('SELECT * FROM client_accounts WHERE email = ? AND cpf = ?').get(email, cpf);
+  if (!client) return sendError(res, 401, 'E-mail, CPF ou senha não conferem.');
+  if (hashPassword(password, client.salt) !== client.password_hash) {
+    return sendError(res, 401, 'E-mail, CPF ou senha não conferem.');
+  }
+  const token = await createSession('client', client.id);
+  return sendJSON(res, 200, { ok: true, token, role: 'client', name: client.name });
+});
+
+route('POST', '/api/logout', async (req, res) => {
+  const s = await getSession(req);
+  if (s) await db.prepare('DELETE FROM auth_sessions WHERE token = ?').run(s.token);
+  sendJSON(res, 200, { ok: true });
+});
+
+route('GET', '/api/session', async (req, res) => {
+  const s = await getSession(req);
+  if (!s) return sendJSON(res, 200, { ok: true, session: null });
+  let name = null;
+  if (s.role === 'admin') {
+    const a = await db.prepare('SELECT name FROM admin_accounts WHERE id = ?').get(s.account_id);
+    name = a ? a.name : null;
+  } else {
+    const c = await db.prepare('SELECT name FROM client_accounts WHERE id = ?').get(s.account_id);
+    name = c ? c.name : null;
+  }
+  sendJSON(res, 200, { ok: true, session: { role: s.role, accountId: s.account_id, name } });
+});
+
+// ---- cliente: cadastro e recuperação
+route('POST', '/api/client-register', async (req, res) => {
+  const b = await readBody(req);
+  const name = String(b.name || '').trim();
+  const cpf = digits(b.cpf);
+  const email = String(b.email || '').trim().toLowerCase();
+  const phone = digits(b.phone);
+  if (name.length < 3 || !validCPF(cpf) || !validEmail(email) || phone.length < 10 || !b.password || b.password.length < 6) {
+    return sendError(res, 400, 'Confira os dados: nome completo, CPF válido, e-mail válido, telefone com DDD e senha com pelo menos 6 caracteres.');
+  }
+  const dup = await db.prepare('SELECT id FROM client_accounts WHERE cpf = ? OR email = ? OR phone = ?').get(cpf, email, phone);
+  if (dup) return sendError(res, 400, 'Já existe um cadastro com este CPF, e-mail ou telefone.');
+  const salt = newSalt();
+  const info = await db.prepare('INSERT INTO client_accounts (name, cpf, email, phone, password_hash, salt, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)')
+    .run(name, cpf, email, phone, hashPassword(b.password, salt), salt, nowISO());
+  const token = await createSession('client', Number(info.lastInsertRowid));
+  // Sincroniza com a área de clientes do Asaas (sem travar o cadastro).
+  syncAsaasCustomer({ name, cpf, email, phone }).catch(() => {});
+  sendJSON(res, 200, { ok: true, token, client: { id: Number(info.lastInsertRowid), name, cpf, email, phone } });
+});
+
+route('POST', '/api/recover-password', async (req, res) => {
+  const b = await readBody(req);
+  const cpf = digits(b.cpf);
+  const email = String(b.email || '').trim().toLowerCase();
+  const phone = digits(b.phone);
+  const c = await db.prepare('SELECT * FROM client_accounts WHERE cpf = ? AND email = ? AND phone = ?').get(cpf, email, phone);
+  if (!c) return sendError(res, 400, 'CPF, e-mail e telefone não conferem com o mesmo cadastro.');
+  if (!b.newPassword || b.newPassword.length < 6) return sendError(res, 400, 'A nova senha precisa ter pelo menos 6 caracteres.');
+  const salt = newSalt();
+  await db.prepare('UPDATE client_accounts SET password_hash = ?, salt = ? WHERE id = ?')
+    .run(hashPassword(b.newPassword, salt), salt, c.id);
+  await db.prepare('DELETE FROM auth_sessions WHERE role = ? AND account_id = ?').run('client', c.id);
+  const token = await createSession('client', c.id);
+  sendJSON(res, 200, { ok: true, token });
+});
+
+route('POST', '/api/recover-phone', async (req, res) => {
+  const b = await readBody(req);
+  const email = String(b.email || '').trim().toLowerCase();
+  const cpf = digits(b.cpf);
+  const newPhone = digits(b.newPhone);
+  const c = await db.prepare('SELECT * FROM client_accounts WHERE email = ? AND cpf = ?').get(email, cpf);
+  if (!c) return sendError(res, 400, 'E-mail e CPF não conferem.');
+  if (hashPassword(b.password, c.salt) !== c.password_hash) return sendError(res, 401, 'Senha não confere.');
+  if (newPhone.length < 10) return sendError(res, 400, 'Informe o novo telefone com DDD.');
+  const dup = await db.prepare('SELECT id FROM client_accounts WHERE phone = ? AND id != ?').get(newPhone, c.id);
+  if (dup) return sendError(res, 400, 'Este número já pertence a outro cadastro.');
+  await db.prepare('UPDATE client_accounts SET phone = ? WHERE id = ?').run(newPhone, c.id);
+  const token = await createSession('client', c.id);
+  sendJSON(res, 200, { ok: true, token });
+});
+
+// ---- cliente logado
+async function clientFromSession(req, res) {
+  const s = await requireRole(req, res, 'client');
+  if (!s) return null;
+  const c = await db.prepare('SELECT * FROM client_accounts WHERE id = ?').get(s.account_id);
+  if (!c) { sendError(res, 401, 'Conta não encontrada.'); return null; }
+  return c;
+}
+async function profileRow(accountId) {
+  return await db.prepare('SELECT * FROM client_profiles WHERE client_account_id = ?').get(accountId) || null;
+}
+
+route('GET', '/api/my-account', async (req, res) => {
+  const c = await clientFromSession(req, res); if (!c) return;
+  const profile = await profileRow(c.id);
+  const apps = await db.prepare('SELECT * FROM loan_applications WHERE cpf = ? ORDER BY id DESC').all(c.cpf);
+  const loans = await Promise.all((await db.prepare('SELECT * FROM loans WHERE client_account_id = ? ORDER BY id DESC').all(c.id)).map(loanSummary));
+  const limit = await getClientLimit(c.cpf);
+  const sync = await db.prepare('SELECT * FROM asaas_customer_syncs WHERE cpf = ?').get(c.cpf);
+  sendJSON(res, 200, {
+    ok: true,
+    account: { id: c.id, name: c.name, cpf: c.cpf, email: c.email, phone: c.phone },
+    profile: profile ? {
+      addressCep: profile.address_cep, addressStreet: profile.address_street,
+      addressNumber: profile.address_number, addressComplement: profile.address_complement,
+      addressNeighborhood: profile.address_neighborhood, addressCity: profile.address_city,
+      addressState: profile.address_state, bankName: profile.bank_name,
+      bankAgency: profile.bank_agency, bankAccount: profile.bank_account,
+      bankAccountType: profile.bank_account_type, pixKey: profile.pix_key,
+      hasProof: !!(profile.proof_data || profile.proof_path), proofFileName: profile.proof_filename,
+    } : null,
+    applications: apps.map((a) => {
+      // Parcelas efetivas do pedido aprovado: as parcelas escolhidas na
+      // aprovação, exceto quando o cliente manteve o valor pedido (aí valem
+      // as parcelas que ele pediu). Antes da aprovação, valem as pedidas.
+      const effInstallments = a.status === 'approved' && a.acceptance_choice === 'requested'
+        ? a.installments
+        : (a.approved_installments || a.installments);
+      const effAmount = a.approved_amount || a.amount;
+      return {
+        id: a.id, amount: a.amount, approvedAmount: a.approved_amount || null,
+        proposedAmount: a.proposed_amount || null,
+        approvedInstallments: a.approved_installments || null,
+        acceptanceChoice: a.acceptance_choice || null,
+        acceptanceRespondedAt: a.acceptance_responded_at || null,
+        installments: a.installments,
+        installmentAmount: clientInstallment(effAmount, effInstallments),
+        totalToPay: round2(clientInstallment(effAmount, effInstallments) * effInstallments),
+        status: a.status, loanId: a.loan_id, createdAt: a.created_at,
+      };
+    }),
+    loans,
+    limit: limit ? { amount: limit.limit_amount, approved: limit.approved_status } : null,
+    asaasSync: sync ? { status: sync.status, errorMessage: sync.error_message, syncedAt: sync.synced_at } : null,
+  });
+});
+
+route('GET', '/api/my-applications', async (req, res) => {
+  const c = await clientFromSession(req, res); if (!c) return;
+  const apps = await db.prepare('SELECT * FROM loan_applications WHERE cpf = ? ORDER BY id DESC').all(c.cpf);
+  const sync = await db.prepare('SELECT * FROM asaas_customer_syncs WHERE cpf = ?').get(c.cpf);
+  sendJSON(res, 200, {
+    ok: true,
+    applications: apps,
+    asaasSync: sync ? { status: sync.status, errorMessage: sync.error_message } : null,
+  });
+});
+
+// Notificações do cliente: pedidos aprovados por valor maior que o pedido,
+// aguardando o cliente aceitar o valor aprovado ou manter o valor pedido.
+route('GET', '/api/client/notifications', async (req, res) => {
+  const c = await clientFromSession(req, res); if (!c) return;
+  const apps = await db.prepare("SELECT * FROM loan_applications WHERE cpf = ? AND status = 'awaiting_acceptance' ORDER BY id DESC").all(c.cpf);
+  sendJSON(res, 200, {
+    ok: true,
+    notifications: apps.map((a) => {
+      const approvedAmount = a.proposed_amount || a.approved_amount;
+      const approvedInstallments = a.approved_installments || a.installments;
+      const approvedInst = clientInstallment(approvedAmount || a.amount, approvedInstallments);
+      return {
+        type: 'acceptance',
+        applicationId: a.id,
+        requestedAmount: a.amount,
+        approvedAmount,
+        installments: a.installments,
+        approvedInstallments,
+        approvedInstallment: approvedInst,
+        approvedTotal: round2(approvedInst * approvedInstallments),
+        requestedInstallment: clientInstallment(a.amount, a.installments),
+        createdAt: a.created_at,
+      };
+    }),
+  });
+});
+
+// Resposta de aceite do cliente: escolhe o valor aprovado ou o valor pedido.
+// Só o dono do pedido, só enquanto estiver aguardando aceite; depois de
+// responder, novas respostas são recusadas (o pedido já virou empréstimo).
+route('POST', '/api/client/applications/:id/respond-acceptance', async (req, res, params) => {
+  const c = await clientFromSession(req, res); if (!c) return;
+  const b = await readBody(req);
+  const app = await db.prepare('SELECT * FROM loan_applications WHERE id = ?').get(params.id);
+  if (!app) return sendError(res, 404, 'Pedido não encontrado.');
+  const isOwner = app.client_account_id === c.id || (app.client_account_id == null && app.cpf === c.cpf);
+  if (!isOwner) return sendError(res, 403, 'Este pedido não é seu.');
+  if (app.status !== 'awaiting_acceptance') return sendError(res, 400, 'Este pedido não está aguardando aceite.');
+  if (b.choice !== 'approved' && b.choice !== 'requested') {
+    return sendError(res, 400, 'Escolha inválida: use "approved" ou "requested".');
+  }
+  const proposed = app.proposed_amount || app.approved_amount;
+  const chosenAmount = b.choice === 'approved' ? proposed : app.amount;
+  // Valor aprovado → valor aprovado + parcelas escolhidas pelo administrador;
+  // valor pedido → valor pedido + parcelas que o cliente pediu.
+  const chosenInstallments = b.choice === 'approved'
+    ? (app.approved_installments || app.installments)
+    : app.installments;
+  const result = await createLoanFromApproval(app, chosenAmount, chosenInstallments);
+  await db.prepare('UPDATE loan_applications SET acceptance_choice = ?, acceptance_responded_at = ? WHERE id = ?')
+    .run(b.choice, nowISO(), app.id);
+  await db.prepare('INSERT INTO admin_audit (action, admin_id, target_loan_id, amount, details, created_at) VALUES (?, ?, ?, ?, ?, ?)')
+    .run('client_acceptance', null, result.loanId, chosenAmount,
+      `Cliente ${app.full_name} escolheu receber R$ ${chosenAmount.toFixed(2)} em ${chosenInstallments}x (${b.choice === 'approved' ? 'valor aprovado' : 'valor pedido'}; aprovado R$ ${Number(proposed).toFixed(2)} em ${app.approved_installments || app.installments}x, pedido R$ ${app.amount.toFixed(2)} em ${app.installments}x). Empréstimo #${result.loanId} criado.`, nowISO());
+  sendJSON(res, 200, { ok: true, status: 'approved', loanId: result.loanId, chosenAmount, chosenInstallments, choice: b.choice, disbursement: result.disbursement });
+});
+
+route('POST', '/api/update-client-profile', async (req, res) => {
+  const c = await clientFromSession(req, res); if (!c) return;
+  const b = await readBody(req);
+  let proof = null;
+  if (b.proof) {
+    try { proof = saveProof(b.proof); } catch (e) { return sendError(res, 400, e.message); }
+  }
+  const old = await profileRow(c.id);
+  const row = {
+    address_cep: b.addressCep || (old && old.address_cep),
+    address_street: b.addressStreet || (old && old.address_street),
+    address_number: b.addressNumber || (old && old.address_number),
+    address_complement: b.addressComplement !== undefined ? b.addressComplement : (old && old.address_complement),
+    address_neighborhood: b.addressNeighborhood || (old && old.address_neighborhood),
+    address_city: b.addressCity || (old && old.address_city),
+    address_state: b.addressState || (old && old.address_state),
+    bank_name: b.bankName || (old && old.bank_name),
+    bank_agency: b.bankAgency || (old && old.bank_agency),
+    bank_account: b.bankAccount || (old && old.bank_account),
+    bank_account_type: b.bankAccountType || (old && old.bank_account_type),
+    pix_key: b.pixKey !== undefined ? b.pixKey : (old && old.pix_key),
+    proof_path: proof ? proof.filename : (old && old.proof_path),
+    proof_data: proof ? proof.data : (old && old.proof_data),
+    proof_filename: proof ? proof.filename : (old && old.proof_filename),
+    proof_mimetype: proof ? proof.mimetype : (old && old.proof_mimetype),
+  };
+  await db.prepare(`INSERT INTO client_profiles (client_account_id, address_cep, address_street, address_number,
+    address_complement, address_neighborhood, address_city, address_state, bank_name, bank_agency,
+    bank_account, bank_account_type, pix_key, proof_path, proof_data, proof_filename, proof_mimetype, updated_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(client_account_id) DO UPDATE SET address_cep = excluded.address_cep,
+    address_street = excluded.address_street, address_number = excluded.address_number,
+    address_complement = excluded.address_complement, address_neighborhood = excluded.address_neighborhood,
+    address_city = excluded.address_city, address_state = excluded.address_state,
+    bank_name = excluded.bank_name, bank_agency = excluded.bank_agency,
+    bank_account = excluded.bank_account, bank_account_type = excluded.bank_account_type,
+    pix_key = excluded.pix_key, proof_path = excluded.proof_path,
+    proof_data = excluded.proof_data,
+    proof_filename = excluded.proof_filename, proof_mimetype = excluded.proof_mimetype,
+    updated_at = excluded.updated_at`)
+    .run(c.id, row.address_cep, row.address_street, row.address_number, row.address_complement,
+      row.address_neighborhood, row.address_city, row.address_state, row.bank_name, row.bank_agency,
+      row.bank_account, row.bank_account_type, row.pix_key, row.proof_path, row.proof_data, row.proof_filename,
+      row.proof_mimetype, nowISO());
+  syncAsaasCustomer({
+    name: c.name, cpf: c.cpf, email: c.email, phone: c.phone,
+    address_cep: row.address_cep, address_street: row.address_street,
+    address_number: row.address_number, address_neighborhood: row.address_neighborhood,
+    address_city: row.address_city, address_state: row.address_state,
+    bank_name: row.bank_name, bank_agency: row.bank_agency, bank_account: row.bank_account,
+    pix_key: row.pix_key,
+  }).catch(() => {});
+  sendJSON(res, 200, { ok: true, profile: { ...row, hasProof: !!(row.proof_data || row.proof_path) } });
+});
+
+route('GET', '/api/my-proof', async (req, res) => {
+  const c = await clientFromSession(req, res); if (!c) return;
+  const p = await profileRow(c.id);
+  if (!p || !(p.proof_data || p.proof_path)) return sendError(res, 404, 'Nenhum comprovante salvo.');
+  sendProof(res, p);
+});
+
+route('POST', '/api/update-client-account', async (req, res) => {
+  const c = await clientFromSession(req, res); if (!c) return;
+  const b = await readBody(req);
+  if (b.newPassword) {
+    if (hashPassword(b.currentPassword || '', c.salt) !== c.password_hash) return sendError(res, 401, 'Senha atual não confere.');
+    if (b.newPassword.length < 6) return sendError(res, 400, 'A nova senha precisa ter pelo menos 6 caracteres.');
+    const salt = newSalt();
+    await db.prepare('UPDATE client_accounts SET password_hash = ?, salt = ? WHERE id = ?')
+      .run(hashPassword(b.newPassword, salt), salt, c.id);
+  }
+  const name = String(b.name || c.name).trim();
+  const phone = digits(b.phone || c.phone);
+  if (phone !== c.phone) {
+    const dup = await db.prepare('SELECT id FROM client_accounts WHERE phone = ? AND id != ?').get(phone, c.id);
+    if (dup) return sendError(res, 400, 'Este número já pertence a outro cadastro.');
+  }
+  await db.prepare('UPDATE client_accounts SET name = ?, phone = ? WHERE id = ?').run(name, phone, c.id);
+  sendJSON(res, 200, { ok: true });
+});
+
+route('POST', '/api/sync-my-asaas', async (req, res) => {
+  const c = await clientFromSession(req, res); if (!c) return;
+  const p = await profileRow(c.id);
+  const r = await syncAsaasCustomer({
+    name: c.name, cpf: c.cpf, email: c.email, phone: c.phone,
+    address_cep: p && p.address_cep, address_street: p && p.address_street,
+    address_number: p && p.address_number, address_neighborhood: p && p.address_neighborhood,
+    address_city: p && p.address_city, address_state: p && p.address_state,
+    bank_name: p && p.bank_name, bank_agency: p && p.bank_agency, bank_account: p && p.bank_account,
+    pix_key: p && p.pix_key,
+  });
+  sendJSON(res, 200, { ok: r.ok, ...r });
+});
+
+route('POST', '/api/submit-application', async (req, res) => {
+  const s = await getSession(req);
+  let account = null;
+  if (s && s.role === 'client') {
+    account = await db.prepare('SELECT * FROM client_accounts WHERE id = ?').get(s.account_id);
+  }
+  const b = await readBody(req);
+  const fullName = String(b.fullName || (account && account.name) || '').trim();
+  const cpf = digits(b.cpf || (account && account.cpf));
+  const email = String(b.email || (account && account.email) || '').trim().toLowerCase();
+  const phone = digits(b.phone || (account && account.phone));
+  const amount = Number(b.amount);
+  const installments = parseInt(b.installments, 10);
+  if (fullName.length < 3 || !validCPF(cpf) || !validEmail(email) || phone.length < 10) {
+    return sendError(res, 400, 'Confira os dados pessoais: nome completo, CPF válido, e-mail e telefone.');
+  }
+  if (!amount || amount < 10 || amount > 500) {
+    return sendError(res, 400, 'O valor mínimo, sob análise de crédito, é R$ 10,00 e o máximo é R$ 500,00.');
+  }
+  if (!installments || installments < 5 || installments > 60) {
+    return sendError(res, 400, 'Escolha de 5 a 60 parcelas diárias.');
+  }
+  const limit = await getClientLimit(cpf);
+  if (limit && limit.approved_status === 'not_approved') {
+    return sendError(res, 400, 'Sua análise de crédito não foi aprovada para novos empréstimos.');
+  }
+  if (limit && limit.limit_amount && amount > limit.limit_amount) {
+    return sendError(res, 400, `Seu limite aprovado é de ${fmtBRL(limit.limit_amount)}. Peça até esse valor.`);
+  }
+  const profile = account ? await profileRow(account.id) : null;
+  const address = {
+    cep: b.addressCep || (profile && profile.address_cep),
+    street: b.addressStreet || (profile && profile.address_street),
+    number: b.addressNumber || (profile && profile.address_number),
+    complement: b.addressComplement !== undefined ? b.addressComplement : (profile && profile.address_complement),
+    neighborhood: b.addressNeighborhood || (profile && profile.address_neighborhood),
+    city: b.addressCity || (profile && profile.address_city),
+    state: b.addressState || (profile && profile.address_state),
+  };
+  const bank = {
+    name: b.bankName || (profile && profile.bank_name),
+    agency: b.bankAgency || (profile && profile.bank_agency),
+    account: b.bankAccount || (profile && profile.bank_account),
+    type: b.bankAccountType || (profile && profile.bank_account_type) || 'corrente',
+  };
+  if (!address.cep || !address.street || !address.number || !address.neighborhood || !address.city || !address.state) {
+    return sendError(res, 400, 'Informe o endereço completo com CEP, rua, número, bairro, cidade e estado.');
+  }
+  if (!bank.name || !bank.agency || !bank.account) {
+    return sendError(res, 400, 'Informe o banco, a agência e a conta para o depósito.');
+  }
+  let proof = null;
+  if (b.proof) {
+    try { proof = saveProof(b.proof); } catch (e) { return sendError(res, 400, e.message); }
+  } else if (profile && (profile.proof_data || profile.proof_path)) {
+    proof = { data: profile.proof_data, filename: profile.proof_filename, mimetype: profile.proof_mimetype };
+  } else {
+    return sendError(res, 400, 'Envie o comprovante de endereço (foto ou PDF).');
+  }
+  const pixKey = b.pixKey !== undefined ? b.pixKey : (profile && profile.pix_key) || '';
+  const info = await db.prepare(`INSERT INTO loan_applications
+    (client_account_id, full_name, cpf, email, phone, address_cep, address_street, address_number,
+     address_complement, address_neighborhood, address_city, address_state, proof_path, proof_data, proof_filename,
+     proof_mimetype, bank_name, bank_agency, bank_account, bank_account_type, pix_key, amount, installments,
+     status, created_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)`)
+    .run(account ? account.id : null, fullName, cpf, email, phone, address.cep, address.street,
+      address.number, address.complement, address.neighborhood, address.city, address.state,
+      proof.filename, proof.data, proof.filename, proof.mimetype, bank.name, bank.agency, bank.account, bank.type,
+      pixKey, amount, installments, nowISO());
+  const appId = Number(info.lastInsertRowid);
+  // Salva/atualiza o perfil do cliente com os dados da solicitação.
+  if (account) {
+    await db.prepare(`INSERT INTO client_profiles (client_account_id, address_cep, address_street, address_number,
+      address_complement, address_neighborhood, address_city, address_state, bank_name, bank_agency,
+      bank_account, bank_account_type, pix_key, proof_path, proof_data, proof_filename, proof_mimetype, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(client_account_id) DO UPDATE SET address_cep = excluded.address_cep,
+      address_street = excluded.address_street, address_number = excluded.address_number,
+      address_complement = excluded.address_complement, address_neighborhood = excluded.address_neighborhood,
+      address_city = excluded.address_city, address_state = excluded.address_state,
+      bank_name = excluded.bank_name, bank_agency = excluded.bank_agency,
+      bank_account = excluded.bank_account, bank_account_type = excluded.bank_account_type,
+      pix_key = excluded.pix_key, proof_path = excluded.proof_path,
+      proof_data = excluded.proof_data,
+      proof_filename = excluded.proof_filename, proof_mimetype = excluded.proof_mimetype,
+      updated_at = excluded.updated_at`)
+      .run(account.id, address.cep, address.street, address.number, address.complement,
+        address.neighborhood, address.city, address.state, bank.name, bank.agency, bank.account,
+        bank.type, pixKey, proof.filename, proof.data, proof.filename, proof.mimetype, nowISO());
+  }
+  syncAsaasCustomer({
+    name: fullName, cpf, email, phone,
+    address_cep: address.cep, address_street: address.street, address_number: address.number,
+    address_neighborhood: address.neighborhood, address_city: address.city, address_state: address.state,
+    bank_name: bank.name, bank_agency: bank.agency, bank_account: bank.account, pix_key: pixKey,
+  }).catch(() => {});
+  sendJSON(res, 200, {
+    ok: true, id: appId,
+    installmentAmount: clientInstallment(amount, installments),
+    totalToPay: round2(clientInstallment(amount, installments) * installments),
+  });
+});
+
+// ------------------------------------------------------- atendimento (bot)
+function normText(s) {
+  return String(s || '').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/[^a-z0-9 ]/g, ' ');
+}
+async function findSupportAnswer(message) {
+  const answers = await db.prepare('SELECT * FROM support_answers ORDER BY rowid').all();
+  const text = ' ' + normText(message) + ' ';
+  let best = null, bestScore = 0, bestLen = 0;
+  for (const a of answers) {
+    const kws = String(a.keywords || '').split(',').map((k) => normText(k).trim()).filter(Boolean);
+    let score = 0, len = 0;
+    for (const kw of kws) { if (text.includes(kw)) { score++; len += kw.length; } }
+    if (score > bestScore || (score === bestScore && score > 0 && len > bestLen)) {
+      bestScore = score; bestLen = len; best = a;
+    }
+  }
+  return best;
+}
+async function supportTopics() {
+  return await db.prepare('SELECT key, topic FROM support_answers ORDER BY rowid').all();
+}
+async function getOrCreateChat(accountId) {
+  let row = await db.prepare('SELECT * FROM support_chats WHERE client_account_id = ?').get(accountId);
+  if (!row) {
+    const info = await db.prepare('INSERT INTO support_chats (client_account_id, messages, created_at, updated_at) VALUES (?, ?, ?, ?)')
+      .run(accountId, '[]', nowISO(), nowISO());
+    row = await db.prepare('SELECT * FROM support_chats WHERE id = ?').get(Number(info.lastInsertRowid));
+  }
+  return row;
+}
+async function appendChatMessage(accountId, role, text) {
+  const row = await getOrCreateChat(accountId);
+  const msgs = JSON.parse(row.messages || '[]');
+  msgs.push({ role, text, at: nowISO() });
+  await db.prepare('UPDATE support_chats SET messages = ?, updated_at = ? WHERE id = ?')
+    .run(JSON.stringify(msgs), nowISO(), row.id);
+  return msgs;
+}
+
+route('GET', '/api/support/chat', async (req, res) => {
+  const c = await clientFromSession(req, res); if (!c) return;
+  const row = await getOrCreateChat(c.id);
+  sendJSON(res, 200, { ok: true, messages: JSON.parse(row.messages || '[]'), topics: await supportTopics() });
+});
+
+route('POST', '/api/support/message', async (req, res) => {
+  const c = await clientFromSession(req, res); if (!c) return;
+  const b = await readBody(req);
+  let reply, topicKey = null;
+  if (b.topic) {
+    const a = await db.prepare('SELECT * FROM support_answers WHERE key = ?').get(String(b.topic));
+    if (!a) return sendError(res, 400, 'Assunto não encontrado.');
+    reply = a.answer; topicKey = a.key;
+    await appendChatMessage(c.id, 'user', a.topic);
+  } else {
+    const text = String(b.message || '').trim();
+    if (!text) return sendError(res, 400, 'Escreva sua dúvida.');
+    if (text.length > 500) return sendError(res, 400, 'Mensagem muito longa.');
+    const found = await findSupportAnswer(text);
+    reply = found ? found.answer : SUPPORT_FALLBACK;
+    topicKey = found ? found.key : null;
+    await appendChatMessage(c.id, 'user', text);
+  }
+  const messages = await appendChatMessage(c.id, 'bot', reply);
+  sendJSON(res, 200, { ok: true, reply, topic: topicKey, messages });
+});
+
+route('GET', '/api/admin/support-chats', async (req, res) => {
+  const a = await adminFromSession(req, res); if (!a) return;
+  const rows = await db.prepare(`SELECT sc.*, ca.name AS clientName, ca.cpf AS clientCpf FROM support_chats sc
+    JOIN client_accounts ca ON ca.id = sc.client_account_id ORDER BY sc.updated_at DESC`).all();
+  sendJSON(res, 200, {
+    ok: true,
+    chats: rows.map((r) => ({
+      id: r.id, clientAccountId: r.client_account_id, clientName: r.clientName,
+      clientCpf: r.clientCpf, messages: JSON.parse(r.messages || '[]'), updatedAt: r.updated_at,
+    })),
+  });
+});
+
+route('GET', '/api/admin/support-answers', async (req, res) => {
+  const a = await adminFromSession(req, res); if (!a) return;
+  sendJSON(res, 200, { ok: true, answers: await db.prepare('SELECT * FROM support_answers ORDER BY rowid').all() });
+});
+
+route('POST', '/api/admin/support-answers', async (req, res) => {
+  const a = await adminFromSession(req, res); if (!a) return;
+  const b = await readBody(req);
+  const key = String(b.key || '').trim().toLowerCase().replace(/[^a-z0-9_-]/g, '');
+  if (!key || !b.topic || !b.answer) return sendError(res, 400, 'Informe o identificador, o assunto e a resposta.');
+  await db.prepare(`INSERT INTO support_answers (key, topic, keywords, answer, updated_at) VALUES (?, ?, ?, ?, ?)
+    ON CONFLICT(key) DO UPDATE SET topic = excluded.topic, keywords = excluded.keywords,
+    answer = excluded.answer, updated_at = excluded.updated_at`)
+    .run(key, String(b.topic).trim(), String(b.keywords || '').trim(), String(b.answer).trim(), nowISO());
+  sendJSON(res, 200, { ok: true });
+});
+
+route('DELETE', '/api/admin/support-answer/:key', async (req, res, params) => {
+  const a = await adminFromSession(req, res); if (!a) return;
+  await db.prepare('DELETE FROM support_answers WHERE key = ?').run(params.key);
+  sendJSON(res, 200, { ok: true });
+});
+
+// ---- Pix / boleto da parcela (cliente ou admin)
+route('POST', '/api/generate-charge', async (req, res) => {
+  const s = await getSession(req);
+  if (!s) return sendError(res, 401, 'Entre novamente.');
+  const b = await readBody(req);
+  const loanId = parseInt(b.loanId, 10);
+  const installment = parseInt(b.installment, 10);
+  const method = b.method === 'boleto' ? 'boleto' : 'pix';
+  const today = /^\d{4}-\d{2}-\d{2}$/.test(b.today || '') ? b.today : todayStr();
+  const loan = await db.prepare('SELECT * FROM loans WHERE id = ?').get(loanId);
+  if (!loan) return sendError(res, 404, 'Empréstimo não encontrado.');
+  if (loan.status === 'cancelled') return sendError(res, 400, 'Este empréstimo está cancelado e não gera mais cobranças.');
+  if (s.role === 'client' && loan.client_account_id !== s.account_id) {
+    return sendError(res, 403, 'Este empréstimo não é seu.');
+  }
+  if (installment < 1 || installment > loan.installments) return sendError(res, 400, 'Parcela inválida.');
+  const existing = await db.prepare('SELECT * FROM installment_charges WHERE loan_id = ? AND installment = ? AND method = ?')
+    .get(loanId, installment, method);
+  if (existing) return sendJSON(res, 200, { ok: true, ...existing });
+  const dueDate = addDays(loan.start_date, installment - 1);
+  const amount = loan.installment_amount;
+  const settings = await getAsaasSettings();
+  if (method === 'pix' && settings && settings.api_key) {
+    try {
+      // Cria/atualiza o cliente no Asaas e gera a cobrança Pix real.
+      const app = await db.prepare('SELECT * FROM loan_applications WHERE loan_id = ? ORDER BY id DESC LIMIT 1').get(loanId);
+      const cust = await syncAsaasCustomer({
+        name: loan.client_name, cpf: loan.client_cpf,
+        email: app ? app.email : undefined, phone: app ? app.phone : undefined,
+        address_cep: app ? app.address_cep : undefined, address_street: app ? app.address_street : undefined,
+        address_number: app ? app.address_number : undefined,
+        address_neighborhood: app ? app.address_neighborhood : undefined,
+        address_city: app ? app.address_city : undefined, address_state: app ? app.address_state : undefined,
+        bank_name: app ? app.bank_name : undefined, bank_agency: app ? app.bank_agency : undefined,
+        bank_account: app ? app.bank_account : undefined, pix_key: app ? app.pix_key : undefined,
+      });
+      const customerId = cust.asaasCustomerId;
+      if (!customerId) throw new Error('Não foi possível criar o cliente no Asaas.');
+      const pay = await asaasRequest(settings, 'POST', '/payments', {
+        customer: customerId, billingType: 'PIX', value: amount, dueDate,
+        description: `Parcela ${installment} — Agora Empréstimos`,
+      });
+      const qr = await asaasRequest(settings, 'GET', `/payments/${pay.id}/pixQrCode`);
+      const row = await db.prepare(`INSERT INTO installment_charges
+        (loan_id, installment, amount, due_date, method, code, barcode, provider, provider_payment_id, provider_status, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, 'asaas', ?, ?, ?)`)
+        .run(loanId, installment, amount, dueDate, method, qr.payload || null, null, pay.id, pay.status || 'PENDING', nowISO());
+      return sendJSON(res, 200, {
+        ok: true, id: Number(row.lastInsertRowid), loanId, installment, amount, dueDate, method,
+        code: qr.payload || null, pixQrImage: qr.encodedImage || null,
+        provider: 'asaas', providerPaymentId: pay.id, providerStatus: pay.status || 'PENDING',
+      });
+    } catch (e) {
+      // Cai para o código gerado pelo app se o Asaas falhar.
+      console.error('Asaas Pix falhou, usando código do app:', e.message);
+    }
+  }
+  // Código gerado pelo próprio app (formato Pix copia e cola / boleto).
+  let code = null; let barcode = null;
+  if (method === 'pix') {
+    const gui = 'br.gov.bcb.pix';
+    const payload = `00020126580014${gui}52040000530398654${amount.toFixed(2).replace('.', '')}5802BR5913AGORA EMPRESTIMOS6008SURUBIM62070503***6304`;
+    code = payload;
+  } else {
+    barcode = `34191.79001 01043.510047 91020.150004 8 ${String(Math.round(amount * 100)).padStart(14, '0')}`;
+    code = barcode;
+  }
+  const row = await db.prepare(`INSERT INTO installment_charges
+    (loan_id, installment, amount, due_date, method, code, barcode, provider, provider_payment_id, provider_status, created_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, 'local', NULL, NULL, ?)`)
+    .run(loanId, installment, amount, dueDate, method, code, barcode, nowISO());
+  sendJSON(res, 200, {
+    ok: true, id: Number(row.lastInsertRowid), loanId, installment, amount, dueDate, method,
+    code, barcode, provider: 'local',
+  });
+});
+
+route('GET', '/api/receipt/:id', async (req, res, params) => {
+  const s = await getSession(req);
+  if (!s) return sendError(res, 401, 'Entre novamente.');
+  const pay = await db.prepare('SELECT * FROM payments WHERE id = ?').get(params.id);
+  if (!pay) return sendError(res, 404, 'Pagamento não encontrado.');
+  const loan = await db.prepare('SELECT * FROM loans WHERE id = ?').get(pay.loan_id);
+  if (s.role === 'client' && loan.client_account_id !== s.account_id) return sendError(res, 403, 'Acesso negado.');
+  const summary = await loanSummary(loan);
+  sendJSON(res, 200, {
+    ok: true, receipt: {
+      payment: pay, clientName: loan.client_name, clientCpf: loan.client_cpf,
+      loanId: loan.id, remaining: summary.remaining, status: summary.remaining <= 0 ? 'quitada' : 'ativa',
+    },
+  });
+});
+
+// ---- admin
+async function adminFromSession(req, res) {
+  const s = await requireRole(req, res, 'admin');
+  if (!s) return null;
+  const a = await db.prepare('SELECT * FROM admin_accounts WHERE id = ?').get(s.account_id);
+  if (!a) { sendError(res, 401, 'Administrador não encontrado.'); return null; }
+  return { session: s, admin: a };
+}
+
+route('GET', '/api/summary', async (req, res) => {
+  const a = await adminFromSession(req, res); if (!a) return;
+  const loans = await Promise.all((await db.prepare('SELECT * FROM loans WHERE status = ?').all('active')).map(loanSummary));
+  const dueToday = round2(loans.reduce((s, l) => s + l.dueToday, 0));
+  const receivedToday = round2((await db.prepare("SELECT COALESCE(SUM(amount),0) AS t FROM payments WHERE paid_at >= ?").get(todayStr() + 'T00:00:00')).t);
+  const open = round2(loans.reduce((s, l) => s + l.remaining, 0));
+  const overdue = round2(loans.reduce((s, l) => s + l.overdue, 0));
+  const pending = (await db.prepare("SELECT COUNT(*) AS n FROM loan_applications WHERE status = 'pending'").get()).n;
+  sendJSON(res, 200, { ok: true, dueToday, receivedToday, open, overdue, pending, loans });
+});
+
+route('GET', '/api/applications', async (req, res) => {
+  const a = await adminFromSession(req, res); if (!a) return;
+  const apps = (await db.prepare('SELECT * FROM loan_applications ORDER BY id DESC').all()).map((x) => ({
+    ...x,
+    approvedAmount: x.approved_amount || null,
+    approvedInstallments: x.approved_installments || null,
+    installmentAmount: clientInstallment(x.amount, x.installments),
+    totalToPay: round2(clientInstallment(x.amount, x.installments) * x.installments),
+    hasProof: !!(x.proof_data || x.proof_path),
+  }));
+  sendJSON(res, 200, { ok: true, applications: apps });
+});
+
+route('GET', '/api/application/:id', async (req, res, params) => {
+  const a = await adminFromSession(req, res); if (!a) return;
+  const app = await db.prepare('SELECT * FROM loan_applications WHERE id = ?').get(params.id);
+  if (!app) return sendError(res, 404, 'Pedido não encontrado.');
+  const transfers = await db.prepare('SELECT * FROM loan_transfers WHERE application_id = ? ORDER BY id DESC').all(app.id);
+  sendJSON(res, 200, {
+    ok: true,
+    application: {
+      ...app,
+      approvedAmount: app.approved_amount || null,
+      approvedInstallments: app.approved_installments || null,
+      installmentAmount: clientInstallment(app.amount, app.installments),
+      totalToPay: round2(clientInstallment(app.amount, app.installments) * app.installments),
+      hasProof: !!(app.proof_data || app.proof_path),
+    },
+    transfers,
+  });
+});
+
+route('GET', '/api/application/:id/proof', async (req, res, params) => {
+  const a = await adminFromSession(req, res); if (!a) return;
+  const app = await db.prepare('SELECT * FROM loan_applications WHERE id = ?').get(params.id);
+  if (!app || !(app.proof_data || app.proof_path)) return sendError(res, 404, 'Comprovante não encontrado.');
+  sendProof(res, app);
+});
+
+// Cria o empréstimo a partir de um pedido aprovado, com o valor escolhido
+// (o valor aprovado pelo administrador, ou o valor pedido, quando o cliente
+// escolhe manter o pedido) e a quantidade de parcelas escolhida. Usado tanto
+// pela aprovação direta (valor igual ou menor que o solicitado) quanto pela
+// resposta de aceite do cliente.
+async function createLoanFromApproval(app, chosenAmount, chosenInstallments) {
+  // Cadastra o cliente no registro do operador, se ainda não existir.
+  let client = await db.prepare('SELECT * FROM clients WHERE cpf = ?').get(app.cpf);
+  if (!client) {
+    const info = await db.prepare('INSERT INTO clients (name, cpf, email, phone, created_at) VALUES (?, ?, ?, ?, ?)')
+      .run(app.full_name, app.cpf, app.email, app.phone, nowISO());
+    client = { id: Number(info.lastInsertRowid) };
+  }
+  const installments = chosenInstallments || app.installments;
+  const installment = clientInstallment(chosenAmount, installments);
+  const total = round2(installment * installments);
+  const loanInfo = await db.prepare(`INSERT INTO loans
+    (client_id, client_account_id, client_name, client_cpf, amount, installments, installment_amount,
+     total_to_pay, model, start_date, status, created_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'client', ?, 'active', ?)`)
+    .run(client.id, app.client_account_id, app.full_name, app.cpf, chosenAmount, installments,
+      installment, total, todayStr(), nowISO());
+  const loanId = Number(loanInfo.lastInsertRowid);
+  await db.prepare('UPDATE loan_applications SET status = ?, loan_id = ?, approved_amount = ?, approved_installments = ? WHERE id = ?').run('approved', loanId, chosenAmount, installments, app.id);
+  const loan = await db.prepare('SELECT * FROM loans WHERE id = ?').get(loanId);
+  // Saída no caixa (valor liberado) — o envio ao cliente é tentado via Asaas.
+  await db.prepare("INSERT INTO cash_entries (type, amount, method, description, date, loan_id, created_at) VALUES ('out', ?, 'Transferência', ?, ?, ?, ?)")
+    .run(chosenAmount, `Empréstimo liberado — ${app.full_name}`, todayStr(), loanId, nowISO());
+  const disb = await attemptDisbursement(loan, app);
+  // Sincroniza o cliente no Asaas (sem travar a aprovação).
+  syncAsaasCustomer({
+    name: app.full_name, cpf: app.cpf, email: app.email, phone: app.phone,
+    address_cep: app.address_cep, address_street: app.address_street,
+    address_number: app.address_number, address_neighborhood: app.address_neighborhood,
+    address_city: app.address_city, address_state: app.address_state,
+    bank_name: app.bank_name, bank_agency: app.bank_agency, bank_account: app.bank_account,
+    pix_key: app.pix_key,
+  }).catch(() => {});
+  return { loanId, loan, disbursement: disb };
+}
+
+route('POST', '/api/review-application', async (req, res) => {
+  const a = await adminFromSession(req, res); if (!a) return;
+  const b = await readBody(req);
+  const app = await db.prepare('SELECT * FROM loan_applications WHERE id = ?').get(b.id);
+  if (!app) return sendError(res, 404, 'Pedido não encontrado.');
+  if (app.status !== 'pending') return sendError(res, 400, 'Este pedido já foi analisado.');
+  if (!b.approve) {
+    await db.prepare("UPDATE loan_applications SET status = 'rejected' WHERE id = ?").run(app.id);
+    return sendJSON(res, 200, { ok: true, status: 'rejected' });
+  }
+  const approvedAmount = b.approvedAmount !== undefined && b.approvedAmount !== null && b.approvedAmount !== ''
+    ? Number(b.approvedAmount) : app.amount;
+  if (!approvedAmount || approvedAmount < 10 || approvedAmount > 500) {
+    return sendError(res, 400, 'O valor aprovado vai de R$ 10,00 a R$ 500,00.');
+  }
+  // Parcelas na aprovação: só 5, 10, 13, 15, 20, 25 ou 30. Se o administrador
+  // não informar, usa a quantidade pedida (se for uma das permitidas) ou a
+  // opção permitida mais próxima abaixo dela.
+  const approvedInstallments = b.approvedInstallments !== undefined && b.approvedInstallments !== null && b.approvedInstallments !== ''
+    ? Number(b.approvedInstallments) : defaultApprovalInstallments(app.installments);
+  if (!APPROVAL_INSTALLMENTS.includes(approvedInstallments)) {
+    return sendError(res, 400, 'A quantidade de parcelas na aprovação deve ser 5, 10, 13, 15, 20, 25 ou 30.');
+  }
+  // Valor aprovado MAIOR que o solicitado: o empréstimo NÃO é criado agora.
+  // O pedido fica aguardando o cliente aceitar o valor aprovado ou manter
+  // o valor pedido — só depois da escolha o empréstimo é criado e o valor
+  // é enviado. Valor igual ou menor segue o fluxo direto de sempre.
+  if (approvedAmount > app.amount) {
+    await db.prepare('UPDATE loan_applications SET status = ?, approved_amount = ?, proposed_amount = ?, approved_installments = ? WHERE id = ?')
+      .run('awaiting_acceptance', approvedAmount, approvedAmount, approvedInstallments, app.id);
+    await db.prepare('INSERT INTO admin_audit (action, admin_id, target_loan_id, amount, details, created_at) VALUES (?, ?, ?, ?, ?, ?)')
+      .run('approval_awaiting_acceptance', a.admin.id, null, approvedAmount,
+        `Pedido #${app.id} de ${app.full_name} aprovado por R$ ${approvedAmount.toFixed(2)} em ${approvedInstallments}x (pedido R$ ${app.amount.toFixed(2)} em ${app.installments}x): aguardando o cliente aceitar o valor aprovado ou manter o valor pedido.`, nowISO());
+    return sendJSON(res, 200, { ok: true, status: 'awaiting_acceptance', approvedAmount, approvedInstallments, requestedAmount: app.amount, requestedInstallments: app.installments });
+  }
+  const result = await createLoanFromApproval(app, approvedAmount, approvedInstallments);
+  sendJSON(res, 200, { ok: true, status: 'approved', loanId: result.loanId, approvedAmount, approvedInstallments, disbursement: result.disbursement });
+});
+
+route('GET', '/api/loans', async (req, res) => {
+  const a = await adminFromSession(req, res); if (!a) return;
+  const loans = await Promise.all((await db.prepare('SELECT * FROM loans ORDER BY id DESC').all()).map(loanSummary));
+  sendJSON(res, 200, { ok: true, loans });
+});
+
+route('GET', '/api/loan/:id', async (req, res, params) => {
+  const a = await adminFromSession(req, res); if (!a) return;
+  const loan = await db.prepare('SELECT * FROM loans WHERE id = ?').get(params.id);
+  if (!loan) return sendError(res, 404, 'Empréstimo não encontrado.');
+  const payments = await db.prepare('SELECT * FROM payments WHERE loan_id = ? ORDER BY paid_at DESC').all(loan.id);
+  const transfers = await db.prepare('SELECT * FROM loan_transfers WHERE loan_id = ? ORDER BY id DESC').all(loan.id);
+  sendJSON(res, 200, { ok: true, loan: await loanSummary(loan), payments, transfers });
+});
+
+route('POST', '/api/create-loan', async (req, res) => {
+  const a = await adminFromSession(req, res); if (!a) return;
+  const b = await readBody(req);
+  // Modelo do operador: diária + 7% por parcela.
+  const daily = Number(b.dailyAmount);
+  const count = parseInt(b.installments, 10);
+  if (!b.clientId && !b.clientCpf) return sendError(res, 400, 'Escolha um cliente.');
+  if (!daily || daily <= 0 || !count || count < 1) return sendError(res, 400, 'Informe a diária e o número de diárias.');
+  const client = b.clientId
+    ? await db.prepare('SELECT * FROM clients WHERE id = ?').get(b.clientId)
+    : await db.prepare('SELECT * FROM clients WHERE cpf = ?').get(digits(b.clientCpf));
+  if (!client) return sendError(res, 404, 'Cliente não encontrado.');
+  const installment = round2(daily * 1.07);
+  const total = round2(installment * count);
+  const info = await db.prepare(`INSERT INTO loans
+    (client_id, client_account_id, client_name, client_cpf, amount, installments, installment_amount,
+     total_to_pay, model, daily_amount, start_date, status, created_at)
+    VALUES (?, NULL, ?, ?, ?, ?, ?, ?, 'operator', ?, ?, 'active', ?)`)
+    .run(client.id, client.name, client.cpf, round2(daily * count), count, installment, total,
+      daily, b.startDate || todayStr(), nowISO());
+  sendJSON(res, 200, { ok: true, loanId: Number(info.lastInsertRowid) });
+});
+
+route('POST', '/api/create-client', async (req, res) => {
+  const a = await adminFromSession(req, res); if (!a) return;
+  const b = await readBody(req);
+  const cpf = digits(b.cpf);
+  if (!b.name || !validCPF(cpf)) return sendError(res, 400, 'Informe nome e CPF válido.');
+  const dup = await db.prepare('SELECT id FROM clients WHERE cpf = ?').get(cpf);
+  if (dup) return sendError(res, 400, 'Já existe um cliente com este CPF.');
+  const info = await db.prepare('INSERT INTO clients (name, cpf, email, phone, notes, created_at) VALUES (?, ?, ?, ?, ?, ?)')
+    .run(b.name.trim(), cpf, b.email || null, b.phone || null, b.notes || null, nowISO());
+  sendJSON(res, 200, { ok: true, clientId: Number(info.lastInsertRowid) });
+});
+
+route('GET', '/api/clients', async (req, res) => {
+  const a = await adminFromSession(req, res); if (!a) return;
+  const clients = await Promise.all((await db.prepare('SELECT * FROM clients ORDER BY name').all()).map(async (c) => {
+    const loans = await Promise.all((await db.prepare('SELECT * FROM loans WHERE client_id = ? AND status = ?').all(c.id, 'active')).map(loanSummary));
+    const remaining = round2(loans.reduce((s, l) => s + l.remaining, 0));
+    const sync = await db.prepare('SELECT * FROM asaas_customer_syncs WHERE cpf = ?').get(c.cpf);
+    return { ...c, activeLoans: loans.length, remaining, asaasSync: sync ? { status: sync.status, asaasCustomerId: sync.asaas_customer_id, errorMessage: sync.error_message } : null };
+  }));
+  sendJSON(res, 200, { ok: true, clients });
+});
+
+route('POST', '/api/update-client', async (req, res) => {
+  const a = await adminFromSession(req, res); if (!a) return;
+  const b = await readBody(req);
+  const c = await db.prepare('SELECT * FROM clients WHERE id = ?').get(b.id);
+  if (!c) return sendError(res, 404, 'Cliente não encontrado.');
+  await db.prepare('UPDATE clients SET name = ?, email = ?, phone = ?, notes = ? WHERE id = ?')
+    .run(b.name || c.name, b.email !== undefined ? b.email : c.email, b.phone !== undefined ? b.phone : c.phone, b.notes !== undefined ? b.notes : c.notes, c.id);
+  sendJSON(res, 200, { ok: true });
+});
+
+route('DELETE', '/api/client/:id', async (req, res, params) => {
+  const a = await adminFromSession(req, res); if (!a) return;
+  await db.prepare('DELETE FROM clients WHERE id = ?').run(params.id);
+  sendJSON(res, 200, { ok: true });
+});
+
+route('POST', '/api/set-client-limit', async (req, res) => {
+  const a = await adminFromSession(req, res); if (!a) return;
+  const b = await readBody(req);
+  let c = b.clientId ? await db.prepare('SELECT * FROM clients WHERE id = ?').get(b.clientId) : null;
+  if (!c && b.cpf) {
+    const cpf = digits(b.cpf);
+    c = await db.prepare('SELECT * FROM clients WHERE cpf = ?').get(cpf);
+    if (!c) {
+      const acc = await db.prepare('SELECT * FROM client_accounts WHERE cpf = ?').get(cpf);
+      const lastApp = await db.prepare('SELECT * FROM loan_applications WHERE cpf = ? ORDER BY id DESC LIMIT 1').get(cpf);
+      const name = (acc && acc.name) || (lastApp && lastApp.full_name) || '';
+      if (!name) return sendError(res, 404, 'Cliente não encontrado.');
+      const info = await db.prepare('INSERT INTO clients (name, cpf, email, phone, created_at) VALUES (?, ?, ?, ?, ?)')
+        .run(name, cpf, (acc && acc.email) || (lastApp && lastApp.email) || null,
+          (acc && acc.phone) || (lastApp && lastApp.phone) || null, nowISO());
+      c = { id: Number(info.lastInsertRowid) };
+    }
+  }
+  if (!c) return sendError(res, 404, 'Cliente não encontrado.');
+  const limit = b.limit === null || b.limit === undefined ? null : Number(b.limit);
+  if (limit !== null && (limit < 10 || limit > 500)) return sendError(res, 400, 'O limite vai de R$ 10,00 a R$ 500,00.');
+  const approved = b.approved === false ? 'not_approved' : (limit !== null ? 'approved' : 'pending');
+  await db.prepare('UPDATE clients SET limit_amount = ?, approved_status = ? WHERE id = ?').run(limit, approved, c.id);
+  sendJSON(res, 200, { ok: true });
+});
+
+route('DELETE', '/api/loan/:id', async (req, res, params) => {
+  const a = await adminFromSession(req, res); if (!a) return;
+  const loan = await deleteLoanFully(params.id);
+  if (!loan) return sendError(res, 404, 'Empréstimo não encontrado.');
+  await auditLoan(a.admin.id, 'delete_loan', loan, `Empréstimo #${loan.id} de ${loan.client_name} excluído com todos os dados.`);
+  sendJSON(res, 200, { ok: true });
+});
+
+route('POST', '/api/set-loan-status', async (req, res) => {
+  const a = await adminFromSession(req, res); if (!a) return;
+  const b = await readBody(req);
+  const loan = await db.prepare('SELECT * FROM loans WHERE id = ?').get(b.loanId);
+  if (!loan) return sendError(res, 404, 'Empréstimo não encontrado.');
+  const newStatus = b.status === 'cancelled' ? 'cancelled' : 'active';
+  await db.prepare('UPDATE loans SET status = ? WHERE id = ?').run(newStatus, loan.id);
+  if (newStatus === 'cancelled' && loan.status !== 'cancelled') {
+    await auditLoan(a.admin.id, 'cancel_loan', loan, `Empréstimo #${loan.id} de ${loan.client_name} cancelado pelo administrador.`);
+  }
+  sendJSON(res, 200, { ok: true });
+});
+
+// ------------------------------------------- cancelar / excluir empréstimos
+async function auditLoan(adminId, action, loan, details) {
+  await db.prepare('INSERT INTO admin_audit (action, admin_id, target_loan_id, amount, details, created_at) VALUES (?, ?, ?, ?, ?, ?)')
+    .run(action, adminId, loan ? loan.id : null, loan ? loan.amount : null, details || null, nowISO());
+}
+
+// Apaga o empréstimo e TODOS os dados dele: parcelas (pagamentos), cobranças,
+// envios, lançamentos de caixa ligados a ele e o pedido aprovado ligado a ele.
+// A auditoria fica registrada em outra tabela e sobrevive à exclusão.
+async function deleteLoanFully(loanId) {
+  const loan = await db.prepare('SELECT * FROM loans WHERE id = ?').get(loanId);
+  if (!loan) return null;
+  await db.transaction(async (tx) => {
+    await tx.prepare('DELETE FROM payments WHERE loan_id = ?').run(loanId);
+    await tx.prepare('DELETE FROM installment_charges WHERE loan_id = ?').run(loanId);
+    await tx.prepare('DELETE FROM loan_transfers WHERE loan_id = ?').run(loanId);
+    // Caixa: só os lançamentos vinculados a este empréstimo (loan_id).
+    // Não apagar por descrição/valor: dois empréstimos do mesmo cliente
+    // com o mesmo valor teriam a mesma descrição e o outro seria apagado.
+    await tx.prepare('DELETE FROM cash_entries WHERE loan_id = ?').run(loanId);
+    await tx.prepare('DELETE FROM loan_applications WHERE loan_id = ?').run(loanId);
+    await tx.prepare('DELETE FROM loans WHERE id = ?').run(loanId);
+  });
+  return loan;
+}
+
+route('POST', '/api/cancel-loan', async (req, res) => {
+  const a = await adminFromSession(req, res); if (!a) return;
+  const b = await readBody(req);
+  const loan = await db.prepare('SELECT * FROM loans WHERE id = ?').get(b.loanId);
+  if (!loan) return sendError(res, 404, 'Empréstimo não encontrado.');
+  if (loan.status === 'paid') return sendError(res, 400, 'Este empréstimo já está quitado e não pode ser cancelado.');
+  if (loan.status === 'cancelled') return sendError(res, 400, 'Este empréstimo já está cancelado.');
+  await db.prepare("UPDATE loans SET status = 'cancelled' WHERE id = ?").run(loan.id);
+  await auditLoan(a.admin.id, 'cancel_loan', loan, `Empréstimo #${loan.id} de ${loan.client_name} cancelado pelo administrador. As cobranças futuras param e o registro fica no histórico.`);
+  sendJSON(res, 200, { ok: true, status: 'cancelled' });
+});
+
+route('POST', '/api/delete-loan', async (req, res) => {
+  const a = await adminFromSession(req, res); if (!a) return;
+  const b = await readBody(req);
+  if (String(b.confirmation || '').trim() !== 'EXCLUIR') {
+    return sendError(res, 400, 'Para excluir, digite EXCLUIR na confirmação.');
+  }
+  const loan = await deleteLoanFully(b.loanId);
+  if (!loan) return sendError(res, 404, 'Empréstimo não encontrado.');
+  await auditLoan(a.admin.id, 'delete_loan', loan, `Empréstimo #${loan.id} de ${loan.client_name} (${fmtBRL(loan.amount)}) excluído com todos os dados: parcelas, cobranças, pagamentos, envios e lançamentos de caixa.`);
+  sendJSON(res, 200, { ok: true, deletedLoanId: loan.id });
+});
+
+route('POST', '/api/delete-cancelled-loans', async (req, res) => {
+  const a = await adminFromSession(req, res); if (!a) return;
+  const b = await readBody(req);
+  if (String(b.confirmation || '').trim() !== 'EXCLUIR') {
+    return sendError(res, 400, 'Para excluir, digite EXCLUIR na confirmação.');
+  }
+  const cancelled = await db.prepare("SELECT * FROM loans WHERE status = 'cancelled'").all();
+  let deleted = 0;
+  for (const loan of cancelled) {
+    const gone = await deleteLoanFully(loan.id);
+    if (gone) {
+      await auditLoan(a.admin.id, 'delete_loan', gone, `Empréstimo #${gone.id} de ${gone.client_name} excluído em lote (empréstimos cancelados).`);
+      deleted++;
+    }
+  }
+  sendJSON(res, 200, { ok: true, deleted });
+});
+
+route('GET', '/api/admin-audit', async (req, res) => {
+  const a = await adminFromSession(req, res); if (!a) return;
+  const rows = await db.prepare(`SELECT aa.*, ad.name AS adminName FROM admin_audit aa
+    LEFT JOIN admin_accounts ad ON ad.id = aa.admin_id ORDER BY aa.id DESC LIMIT 100`).all();
+  sendJSON(res, 200, { ok: true, audit: rows });
+});
+
+route('POST', '/api/record-payment', async (req, res) => {
+  const a = await adminFromSession(req, res); if (!a) return;
+  const b = await readBody(req);
+  const loan = await db.prepare('SELECT * FROM loans WHERE id = ?').get(b.loanId);
+  if (!loan) return sendError(res, 404, 'Empréstimo não encontrado.');
+  if (loan.status === 'cancelled') return sendError(res, 400, 'Este empréstimo está cancelado.');
+  const installment = parseInt(b.installment, 10);
+  const amount = Number(b.amount);
+  if (!installment || installment < 1 || installment > loan.installments || !amount || amount <= 0) {
+    return sendError(res, 400, 'Informe a parcela e um valor maior que zero.');
+  }
+  const summary = await loanSummary(loan);
+  const inst = summary.installmentsDetail.find((x) => x.installment === installment);
+  if (!inst || inst.remaining <= 0) return sendError(res, 400, 'Esta parcela já está quitada.');
+  if (amount > inst.remaining + 0.01) return sendError(res, 400, `O valor restante desta parcela é ${fmtBRL(inst.remaining)}.`);
+  const method = ['Pix', 'Dinheiro', 'Cartão', 'Transferência', 'Outro'].includes(b.method) ? b.method : 'Pix';
+  const info = await db.prepare("INSERT INTO payments (loan_id, installment, amount, method, paid_at, created_at) VALUES (?, ?, ?, ?, ?, ?)")
+    .run(loan.id, installment, round2(amount), method, nowISO(), nowISO());
+  await db.prepare("INSERT INTO cash_entries (type, amount, method, description, date, loan_id, created_at) VALUES ('in', ?, ?, ?, ?, ?, ?)")
+    .run(round2(amount), method, `Pagamento parcela ${installment} — ${loan.client_name}`, todayStr(), loan.id, nowISO());
+  const after = await loanSummary(await db.prepare('SELECT * FROM loans WHERE id = ?').get(loan.id));
+  if (after.remaining <= 0) await db.prepare("UPDATE loans SET status = 'paid' WHERE id = ?").run(loan.id);
+  sendJSON(res, 200, { ok: true, paymentId: Number(info.lastInsertRowid), remaining: after.remaining, settled: after.remaining <= 0 });
+});
+
+route('DELETE', '/api/payment/:id', async (req, res, params) => {
+  const a = await adminFromSession(req, res); if (!a) return;
+  await db.prepare('DELETE FROM payments WHERE id = ?').run(params.id);
+  sendJSON(res, 200, { ok: true });
+});
+
+route('GET', '/api/cashflow', async (req, res) => {
+  const a = await adminFromSession(req, res); if (!a) return;
+  const period = req.url.includes('period=') ? new URL(req.url, 'http://x').searchParams.get('period') : 'all';
+  let from = '0000-01-01';
+  if (period === 'today') from = todayStr();
+  else if (period === '7') from = addDays(todayStr(), -6);
+  else if (period === '30') from = addDays(todayStr(), -29);
+  const entries = await db.prepare('SELECT * FROM cash_entries WHERE date >= ? ORDER BY date DESC, id DESC').all(from);
+  const byMethod = {};
+  let inTotal = 0, outTotal = 0;
+  for (const e of entries) {
+    if (e.type === 'in') inTotal += e.amount; else outTotal += e.amount;
+    byMethod[e.method] = byMethod[e.method] || { in: 0, out: 0 };
+    byMethod[e.method][e.type === 'in' ? 'in' : 'out'] += e.amount;
+  }
+  const daily = {};
+  for (const e of entries) {
+    daily[e.date] = daily[e.date] || { in: 0, out: 0 };
+    daily[e.date][e.type === 'in' ? 'in' : 'out'] += e.amount;
+  }
+  const balance = (await db.prepare("SELECT COALESCE(SUM(CASE WHEN type='in' THEN amount ELSE -amount END),0) AS t FROM cash_entries").get()).t;
+  sendJSON(res, 200, {
+    ok: true, period,
+    inTotal: round2(inTotal), outTotal: round2(outTotal), result: round2(inTotal - outTotal),
+    balance: round2(balance), byMethod, daily, entries,
+  });
+});
+
+route('POST', '/api/cash-entry', async (req, res) => {
+  const a = await adminFromSession(req, res); if (!a) return;
+  const b = await readBody(req);
+  const amount = Number(b.amount);
+  if (!['in', 'out'].includes(b.type) || !amount || amount <= 0) return sendError(res, 400, 'Informe o tipo (entrada/saída) e um valor maior que zero.');
+  const info = await db.prepare('INSERT INTO cash_entries (type, amount, method, description, date, created_at) VALUES (?, ?, ?, ?, ?, ?)')
+    .run(b.type, round2(amount), b.method || 'Dinheiro', b.description || '', b.date || todayStr(), nowISO());
+  sendJSON(res, 200, { ok: true, id: Number(info.lastInsertRowid) });
+});
+
+route('DELETE', '/api/cash-entry/:id', async (req, res, params) => {
+  const a = await adminFromSession(req, res); if (!a) return;
+  await db.prepare('DELETE FROM cash_entries WHERE id = ?').run(params.id);
+  sendJSON(res, 200, { ok: true });
+});
+
+route('POST', '/api/update-admin-account', async (req, res) => {
+  const a = await adminFromSession(req, res); if (!a) return;
+  const b = await readBody(req);
+  if (b.newPassword) {
+    if (hashPassword(b.currentPassword || '', a.admin.salt) !== a.admin.password_hash) return sendError(res, 401, 'Senha atual não confere.');
+    if (b.newPassword.length < 6) return sendError(res, 400, 'A nova senha precisa ter pelo menos 6 caracteres.');
+    const salt = newSalt();
+    await db.prepare('UPDATE admin_accounts SET password_hash = ?, salt = ? WHERE id = ?')
+      .run(hashPassword(b.newPassword, salt), salt, a.admin.id);
+  }
+  await db.prepare('UPDATE admin_accounts SET name = ?, email = ?, cpf = ? WHERE id = ?')
+    .run(b.name || a.admin.name, (b.email || a.admin.email).toLowerCase(), digits(b.cpf || a.admin.cpf), a.admin.id);
+  sendJSON(res, 200, { ok: true });
+});
+
+// ---- Asaas (admin)
+function maskKey(key) { return '••••••••' + String(key || '').slice(-4); }
+async function asaasPublicSettings() {
+  const s = await getAsaasSettings();
+  if (!s) return { configured: false, environment: 'sandbox', accountCpf: '', accountName: null, maskedKey: null, lastCheckedAt: null };
+  return {
+    configured: true, environment: s.environment, accountCpf: s.account_cpf,
+    accountName: s.account_name || null, maskedKey: maskKey(s.api_key), lastCheckedAt: s.last_checked_at || null,
+  };
+}
+
+route('GET', '/api/asaas-settings', async (req, res) => {
+  const a = await adminFromSession(req, res); if (!a) return;
+  sendJSON(res, 200, { ok: true, settings: await asaasPublicSettings() });
+});
+
+route('POST', '/api/asaas-settings', async (req, res) => {
+  const a = await adminFromSession(req, res); if (!a) return;
+  const b = await readBody(req);
+  if (hashPassword(b.adminPassword || '', a.admin.salt) !== a.admin.password_hash) {
+    return sendError(res, 401, 'Senha do administrador não confere.');
+  }
+  const accountCpf = digits(b.accountCpf);
+  const environment = b.environment === 'production' ? 'production' : 'sandbox';
+  const apiKey = String(b.apiKey || '').trim();
+  if (accountCpf.length !== 11 || !apiKey || apiKey.length < 10) {
+    return sendError(res, 400, 'Informe o CPF do titular e a chave de API do Asaas.');
+  }
+  const candidate = { environment, api_key: apiKey, account_cpf: accountCpf };
+  let accountName = null;
+  try {
+    const me = await asaasRequest(candidate, 'GET', '/myAccount');
+    accountName = me.name || me.email || null;
+  } catch (e) {
+    return sendError(res, 400, `Não consegui validar a chave no Asaas: ${e.message}`);
+  }
+  await db.prepare(`INSERT INTO asaas_settings (id, account_cpf, environment, api_key, account_name, last_checked_at, created_at)
+    VALUES (1, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(id) DO UPDATE SET account_cpf = excluded.account_cpf, environment = excluded.environment,
+    api_key = excluded.api_key, account_name = excluded.account_name, last_checked_at = excluded.last_checked_at`)
+    .run(accountCpf, environment, apiKey, accountName, nowISO(), nowISO());
+  // Migra os clientes que já existiam para a área de clientes do Asaas.
+  syncAllCustomers().catch(() => {});
+  sendJSON(res, 200, { ok: true, settings: await asaasPublicSettings() });
+});
+
+route('POST', '/api/test-asaas', async (req, res) => {
+  const a = await adminFromSession(req, res); if (!a) return;
+  const s = await getAsaasSettings();
+  if (!s || !s.api_key) return sendError(res, 400, 'Nenhuma chave do Asaas salva.');
+  try {
+    const me = await asaasRequest(s, 'GET', '/myAccount');
+    await db.prepare('UPDATE asaas_settings SET account_name = ?, last_checked_at = ? WHERE id = 1')
+      .run(me.name || me.email || null, nowISO());
+    sendJSON(res, 200, { ok: true, settings: await asaasPublicSettings() });
+  } catch (e) {
+    sendError(res, 400, `Conexão com o Asaas falhou: ${e.message}`);
+  }
+});
+
+route('POST', '/api/disconnect-asaas', async (req, res) => {
+  const a = await adminFromSession(req, res); if (!a) return;
+  const b = await readBody(req);
+  if (hashPassword(b.adminPassword || '', a.admin.salt) !== a.admin.password_hash) {
+    return sendError(res, 401, 'Senha do administrador não confere.');
+  }
+  await db.prepare('DELETE FROM asaas_settings WHERE id = 1').run();
+  sendJSON(res, 200, { ok: true });
+});
+
+route('GET', '/api/asaas-charges', async (req, res) => {
+  const a = await adminFromSession(req, res); if (!a) return;
+  const charges = await db.prepare(`SELECT ic.*, l.client_name AS clientName FROM installment_charges ic
+    JOIN loans l ON l.id = ic.loan_id WHERE ic.provider = 'asaas' ORDER BY ic.id DESC`).all();
+  sendJSON(res, 200, { ok: true, charges });
+});
+
+route('GET', '/api/asaas-transfers', async (req, res) => {
+  const a = await adminFromSession(req, res); if (!a) return;
+  const transfers = await db.prepare(`SELECT lt.*, l.client_name AS clientName FROM loan_transfers lt
+    JOIN loans l ON l.id = lt.loan_id ORDER BY lt.id DESC`).all();
+  sendJSON(res, 200, { ok: true, transfers });
+});
+
+route('POST', '/api/send-transfer', async (req, res) => {
+  const a = await adminFromSession(req, res); if (!a) return;
+  const b = await readBody(req);
+  const loan = await db.prepare('SELECT * FROM loans WHERE id = ?').get(b.loanId);
+  if (!loan) return sendError(res, 404, 'Empréstimo não encontrado.');
+  const last = await db.prepare('SELECT * FROM loan_transfers WHERE loan_id = ? ORDER BY id DESC LIMIT 1').get(loan.id);
+  if (last && (last.status === 'done' || last.provider_status === 'PENDING' || last.provider_status === 'PROCESSING')) {
+    return sendError(res, 400, 'Este envio já está concluído ou em processamento no Asaas.');
+  }
+  const app = await db.prepare('SELECT * FROM loan_applications WHERE loan_id = ? ORDER BY id DESC LIMIT 1').get(loan.id)
+    || { id: null, pix_key: '', bank_name: '', bank_agency: '', bank_account: '', bank_account_type: 'corrente' };
+  const r = await attemptDisbursement(loan, app);
+  if (r.ok) return sendJSON(res, 200, { ok: true, ...r });
+  sendError(res, 400, r.error || 'Não foi possível enviar pelo Asaas.');
+});
+
+route('POST', '/api/sync-asaas-payments', async (req, res) => {
+  const a = await adminFromSession(req, res); if (!a) return;
+  const s = await getAsaasSettings();
+  if (!s || !s.api_key) return sendError(res, 400, 'Asaas não conectado.');
+  const pending = await db.prepare("SELECT * FROM installment_charges WHERE provider = 'asaas' AND provider_status IN ('PENDING','OVERDUE')").all();
+  let done = 0;
+  for (const ch of pending) {
+    try {
+      const pay = await asaasRequest(s, 'GET', `/payments/${ch.provider_payment_id}`);
+      const status = (pay.status || '').toUpperCase();
+      if (status === 'RECEIVED' || status === 'CONFIRMED') {
+        await db.prepare('UPDATE installment_charges SET provider_status = ? WHERE id = ?').run(status, ch.id);
+        const exists = await db.prepare('SELECT id FROM payments WHERE loan_id = ? AND installment = ?').get(ch.loan_id, ch.installment);
+        if (!exists) {
+          await db.prepare("INSERT INTO payments (loan_id, installment, amount, method, paid_at, created_at) VALUES (?, ?, ?, 'Pix', ?, ?)")
+            .run(ch.loan_id, ch.installment, ch.amount, nowISO(), nowISO());
+          await db.prepare("INSERT INTO cash_entries (type, amount, method, description, date, loan_id, created_at) VALUES ('in', ?, 'Pix', ?, ?, ?, ?)")
+            .run(ch.amount, `Pix recebido (Asaas) — parcela ${ch.installment}`, todayStr(), ch.loan_id, nowISO());
+          const loan = await db.prepare('SELECT * FROM loans WHERE id = ?').get(ch.loan_id);
+          const after = await loanSummary(loan);
+          if (after.remaining <= 0) await db.prepare("UPDATE loans SET status = 'paid' WHERE id = ?").run(ch.loan_id);
+        }
+        done++;
+      } else {
+        await db.prepare('UPDATE installment_charges SET provider_status = ? WHERE id = ?').run(status, ch.id);
+      }
+    } catch { /* mantém pendente para a próxima sincronização */ }
+  }
+  sendJSON(res, 200, { ok: true, checked: pending.length, done });
+});
+
+route('POST', '/api/sync-asaas-transfers', async (req, res) => {
+  const a = await adminFromSession(req, res); if (!a) return;
+  const s = await getAsaasSettings();
+  if (!s || !s.api_key) return sendError(res, 400, 'Asaas não conectado.');
+  const pending = await db.prepare("SELECT * FROM loan_transfers WHERE provider = 'asaas' AND status = 'pending' AND provider_transfer_id IS NOT NULL").all();
+  let done = 0;
+  for (const tr of pending) {
+    try {
+      const t = await asaasRequest(s, 'GET', `/transfers/${tr.provider_transfer_id}`);
+      const status = (t.status || '').toUpperCase();
+      await db.prepare('UPDATE loan_transfers SET provider_status = ? WHERE id = ?').run(status, tr.id);
+      if (status === 'DONE' || status === 'CONFIRMED' || status === 'COMPLETED') {
+        await db.prepare("UPDATE loan_transfers SET status = 'done' WHERE id = ?").run(tr.id);
+        done++;
+      }
+    } catch { /* mantém pendente */ }
+  }
+  sendJSON(res, 200, { ok: true, checked: pending.length, done });
+});
+
+async function syncAllCustomers() {
+  const rows = await db.prepare('SELECT * FROM clients').all();
+  const accounts = await db.prepare('SELECT * FROM client_accounts').all();
+  let done = 0, failed = 0;
+  for (const c of rows) {
+    const p = await db.prepare('SELECT * FROM loan_applications WHERE cpf = ? ORDER BY id DESC LIMIT 1').get(c.cpf);
+    const r = await syncAsaasCustomer({
+      name: c.name, cpf: c.cpf, email: c.email, phone: c.phone,
+      address_cep: p && p.address_cep, address_street: p && p.address_street,
+      address_number: p && p.address_number, address_neighborhood: p && p.address_neighborhood,
+      address_city: p && p.address_city, address_state: p && p.address_state,
+      bank_name: p && p.bank_name, bank_agency: p && p.bank_agency, bank_account: p && p.bank_account,
+      pix_key: p && p.pix_key,
+    });
+    r.ok ? done++ : failed++;
+  }
+  for (const acc of accounts) {
+    const p = await profileRow(acc.id);
+    const r = await syncAsaasCustomer({
+      name: acc.name, cpf: acc.cpf, email: acc.email, phone: acc.phone,
+      address_cep: p && p.address_cep, address_street: p && p.address_street,
+      address_number: p && p.address_number, address_neighborhood: p && p.address_neighborhood,
+      address_city: p && p.address_city, address_state: p && p.address_state,
+      bank_name: p && p.bank_name, bank_agency: p && p.bank_agency, bank_account: p && p.bank_account,
+      pix_key: p && p.pix_key,
+    });
+    r.ok ? done++ : failed++;
+  }
+  return { done, failed };
+}
+
+// Visão consolidada de um cliente (cadastro, Asaas, inadimplência, histórico,
+// totais e limite). Aceita o id do cliente (tabela clients) ou o CPF.
+// Sem Asaas conectado, devolve os dados do app e marca o Asaas como
+// "não conectado", sem falhar.
+route('GET', '/api/admin/customers/:id/overview', async (req, res, params) => {
+  const a = await adminFromSession(req, res); if (!a) return;
+  const raw = String(params.id || '');
+  let cpf = digits(raw);
+  if (/^\d+$/.test(raw) && raw.length < 11) {
+    const c = await db.prepare('SELECT cpf FROM clients WHERE id = ?').get(Number(raw));
+    if (c) cpf = c.cpf;
+  }
+  const ov = await buildCustomerOverview(cpf);
+  if (!ov.found) return sendError(res, 404, 'Cliente não encontrado.');
+  sendJSON(res, 200, ov);
+});
+
+route('GET', '/api/asaas-customers', async (req, res) => {
+  const a = await adminFromSession(req, res); if (!a) return;
+  const settings = await getAsaasSettings();
+  const out = [];
+  const seen = new Set();
+  const push = async (name, cpf, email, phone, city, state, hasAddress) => {
+    const d = digits(cpf);
+    if (!d || seen.has(d)) return;
+    seen.add(d);
+    const sync = await db.prepare('SELECT * FROM asaas_customer_syncs WHERE cpf = ?').get(d);
+    const clientRow = await db.prepare('SELECT id FROM clients WHERE cpf = ?').get(d);
+    out.push({
+      name, cpf: d, email, phone, city, state, hasAddress: !!hasAddress,
+      clientId: clientRow ? clientRow.id : null,
+      status: sync ? sync.status : 'pending',
+      asaasCustomerId: sync ? sync.asaas_customer_id : null,
+      errorMessage: sync ? sync.error_message : 'Cadastro ainda não enviado para a área de clientes do Asaas. Use “Sincronizar todos” ou “Sincronizar” neste cliente.',
+      syncedAt: sync ? sync.synced_at : null,
+    });
+  };
+  for (const c of await db.prepare('SELECT * FROM clients').all()) {
+    const p = await db.prepare('SELECT * FROM loan_applications WHERE cpf = ? ORDER BY id DESC LIMIT 1').get(c.cpf);
+    await push(c.name, c.cpf, c.email, c.phone, p && p.address_city, p && p.address_state, p && p.address_cep);
+  }
+  for (const acc of await db.prepare('SELECT * FROM client_accounts').all()) {
+    const p = await profileRow(acc.id);
+    await push(acc.name, acc.cpf, acc.email, acc.phone, p && p.address_city, p && p.address_state, p && p.address_cep);
+  }
+  // Inadimplência de cada cliente (parcelas do app + cobranças OVERDUE do Asaas).
+  for (const c of out) {
+    try { c.delinquency = await computeDelinquency(c.cpf, settings); }
+    catch { c.delinquency = { delinquent: false, overdueCount: 0, overdueTotal: 0, asaasOverdueCount: 0, asaasOverdueTotal: 0, oldestOverdueDate: null, overdueInstallments: [], asaasOverduePayments: [], asaasOverdueError: 'Não foi possível conferir a inadimplência.', asaasChecked: false }; }
+  }
+  sendJSON(res, 200, { ok: true, customers: out });
+});
+
+route('POST', '/api/sync-asaas-customer', async (req, res) => {
+  const a = await adminFromSession(req, res); if (!a) return;
+  const b = await readBody(req);
+  const cpf = digits(b.cpf);
+  const c = await db.prepare('SELECT * FROM clients WHERE cpf = ?').get(cpf)
+    || await db.prepare('SELECT * FROM client_accounts WHERE cpf = ?').get(cpf);
+  if (!c) return sendError(res, 404, 'Cliente não encontrado.');
+  const p = await db.prepare('SELECT * FROM loan_applications WHERE cpf = ? ORDER BY id DESC LIMIT 1').get(cpf)
+    || (c.id && await profileRow(c.id));
+  const r = await syncAsaasCustomer({
+    name: c.name, cpf, email: c.email, phone: c.phone,
+    address_cep: p && (p.address_cep || p.addressCep), address_street: p && (p.address_street || p.addressStreet),
+    address_number: p && (p.address_number || p.addressNumber),
+    address_neighborhood: p && (p.address_neighborhood || p.addressNeighborhood),
+    address_city: p && (p.address_city || p.addressCity), address_state: p && (p.address_state || p.addressState),
+    bank_name: p && (p.bank_name || p.bankName), bank_agency: p && (p.bank_agency || p.bankAgency),
+    bank_account: p && (p.bank_account || p.bankAccount), pix_key: p && (p.pix_key || p.pixKey),
+  });
+  sendJSON(res, 200, { ok: r.ok, ...r });
+});
+
+route('POST', '/api/sync-all-asaas-customers', async (req, res) => {
+  const a = await adminFromSession(req, res); if (!a) return;
+  const r = await syncAllCustomers();
+  sendJSON(res, 200, { ok: true, ...r });
+});
+
+// ------------------------------------------------------- arquivos estáticos
+// (só usados no servidor local: na Vercel, os arquivos de public/ são
+// servidos pela CDN e a função só recebe /api/*)
+const MIME = {
+  '.html': 'text/html; charset=utf-8', '.css': 'text/css; charset=utf-8',
+  '.js': 'text/javascript; charset=utf-8', '.json': 'application/json; charset=utf-8',
+  '.svg': 'image/svg+xml', '.png': 'image/png', '.jpg': 'image/jpeg',
+  '.webmanifest': 'application/manifest+json',
+};
+
+// Handler de requisição (o mesmo no servidor local e na função serverless
+// da Vercel, em api/index.js). Garante o banco inicializado antes de
+// atender — no serverless, cada cold start roda initDb() uma única vez.
+async function handleRequest(req, res) {
+  await ensureInit();
+  try {
+    const url = new URL(req.url, 'http://x');
+    const pathname = url.pathname;
+    if (pathname.startsWith('/api/')) {
+      const m = matchRoute(req.method, pathname);
+      if (!m) return sendError(res, 404, 'Rota não encontrada.');
+      // Repassa a query para handlers que leem req.url (ex.: /api/cashflow).
+      await m.handler(req, res, m.params);
+      return;
+    }
+    let filePath = pathname === '/' ? '/index.html' : pathname;
+    filePath = path.normalize(path.join(PUBLIC_DIR, filePath));
+    if (!filePath.startsWith(PUBLIC_DIR)) { res.writeHead(403); res.end(); return; }
+    if (!fs.existsSync(filePath) || fs.statSync(filePath).isDirectory()) {
+      filePath = path.join(PUBLIC_DIR, 'index.html');
+    }
+    const ext = path.extname(filePath).toLowerCase();
+    res.writeHead(200, { 'Content-Type': MIME[ext] || 'application/octet-stream' });
+    fs.createReadStream(filePath).pipe(res);
+  } catch (e) {
+    console.error(e);
+    if (!res.headersSent) sendError(res, 500, 'Erro interno do servidor.');
+  }
+}
+
+module.exports = { handleRequest, ensureInit };
+
+// Servidor local (npm start): só escuta a porta quando executado direto.
+// Quando importado pela função serverless (api/index.js), não escuta nada.
+if (require.main === module) {
+  const server = http.createServer((req, res) => { handleRequest(req, res); });
+  server.listen(PORT, HOST, () => {
+    console.log(`Agora Empréstimos rodando em http://${HOST}:${PORT}`);
+    console.log(`Banco de dados: ${DB_URL}`);
+  });
+}

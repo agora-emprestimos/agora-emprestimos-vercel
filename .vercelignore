@@ -1,0 +1,8 @@
+data/
+*.db
+*.db-shm
+*.db-wal
+node_modules/
+test-e2e.js
+test-api-index.js
+probe-tmp.js

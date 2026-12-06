@@ -1,0 +1,1 @@
+{"description":"Agora Empréstimos — empréstimos diários com servidor e banco de dados","engines":{"node":">=22"},"license":"MIT","main":"server.js","name":"agora-emprestimos","scripts":{"start":"node server.js"},"version":"1.0.0","dependencies":{"@libsql/client":"^0.18.0"}}

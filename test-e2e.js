@@ -1,0 +1,582 @@
+// Teste ponta a ponta do Agora Empréstimos (versão Vercel) com banco local libSQL.
+// Uso: node test-e2e.js  (sobe o servidor sozinho numa porta de teste)
+'use strict';
+const { spawn } = require('node:child_process');
+const fs = require('node:fs');
+const path = require('node:path');
+
+const PORT = 3457;
+const DB_DIR = '/tmp/ae-test-vercel';
+const DB_URL = `file:${DB_DIR}/agora.db`;
+const BASE = `http://127.0.0.1:${PORT}`;
+
+fs.rmSync(DB_DIR, { recursive: true, force: true });
+fs.mkdirSync(DB_DIR, { recursive: true });
+
+const PNG_1X1 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==';
+const PNG_BUF = Buffer.from(PNG_1X1, 'base64');
+
+let pass = 0, fail = 0;
+function check(name, cond, extra) {
+  if (cond) { pass++; console.log(`  PASS ${name}`); }
+  else { fail++; console.log(`  FAIL ${name}${extra !== undefined ? ' :: ' + JSON.stringify(extra) : ''}`); }
+}
+async function api(p, opts, token) {
+  const res = await fetch(BASE + p, {
+    ...(opts || {}),
+    headers: { 'Content-Type': 'application/json', ...(token ? { Authorization: 'Bearer ' + token } : {}), ...((opts && opts.headers) || {}) },
+  });
+  const text = await res.text();
+  let data = null;
+  try { data = JSON.parse(text); } catch { data = text; }
+  return { status: res.status, data, raw: text };
+}
+function startServer() {
+  return new Promise((resolve, reject) => {
+    const child = spawn('node', ['server.js'], {
+      cwd: __dirname,
+      env: { ...process.env, PORT: String(PORT), TURSO_DATABASE_URL: DB_URL },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    child.stdout.on('data', (d) => process.stdout.write('[srv] ' + d));
+    child.stderr.on('data', (d) => process.stdout.write('[srv:err] ' + d));
+    const t0 = Date.now();
+    const tick = async () => {
+      try { const r = await fetch(BASE + '/api/auth-status'); if (r.ok) return resolve(child); } catch {}
+      if (Date.now() - t0 > 20000) return reject(new Error('servidor não subiu'));
+      setTimeout(tick, 300);
+    };
+    tick();
+  });
+}
+
+(async () => {
+  console.log('== 1. subir servidor (banco local limpo) ==');
+  let server = await startServer();
+  console.log('  servidor no ar');
+
+  console.log('== 2. administrador ==');
+  let r = await api('/api/auth-status');
+  check('auth-status hasAdmin=false', r.data.ok && r.data.hasAdmin === false, r.data);
+  r = await api('/api/setup-admin', { method: 'POST', body: JSON.stringify({ name: 'Diego Teste', email: 'admin@teste.com', cpf: '12345678909', password: 'Admin123' }) });
+  check('setup-admin ok', r.status === 200 && r.data.ok && r.data.token, r.data);
+  const adminToken = r.data.token;
+  r = await api('/api/login', { method: 'POST', body: JSON.stringify({ email: 'admin@teste.com', cpf: '12345678909', password: 'Admin123' }) });
+  check('login admin ok', r.status === 200 && r.data.role === 'admin', r.data);
+  r = await api('/api/auth-status');
+  check('auth-status hasAdmin=true', r.data.hasAdmin === true, r.data);
+
+  console.log('== 3. cliente + comprovante ==');
+  r = await api('/api/client-register', { method: 'POST', body: JSON.stringify({ name: 'Maria Teste', cpf: '11144477735', email: 'maria@teste.com', phone: '81991000001', password: 'Teste1234' }) });
+  check('client-register ok', r.status === 200 && r.data.ok && r.data.token, r.data);
+  const clientToken = r.data.token;
+  const clientId = r.data.client.id;
+  r = await api('/api/update-client-profile', { method: 'POST', body: JSON.stringify({
+    addressCep: '55700000', addressStreet: 'Rua Teste', addressNumber: '10', addressNeighborhood: 'Centro',
+    addressCity: 'Surubim', addressState: 'PE', pixKey: 'maria@teste.com',
+    proof: { dataBase64: PNG_1X1, mimeType: 'image/png', fileName: 'comprovante.png' },
+    idDocument: { dataBase64: PNG_1X1, mimeType: 'image/png', fileName: 'rg.png' },
+  }) }, clientToken);
+  check('update-profile com comprovante e documento', r.status === 200 && r.data.ok && r.data.profile.hasProof === true && r.data.profile.hasIdDocument === true, r.data);
+  // baixar o comprovante de volta e comparar os bytes
+  const pr = await fetch(BASE + '/api/my-proof', { headers: { Authorization: 'Bearer ' + clientToken } });
+  const buf = Buffer.from(await pr.arrayBuffer());
+  check('my-proof devolve os mesmos bytes', pr.status === 200 && buf.equals(PNG_BUF), { status: pr.status, len: buf.length, ct: pr.headers.get('content-type') });
+  const prId = await fetch(BASE + '/api/my-id-document', { headers: { Authorization: 'Bearer ' + clientToken } });
+  const bufId = Buffer.from(await prId.arrayBuffer());
+  check('my-id-document devolve os mesmos bytes', prId.status === 200 && bufId.equals(PNG_BUF), { status: prId.status, len: bufId.length });
+
+  console.log('== 4. pedido R$ 100 em 5x ==');
+  // Validação do cadastro: sem chave Pix e sem documento de identificação
+  // o pedido é recusado (segundo cliente, sem perfil salvo).
+  r = await api('/api/client-register', { method: 'POST', body: JSON.stringify({ name: 'Joao Teste', cpf: '52998224725', email: 'joao@teste.com', phone: '81991000002', password: 'Teste1234' }) });
+  check('client-register segundo cliente ok', r.status === 200 && r.data.ok && r.data.token, r.data);
+  const client2Token = r.data.token;
+  const appBody2 = {
+    fullName: 'Joao Teste', cpf: '52998224725', email: 'joao@teste.com', phone: '81991000002',
+    amount: 100, installments: 5,
+    addressCep: '55700000', addressStreet: 'Rua Teste', addressNumber: '10', addressNeighborhood: 'Centro',
+    addressCity: 'Surubim', addressState: 'PE',
+    proof: { dataBase64: PNG_1X1, mimeType: 'image/png', fileName: 'comprovante.png' },
+    idDocument: { dataBase64: PNG_1X1, mimeType: 'image/png', fileName: 'rg.png' },
+  };
+  r = await api('/api/submit-application', { method: 'POST', body: JSON.stringify({ ...appBody2, pixKey: '' }) }, client2Token);
+  check('pedido sem chave Pix é recusado', r.status === 400, r.data);
+  r = await api('/api/submit-application', { method: 'POST', body: JSON.stringify({ ...appBody2, pixKey: 'joao@teste.com', idDocument: undefined }) }, client2Token);
+  check('pedido sem documento de identificação é recusado', r.status === 400, r.data);
+  r = await api('/api/update-client-profile', { method: 'POST', body: JSON.stringify({ addressCep: '55700000', addressStreet: 'Rua Teste', addressNumber: '10', addressNeighborhood: 'Centro', addressCity: 'Surubim', addressState: 'PE' }) }, client2Token);
+  check('salvar perfil sem chave Pix é recusado', r.status === 400, r.data);
+  r = await api('/api/submit-application', { method: 'POST', body: JSON.stringify({
+    fullName: 'Maria Teste', cpf: '11144477735', email: 'maria@teste.com', phone: '81991000001',
+    amount: 100, installments: 5,
+    addressCep: '55700000', addressStreet: 'Rua Teste', addressNumber: '10', addressNeighborhood: 'Centro',
+    addressCity: 'Surubim', addressState: 'PE', pixKey: 'maria@teste.com',
+    proof: { dataBase64: PNG_1X1, mimeType: 'image/png', fileName: 'comprovante.png' },
+    idDocument: { dataBase64: PNG_1X1, mimeType: 'image/png', fileName: 'rg.png' },
+  }) }, clientToken);
+  check('submit-application ok', r.status === 200 && r.data.ok, r.data);
+  check('parcela R$ 100/5x = R$ 27,00', r.data.installmentAmount === 27, r.data);
+  check('total R$ 135,00', r.data.totalToPay === 135, r.data);
+  const appId = r.data.id;
+
+  console.log('== 5. validação de parcelas na aprovação ==');
+  r = await api('/api/review-application', { method: 'POST', body: JSON.stringify({ id: appId, approve: true, approvedAmount: 150, approvedInstallments: 7 }) }, adminToken);
+  check('aprovar com 7 parcelas é recusado', r.status === 400, r.data);
+  r = await api('/api/review-application', { method: 'POST', body: JSON.stringify({ id: appId, approve: true, approvedAmount: 600, approvedInstallments: 5 }) }, adminToken);
+  check('aprovar R$ 600 é recusado (teto 500)', r.status === 400, r.data);
+
+  console.log('== 6. aprovação maior (R$ 150) -> aguardando aceite ==');
+  r = await api('/api/review-application', { method: 'POST', body: JSON.stringify({ id: appId, approve: true, approvedAmount: 150, approvedInstallments: 5 }) }, adminToken);
+  check('review -> awaiting_acceptance', r.status === 200 && r.data.status === 'awaiting_acceptance', r.data);
+  r = await api('/api/client/notifications', { method: 'GET' }, clientToken);
+  check('notificação de aceite existe', r.status === 200 && r.data.notifications.length === 1, r.data);
+  const n = r.data.notifications[0];
+  check('parcela aprovada R$ 150/5x = R$ 40,50', n.approvedInstallment === 40.5, n);
+  check('total aprovado R$ 202,50', n.approvedTotal === 202.5, n);
+  check('parcela pedida R$ 27,00', n.requestedInstallment === 27, n);
+
+  console.log('== 7. aceite do cliente (valor aprovado) ==');
+  r = await api(`/api/client/applications/${appId}/respond-acceptance`, { method: 'POST', body: JSON.stringify({ choice: 'approved' }) }, clientToken);
+  check('respond-acceptance ok', r.status === 200 && r.data.status === 'approved', r.data);
+  check('empréstimo criado com R$ 150', r.data.chosenAmount === 150, r.data);
+  const loanId = r.data.loanId;
+  r = await api(`/api/client/applications/${appId}/respond-acceptance`, { method: 'POST', body: JSON.stringify({ choice: 'approved' }) }, clientToken);
+  check('segunda resposta é recusada', r.status === 400, r.data);
+  r = await api('/api/my-account', { method: 'GET' }, clientToken);
+  const loan = (r.data.loans || []).find((l) => l.id === loanId);
+  check('empréstimo aparece na conta do cliente', !!loan, r.data.loans);
+  check('parcela do empréstimo R$ 40,50', loan && loan.installment_amount === 40.5, loan);
+  check('total do empréstimo R$ 202,50', loan && loan.total_to_pay === 202.5, loan);
+
+  console.log('== 8. cobrança Pix + pagamentos ==');
+  r = await api('/api/generate-charge', { method: 'POST', body: JSON.stringify({ loanId, installment: 1, method: 'pix' }) }, clientToken);
+  check('generate-charge pix local', r.status === 200 && r.data.ok && r.data.provider === 'local' && !!r.data.code, r.data);
+  for (let i = 1; i <= 5; i++) {
+    r = await api('/api/record-payment', { method: 'POST', body: JSON.stringify({ loanId, installment: i, amount: 40.5, method: 'Pix' }) }, adminToken);
+    check(`pagamento parcela ${i} (R$ 40,50)`, r.status === 200 && r.data.ok, r.data);
+  }
+  r = await api(`/api/loan/${loanId}`, { method: 'GET' }, adminToken);
+  check('empréstimo quitado após 5 parcelas', r.data.loan.status === 'paid' && r.data.loan.remaining === 0, r.data.loan);
+  r = await api('/api/cashflow', { method: 'GET' }, adminToken);
+  check('caixa: saída R$ 150,00 (empréstimo)', r.data.outTotal === 150, r.data);
+  check('caixa: entrada R$ 202,50 (pagamentos)', r.data.inTotal === 202.5, r.data);
+  check('caixa: saldo R$ 52,50', r.data.balance === 52.5, r.data);
+
+  console.log('== 9. atendimento ==');
+  r = await api('/api/support/chat', { method: 'GET' }, clientToken);
+  check('support/chat lista 11 tópicos', r.status === 200 && r.data.topics.length === 11, r.data.topics && r.data.topics.length);
+  r = await api('/api/support/message', { method: 'POST', body: JSON.stringify({ message: 'quanto custa os juros da parcela?' }) }, clientToken);
+  check('resposta de juros menciona 7%', r.status === 200 && r.data.reply.includes('7%'), r.data);
+  check('resposta de juros menciona R$ 27,00', r.data.reply.includes('R$ 27,00'), r.data);
+  r = await api('/api/support/message', { method: 'POST', body: JSON.stringify({ message: 'quais documentos preciso para pedir?' }) }, clientToken);
+  check('resposta de documentos menciona RG/CNH', r.status === 200 && r.data.reply.includes('RG'), r.data);
+  check('resposta de documentos menciona chave Pix', r.data.reply.includes('chave Pix'), r.data);
+  check('resposta de documentos não menciona conta bancária', !r.data.reply.includes('conta bancária'), r.data);
+  r = await api('/api/support/message', { method: 'POST', body: JSON.stringify({ topic: 'aprovado' }) }, clientToken);
+  check('resposta sobre aprovação menciona que recusar cancela o pedido', r.status === 200 && r.data.reply.includes('recusar') && r.data.reply.includes('cancelado'), r.data);
+  check('resposta sobre aprovação não oferece manter o valor pedido', !r.data.reply.includes('manter o valor'), r.data);
+
+  console.log('== 10. segundo empréstimo: cancelar e excluir ==');
+  r = await api('/api/submit-application', { method: 'POST', body: JSON.stringify({
+    fullName: 'Maria Teste', cpf: '11144477735', email: 'maria@teste.com', phone: '81991000001',
+    amount: 50, installments: 5,
+    addressCep: '55700000', addressStreet: 'Rua Teste', addressNumber: '10', addressNeighborhood: 'Centro',
+    addressCity: 'Surubim', addressState: 'PE', pixKey: 'maria@teste.com',
+  }) }, clientToken);
+  const appId2 = r.data.id;
+  r = await api('/api/review-application', { method: 'POST', body: JSON.stringify({ id: appId2, approve: true, approvedAmount: 50, approvedInstallments: 5 }) }, adminToken);
+  check('aprovação direta (valor igual) cria empréstimo', r.status === 200 && r.data.status === 'approved', r.data);
+  const loanId2 = r.data.loanId;
+  const pr2 = await fetch(BASE + '/api/application/' + appId2 + '/proof', { headers: { Authorization: 'Bearer ' + adminToken } });
+  const buf2b = Buffer.from(await pr2.arrayBuffer());
+  check('admin baixa comprovante do pedido (mesmos bytes)', pr2.status === 200 && buf2b.equals(PNG_BUF), { status: pr2.status });
+  const prId2 = await fetch(BASE + '/api/application/' + appId2 + '/id-document', { headers: { Authorization: 'Bearer ' + adminToken } });
+  const bufId2 = Buffer.from(await prId2.arrayBuffer());
+  check('admin baixa documento de identificação do pedido (mesmos bytes)', prId2.status === 200 && bufId2.equals(PNG_BUF), { status: prId2.status });
+  const prId3 = await fetch(BASE + '/api/admin/id-document/11144477735', { headers: { Authorization: 'Bearer ' + adminToken } });
+  const bufId3 = Buffer.from(await prId3.arrayBuffer());
+  check('admin baixa documento pela ficha do cliente (mesmos bytes)', prId3.status === 200 && bufId3.equals(PNG_BUF), { status: prId3.status });
+  r = await api('/api/cancel-loan', { method: 'POST', body: JSON.stringify({ loanId: loanId2 }) }, adminToken);
+  check('cancel-loan ok', r.status === 200 && r.data.status === 'cancelled', r.data);
+  r = await api('/api/generate-charge', { method: 'POST', body: JSON.stringify({ loanId: loanId2, installment: 1, method: 'pix' }) }, adminToken);
+  check('cobrança em empréstimo cancelado é recusada', r.status === 400, r.data);
+  r = await api('/api/delete-loan', { method: 'POST', body: JSON.stringify({ loanId: loanId2, confirmation: 'EXCLUIR' }) }, adminToken);
+  check('delete-loan ok', r.status === 200 && r.data.ok, r.data);
+  r = await api('/api/loans', { method: 'GET' }, adminToken);
+  check('empréstimo excluído some da lista', !(r.data.loans || []).some((l) => l.id === loanId2), (r.data.loans || []).map((l) => l.id));
+  check('empréstimo quitado continua na lista', (r.data.loans || []).some((l) => l.id === loanId), (r.data.loans || []).map((l) => l.id));
+  r = await api('/api/cashflow', { method: 'GET' }, adminToken);
+  check('caixa após exclusão: saída só R$ 150,00', r.data.outTotal === 150, r.data);
+  r = await api('/api/admin-audit', { method: 'GET' }, adminToken);
+  check('auditoria registra cancelamento e exclusão', (r.data.audit || []).some((a) => a.action === 'cancel_loan') && (r.data.audit || []).some((a) => a.action === 'delete_loan'), (r.data.audit || []).map((a) => a.action));
+
+  console.log('== 11. aprovação MENOR (R$ 100 -> R$ 80) também aguarda aceite ==');
+  r = await api('/api/submit-application', { method: 'POST', body: JSON.stringify({
+    fullName: 'Maria Teste', cpf: '11144477735', email: 'maria@teste.com', phone: '81991000001',
+    amount: 100, installments: 5,
+    addressCep: '55700000', addressStreet: 'Rua Teste', addressNumber: '10', addressNeighborhood: 'Centro',
+    addressCity: 'Surubim', addressState: 'PE', pixKey: 'maria@teste.com',
+  }) }, clientToken);
+  check('terceiro pedido ok', r.status === 200 && r.data.ok, r.data);
+  const appId3 = r.data.id;
+  r = await api('/api/review-application', { method: 'POST', body: JSON.stringify({ id: appId3, approve: true, approvedAmount: 80, approvedInstallments: 10 }) }, adminToken);
+  check('aprovação menor -> awaiting_acceptance', r.status === 200 && r.data.status === 'awaiting_acceptance', r.data);
+  r = await api('/api/client/notifications', { method: 'GET' }, clientToken);
+  check('notificação de aceite existe (valor menor)', r.status === 200 && r.data.notifications.length === 1, r.data);
+  const n3 = r.data.notifications[0];
+  check('parcela aprovada R$ 80/10x = R$ 13,60', n3.approvedInstallment === 13.6, n3);
+  check('total aprovado R$ 136,00', n3.approvedTotal === 136, n3);
+  check('parcela pedida R$ 100/5x = R$ 27,00', n3.requestedInstallment === 27, n3);
+  check('notificação traz 10 parcelas aprovadas', n3.approvedInstallments === 10, n3);
+  r = await api('/api/my-account', { method: 'GET' }, clientToken);
+  const app3 = (r.data.applications || []).find((a) => a.id === appId3);
+  check('pedido aparece como aguardando aceite na conta', app3 && app3.status === 'awaiting_acceptance', app3);
+  check('conta mostra parcelas aprovadas 10x', app3 && app3.approvedInstallments === 10, app3);
+  // Outro cliente não pode responder (403)
+  r = await api(`/api/client/applications/${appId3}/respond-acceptance`, { method: 'POST', body: JSON.stringify({ choice: 'approved', installments: 13 }) }, client2Token);
+  check('outro cliente responder é 403', r.status === 403, r.data);
+  // Quantidade de parcelas inválida é recusada
+  r = await api(`/api/client/applications/${appId3}/respond-acceptance`, { method: 'POST', body: JSON.stringify({ choice: 'approved', installments: 7 }) }, clientToken);
+  check('aceite com 7 parcelas é recusado', r.status === 400, r.data);
+  // Cliente aceita o valor aprovado e ajusta as parcelas para 13x
+  r = await api(`/api/client/applications/${appId3}/respond-acceptance`, { method: 'POST', body: JSON.stringify({ choice: 'approved', installments: 13 }) }, clientToken);
+  check('aceite com 13 parcelas ok', r.status === 200 && r.data.status === 'approved', r.data);
+  check('empréstimo criado com R$ 80 em 13x', r.data.chosenAmount === 80 && r.data.chosenInstallments === 13, r.data);
+  const loanId3 = r.data.loanId;
+  r = await api('/api/my-account', { method: 'GET' }, clientToken);
+  const loan3 = (r.data.loans || []).find((l) => l.id === loanId3);
+  check('parcela do empréstimo R$ 80/13x = R$ 11,75', loan3 && loan3.installment_amount === 11.75, loan3);
+  check('total do empréstimo R$ 152,75', loan3 && loan3.total_to_pay === 152.75, loan3);
+  r = await api(`/api/client/applications/${appId3}/respond-acceptance`, { method: 'POST', body: JSON.stringify({ choice: 'declined' }) }, clientToken);
+  check('segunda resposta é recusada', r.status === 400, r.data);
+  r = await api('/api/cashflow', { method: 'GET' }, adminToken);
+  check('caixa: saída R$ 230,00 (150 + 80)', r.data.outTotal === 230, r.data);
+  check('caixa: entrada R$ 202,50', r.data.inTotal === 202.5, r.data);
+  check('caixa: saldo R$ -27,50', r.data.balance === -27.5, r.data);
+
+  console.log('== 12. recusa da contraproposta cancela o pedido ==');
+  // Contraproposta MAIOR (R$ 100 -> R$ 150): cliente recusa
+  r = await api('/api/submit-application', { method: 'POST', body: JSON.stringify({
+    fullName: 'Maria Teste', cpf: '11144477735', email: 'maria@teste.com', phone: '81991000001',
+    amount: 100, installments: 5,
+    addressCep: '55700000', addressStreet: 'Rua Teste', addressNumber: '10', addressNeighborhood: 'Centro',
+    addressCity: 'Surubim', addressState: 'PE', pixKey: 'maria@teste.com',
+  }) }, clientToken);
+  check('quarto pedido ok', r.status === 200 && r.data.ok, r.data);
+  const appId4 = r.data.id;
+  r = await api('/api/review-application', { method: 'POST', body: JSON.stringify({ id: appId4, approve: true, approvedAmount: 150, approvedInstallments: 5 }) }, adminToken);
+  check('aprovação maior -> awaiting_acceptance', r.status === 200 && r.data.status === 'awaiting_acceptance', r.data);
+  r = await api(`/api/client/applications/${appId4}/respond-acceptance`, { method: 'POST', body: JSON.stringify({ choice: 'declined' }) }, clientToken);
+  check('recusar contraproposta maior -> pedido recusado', r.status === 200 && r.data.status === 'rejected' && r.data.choice === 'declined', r.data);
+  check('recusa não cria empréstimo', r.data.loanId === undefined, r.data);
+  r = await api('/api/loans', { method: 'GET' }, adminToken);
+  check('nenhum empréstimo novo após a recusa', (r.data.loans || []).length === 2, (r.data.loans || []).map((l) => l.id));
+  r = await api('/api/cashflow', { method: 'GET' }, adminToken);
+  check('caixa sem lançamento da recusa: saída R$ 230,00', r.data.outTotal === 230, r.data);
+  check('caixa sem lançamento da recusa: saldo R$ -27,50', r.data.balance === -27.5, r.data);
+  r = await api('/api/my-account', { method: 'GET' }, clientToken);
+  const app4 = (r.data.applications || []).find((a) => a.id === appId4);
+  check('pedido recusado aparece na conta do cliente', app4 && app4.status === 'rejected' && app4.acceptanceChoice === 'declined', app4);
+  r = await api(`/api/client/applications/${appId4}/respond-acceptance`, { method: 'POST', body: JSON.stringify({ choice: 'approved' }) }, clientToken);
+  check('segunda resposta após recusa é recusada', r.status === 400, r.data);
+  r = await api('/api/admin-audit', { method: 'GET' }, adminToken);
+  check('auditoria registra a recusa da contraproposta', (r.data.audit || []).some((a) => a.action === 'client_declined_counteroffer'), (r.data.audit || []).map((a) => a.action));
+  r = await api('/api/applications', { method: 'GET' }, adminToken);
+  const app4adm = (r.data.applications || []).find((a) => a.id === appId4);
+  check('admin vê pedido recusado pelo cliente', app4adm && app4adm.status === 'rejected' && app4adm.acceptance_choice === 'declined', app4adm);
+
+  // Contraproposta MENOR (R$ 100 -> R$ 80): outro cliente 403, cliente recusa
+  r = await api('/api/submit-application', { method: 'POST', body: JSON.stringify({
+    fullName: 'Maria Teste', cpf: '11144477735', email: 'maria@teste.com', phone: '81991000001',
+    amount: 100, installments: 5,
+    addressCep: '55700000', addressStreet: 'Rua Teste', addressNumber: '10', addressNeighborhood: 'Centro',
+    addressCity: 'Surubim', addressState: 'PE', pixKey: 'maria@teste.com',
+  }) }, clientToken);
+  check('quinto pedido ok', r.status === 200 && r.data.ok, r.data);
+  const appId5 = r.data.id;
+  r = await api('/api/review-application', { method: 'POST', body: JSON.stringify({ id: appId5, approve: true, approvedAmount: 80, approvedInstallments: 10 }) }, adminToken);
+  check('aprovação menor -> awaiting_acceptance', r.status === 200 && r.data.status === 'awaiting_acceptance', r.data);
+  r = await api(`/api/client/applications/${appId5}/respond-acceptance`, { method: 'POST', body: JSON.stringify({ choice: 'declined' }) }, client2Token);
+  check('outro cliente recusar é 403', r.status === 403, r.data);
+  r = await api(`/api/client/applications/${appId5}/respond-acceptance`, { method: 'POST', body: JSON.stringify({ choice: 'declined' }) }, clientToken);
+  check('recusar contraproposta menor -> pedido recusado', r.status === 200 && r.data.status === 'rejected', r.data);
+  r = await api('/api/loans', { method: 'GET' }, adminToken);
+  check('nenhum empréstimo novo após a segunda recusa', (r.data.loans || []).length === 2, (r.data.loans || []).map((l) => l.id));
+  r = await api('/api/cashflow', { method: 'GET' }, adminToken);
+  check('caixa continua sem lançamento: saída R$ 230,00', r.data.outTotal === 230, r.data);
+
+  // Compatibilidade: a escolha antiga 'requested' passa a valer como recusa
+  r = await api('/api/submit-application', { method: 'POST', body: JSON.stringify({
+    fullName: 'Maria Teste', cpf: '11144477735', email: 'maria@teste.com', phone: '81991000001',
+    amount: 100, installments: 5,
+    addressCep: '55700000', addressStreet: 'Rua Teste', addressNumber: '10', addressNeighborhood: 'Centro',
+    addressCity: 'Surubim', addressState: 'PE', pixKey: 'maria@teste.com',
+  }) }, clientToken);
+  check('sexto pedido ok', r.status === 200 && r.data.ok, r.data);
+  const appId6 = r.data.id;
+  r = await api('/api/review-application', { method: 'POST', body: JSON.stringify({ id: appId6, approve: true, approvedAmount: 150, approvedInstallments: 5 }) }, adminToken);
+  check('aprovação maior -> awaiting_acceptance', r.status === 200 && r.data.status === 'awaiting_acceptance', r.data);
+  r = await api(`/api/client/applications/${appId6}/respond-acceptance`, { method: 'POST', body: JSON.stringify({ choice: 'requested' }) }, clientToken);
+  check("escolha antiga 'requested' vale como recusa", r.status === 200 && r.data.status === 'rejected' && r.data.choice === 'declined', r.data);
+  r = await api('/api/loans', { method: 'GET' }, adminToken);
+  check('nenhum empréstimo novo após escolha antiga', (r.data.loans || []).length === 2, (r.data.loans || []).map((l) => l.id));
+  // Escolha inválida é recusada; recusa ignora parcelas inválidas
+  r = await api('/api/submit-application', { method: 'POST', body: JSON.stringify({
+    fullName: 'Maria Teste', cpf: '11144477735', email: 'maria@teste.com', phone: '81991000001',
+    amount: 100, installments: 5,
+    addressCep: '55700000', addressStreet: 'Rua Teste', addressNumber: '10', addressNeighborhood: 'Centro',
+    addressCity: 'Surubim', addressState: 'PE', pixKey: 'maria@teste.com',
+  }) }, clientToken);
+  check('sétimo pedido ok', r.status === 200 && r.data.ok, r.data);
+  const appId7 = r.data.id;
+  r = await api('/api/review-application', { method: 'POST', body: JSON.stringify({ id: appId7, approve: true, approvedAmount: 150, approvedInstallments: 5 }) }, adminToken);
+  check('aprovação maior -> awaiting_acceptance', r.status === 200 && r.data.status === 'awaiting_acceptance', r.data);
+  r = await api(`/api/client/applications/${appId7}/respond-acceptance`, { method: 'POST', body: JSON.stringify({ choice: 'maybe' }) }, clientToken);
+  check('escolha inválida é recusada (400)', r.status === 400, r.data);
+  r = await api(`/api/client/applications/${appId7}/respond-acceptance`, { method: 'POST', body: JSON.stringify({ choice: 'declined', installments: 7 }) }, clientToken);
+  check('recusa ignora parcelas inválidas', r.status === 200 && r.data.status === 'rejected', r.data);
+  r = await api('/api/loans', { method: 'GET' }, adminToken);
+  check('nenhum empréstimo novo após recusa com parcelas inválidas', (r.data.loans || []).length === 2, (r.data.loans || []).map((l) => l.id));
+
+  console.log('== 13. persistência ao reiniciar + sessão entre processos ==');
+  server.kill('SIGTERM');
+  await new Promise((res2) => server.on('exit', res2));
+  server = await startServer();
+  r = await api('/api/session', { method: 'GET' }, adminToken);
+  check('token do admin continua válido após reiniciar', r.status === 200 && r.data.session && r.data.session.role === 'admin', r.data);
+  r = await api('/api/session', { method: 'GET' }, clientToken);
+  check('token do cliente continua válido após reiniciar', r.status === 200 && r.data.session && r.data.session.role === 'client', r.data);
+  r = await api('/api/loans', { method: 'GET' }, adminToken);
+  check('empréstimo quitado sobrevive ao reinício', (r.data.loans || []).some((l) => l.id === loanId && l.status === 'paid'), (r.data.loans || []).map((l) => l.id + ':' + l.status));
+  const pr3 = await fetch(BASE + '/api/my-proof', { headers: { Authorization: 'Bearer ' + clientToken } });
+  const buf3 = Buffer.from(await pr3.arrayBuffer());
+  check('comprovante sobrevive ao reinício', pr3.status === 200 && buf3.equals(PNG_BUF), { status: pr3.status });
+  const prId4 = await fetch(BASE + '/api/my-id-document', { headers: { Authorization: 'Bearer ' + clientToken } });
+  const bufId4 = Buffer.from(await prId4.arrayBuffer());
+  check('documento de identificação sobrevive ao reinício', prId4.status === 200 && bufId4.equals(PNG_BUF), { status: prId4.status });
+  r = await api('/api/my-account', { method: 'GET' }, clientToken);
+  check('perfil sem campos de conta bancária', r.status === 200 && r.data.profile && !('bankName' in r.data.profile) && !('bankAccount' in r.data.profile), r.data.profile);
+  check('perfil tem chave Pix e documento', r.data.profile.pixKey === 'maria@teste.com' && r.data.profile.hasIdDocument === true, r.data.profile);
+
+  console.log('== 14. handler serverless (api/index.js) em processo separado ==');
+  const { execFile } = require('node:child_process');
+  const handlerTest = await new Promise((resolve) => {
+    const child = execFile('node', ['-e', `
+      const { handleRequest } = require('./server.js');
+      const req = { method: 'GET', url: '/api/auth-status', headers: {} };
+      let status = 0, body = '';
+      const res = {
+        writeHead(s, h) { status = s; },
+        end(b) { body = b || ''; console.log(JSON.stringify({ status, body: JSON.parse(body) })); },
+      };
+      handleRequest(req, res).catch((e) => { console.error('HANDLER ERROR', e); process.exit(1); });
+    `], { cwd: __dirname, env: { ...process.env, TURSO_DATABASE_URL: DB_URL } }, (err, stdout, stderr) => {
+      resolve({ err, stdout, stderr });
+    });
+  });
+  try {
+    const parsed = JSON.parse(handlerTest.stdout.trim().split('\n').pop());
+    check('handleRequest via require responde auth-status', parsed.status === 200 && parsed.body.ok && parsed.body.hasAdmin === true, parsed);
+  } catch (e) {
+    check('handleRequest via require responde auth-status', false, { stdout: handlerTest.stdout, stderr: handlerTest.stderr });
+  }
+
+  console.log('== 15. comprovante por CPF + sincronização Asaas aguardada ==');
+  const prCp = await fetch(BASE + '/api/admin/proof/11144477735', { headers: { Authorization: 'Bearer ' + adminToken } });
+  const bufCp = Buffer.from(await prCp.arrayBuffer());
+  check('admin baixa comprovante pela ficha do cliente (mesmos bytes)', prCp.status === 200 && bufCp.equals(PNG_BUF), { status: prCp.status });
+  const prCp404 = await fetch(BASE + '/api/admin/proof/00000000000', { headers: { Authorization: 'Bearer ' + adminToken } });
+  check('comprovante por CPF inexistente é 404', prCp404.status === 404, { status: prCp404.status });
+  // Sem chave do Asaas: a sincronização é aguardada — a linha 'pending' já
+  // existe imediatamente após a resposta do cadastro (sem espera).
+  r = await api('/api/client-register', { method: 'POST', body: JSON.stringify({ name: 'João Sem Chave', cpf: '39042618515', email: 'joao.semchave@teste.com', phone: '81991000012', password: 'Teste1234' }) });
+  check('cadastro sem chave retorna 200', r.status === 200 && r.data.ok, r.data);
+  r = await api('/api/asaas-customers', { method: 'GET' }, adminToken);
+  const joao = (r.data.customers || []).find((c) => c.cpf === '39042618515');
+  check('sem chave: linha de sincronização já existe logo após o cadastro', !!joao && joao.status === 'pending' && /não conectado/i.test(joao.errorMessage || ''), joao);
+  r = await api('/api/asaas-settings', { method: 'GET' }, adminToken);
+  check('aba Asaas mostra configured=false sem chave', r.data.settings && r.data.settings.configured === false, r.data.settings);
+  // Com chave FALSA (inserida direto no banco; a rota de salvar validaria
+  // contra o Asaas e recusaria): o cadastro ainda retorna 200, mas a
+  // resposta só volta depois da sincronização terminar — a linha já está
+  // 'failed' com a mensagem de erro imediatamente após a resposta.
+  const { createClient } = require('./node_modules/@libsql/client');
+  const dbc = createClient({ url: DB_URL });
+  await dbc.execute({ sql: `INSERT INTO asaas_settings (id, account_cpf, environment, api_key, account_name, last_checked_at, created_at) VALUES (1, '12345678909', 'sandbox', '$aact_hmlg_chave_falsa_para_teste_123456', 'Conta Teste', ?, ?)`, args: [new Date().toISOString(), new Date().toISOString()] });
+  r = await api('/api/client-register', { method: 'POST', body: JSON.stringify({ name: 'Ana Chave Falsa', cpf: '12345678062', email: 'ana@teste.com', phone: '81991000003', password: 'Teste1234' }) });
+  check('cadastro com chave falsa retorna 200 (não trava o cadastro)', r.status === 200 && r.data.ok, r.data);
+  r = await api('/api/asaas-customers', { method: 'GET' }, adminToken);
+  const ana = (r.data.customers || []).find((c) => c.cpf === '12345678062');
+  check('com chave falsa: sincronização já terminou ao voltar a resposta (failed + erro visível)', !!ana && ana.status === 'failed' && !!ana.errorMessage, ana);
+  // Chave inválida não é salva pela rota de configurações.
+  r = await api('/api/asaas-settings', { method: 'POST', body: JSON.stringify({ accountCpf: '12345678909', environment: 'sandbox', apiKey: '$aact_hmlg_chave_falsa_para_teste_123456', adminPassword: 'Admin123' }) }, adminToken);
+  check('salvar chave inválida é recusado (400)', r.status === 400, r.data);
+  // Frontend: documentos carregados com o token (blob), sem URL crua.
+  const html = fs.readFileSync(require('node:path').join(__dirname, 'public/index.html'), 'utf8');
+  check('frontend usa authFileURL/viewDocument para os documentos', html.includes('authFileURL(') && html.includes('viewDocument('), null);
+  check('frontend não usa <img>/<iframe> com src="/api/..." de documento', !/src="\/api\/[^"]*(proof|id-document)/.test(html), null);
+  check('frontend não usa window.open("/api/...") de documento', !/window\.open\('\/api\/[^']*(proof|id-document)/.test(html), null);
+  check('aba Asaas avisa quando a chave não está configurada', html.includes('Enquanto a chave não estiver configurada'), null);
+
+  console.log('== 16. atendimento ampliado: cancelar pelo chat, devolução/estorno, pedido pelo chat ==');
+  // Empréstimo #4: R$ 100 em 5x (parcela R$ 27,00) — para o cancelamento pelo chat.
+  r = await api('/api/submit-application', { method: 'POST', body: JSON.stringify({
+    fullName: 'Maria Teste', cpf: '11144477735', email: 'maria@teste.com', phone: '81991000001',
+    amount: 100, installments: 5,
+    addressCep: '55700000', addressStreet: 'Rua Teste', addressNumber: '10', addressNeighborhood: 'Centro',
+    addressCity: 'Surubim', addressState: 'PE', pixKey: 'maria@teste.com',
+  }) }, clientToken);
+  check('oitavo pedido ok', r.status === 200 && r.data.ok, r.data);
+  const appId8 = r.data.id;
+  r = await api('/api/review-application', { method: 'POST', body: JSON.stringify({ id: appId8, approve: true, approvedAmount: 100, approvedInstallments: 5 }) }, adminToken);
+  check('aprovação direta cria empréstimo #4', r.status === 200 && r.data.status === 'approved', r.data);
+  const loanId4 = r.data.loanId;
+  r = await api('/api/generate-charge', { method: 'POST', body: JSON.stringify({ loanId: loanId4, installment: 1, method: 'pix' }) }, clientToken);
+  check('cobrança Pix local do empréstimo #4', r.status === 200 && r.data.provider === 'local', r.data);
+  r = await api('/api/record-payment', { method: 'POST', body: JSON.stringify({ loanId: loanId4, installment: 1, amount: 27, method: 'Pix' }) }, adminToken);
+  check('pagamento parcela 1 do empréstimo #4', r.status === 200 && r.data.ok, r.data);
+  // Cobrança Asaas FALSA pendente na parcela 2 (chave falsa: o cancelamento
+  // no Asaas deve falhar de forma visível, sem impedir o cancelamento local).
+  const todayD = new Date().toISOString().slice(0, 10);
+  await dbc.execute({ sql: `INSERT INTO installment_charges (loan_id, installment, amount, due_date, method, code, barcode, provider, provider_payment_id, provider_status, created_at) VALUES (?, 2, 27, ?, 'pix', NULL, NULL, 'asaas', 'pay_falso_cancelar_123', 'PENDING', ?)`, args: [loanId4, todayD, new Date().toISOString()] });
+  // Tópico 'cancelar' devolve a ação com os empréstimos ativos.
+  r = await api('/api/support/message', { method: 'POST', body: JSON.stringify({ topic: 'cancelar' }) }, clientToken);
+  check('tópico cancelar devolve ação cancel-loan', r.status === 200 && r.data.action && r.data.action.type === 'cancel-loan', r.data.action);
+  check('ação lista o empréstimo #4 ativo', (r.data.action.loans || []).some((l) => l.id === loanId4), r.data.action && r.data.action.loans);
+  r = await api('/api/support/message', { method: 'POST', body: JSON.stringify({ message: 'quero cancelar meu empréstimo' }) }, clientToken);
+  check('texto livre "quero cancelar" devolve ação cancel-loan', r.status === 200 && r.data.action && r.data.action.type === 'cancel-loan', r.data.action);
+  r = await api('/api/support/cancel-loan', { method: 'POST', body: JSON.stringify({ loanId: loanId4 }) }, client2Token);
+  check('outro cliente cancelar é 403', r.status === 403, r.data);
+  r = await api('/api/support/cancel-loan', { method: 'POST', body: JSON.stringify({ loanId: loanId4 }) }, clientToken);
+  check('cancelar pelo chat ok', r.status === 200 && r.data.status === 'cancelled', r.data);
+  check('cobrança local marcada como cancelada', r.data.localCancelled === 1, r.data);
+  check('tentativa de cancelar cobrança Asaas registrada como falha (chave falsa)', r.data.asaasFailures && r.data.asaasFailures.length === 1, r.data.asaasFailures);
+  r = await api(`/api/loan/${loanId4}`, { method: 'GET' }, adminToken);
+  check('empréstimo #4 cancelado', r.data.loan.status === 'cancelled', r.data.loan);
+  const ch2 = await dbc.execute({ sql: 'SELECT provider_status FROM installment_charges WHERE loan_id = ? AND installment = 2', args: [loanId4] });
+  check('cobrança Asaas falsa continua PENDING (não apagada sem sucesso)', ch2.rows[0] && ch2.rows[0].provider_status === 'PENDING', ch2.rows[0]);
+  r = await api('/api/support/cancel-loan', { method: 'POST', body: JSON.stringify({ loanId: loanId4 }) }, clientToken);
+  check('cancelar empréstimo já cancelado é recusado', r.status === 400, r.data);
+  r = await api('/api/support/cancel-loan', { method: 'POST', body: JSON.stringify({ loanId }) }, clientToken);
+  check('cancelar empréstimo quitado é recusado', r.status === 400, r.data);
+  r = await api('/api/generate-charge', { method: 'POST', body: JSON.stringify({ loanId: loanId4, installment: 3, method: 'pix' }) }, adminToken);
+  check('cobrança em empréstimo cancelado pelo chat é recusada', r.status === 400, r.data);
+  r = await api('/api/admin/support-chats', { method: 'GET' }, adminToken);
+  const mariaChat = (r.data.chats || []).find((c) => c.clientCpf === '11144477735');
+  check('admin vê o cancelamento na conversa do atendimento', mariaChat && mariaChat.messages.some((m) => m.text.includes('cancelado')), mariaChat && mariaChat.messages.map((m) => m.text));
+
+  // Empréstimo #5: R$ 50 em 5x (parcela R$ 13,50) — para a devolução.
+  r = await api('/api/submit-application', { method: 'POST', body: JSON.stringify({
+    fullName: 'Maria Teste', cpf: '11144477735', email: 'maria@teste.com', phone: '81991000001',
+    amount: 50, installments: 5,
+    addressCep: '55700000', addressStreet: 'Rua Teste', addressNumber: '10', addressNeighborhood: 'Centro',
+    addressCity: 'Surubim', addressState: 'PE', pixKey: 'maria@teste.com',
+  }) }, clientToken);
+  check('nono pedido ok', r.status === 200 && r.data.ok, r.data);
+  const appId9 = r.data.id;
+  r = await api('/api/review-application', { method: 'POST', body: JSON.stringify({ id: appId9, approve: true, approvedAmount: 50, approvedInstallments: 5 }) }, adminToken);
+  check('aprovação direta cria empréstimo #5', r.status === 200 && r.data.status === 'approved', r.data);
+  const loanId5 = r.data.loanId;
+  r = await api('/api/generate-charge', { method: 'POST', body: JSON.stringify({ loanId: loanId5, installment: 1, method: 'pix' }) }, clientToken);
+  check('cobrança Pix local do empréstimo #5', r.status === 200 && r.data.provider === 'local', r.data);
+  r = await api('/api/record-payment', { method: 'POST', body: JSON.stringify({ loanId: loanId5, installment: 1, amount: 13.5, method: 'Pix' }) }, adminToken);
+  check('pagamento parcela 1 do empréstimo #5', r.status === 200 && r.data.ok, r.data);
+  // Cobrança Asaas FALSA recebida na parcela 1 (boleto, para não conflitar
+  // com o Pix local): o pedido de devolução a referencia e a aprovação
+  // tenta o estorno de verdade no Asaas (que falha com a chave falsa).
+  await dbc.execute({ sql: `INSERT INTO installment_charges (loan_id, installment, amount, due_date, method, code, barcode, provider, provider_payment_id, provider_status, created_at) VALUES (?, 1, 13.5, ?, 'boleto', NULL, NULL, 'asaas', 'pay_falso_estornar_123', 'RECEIVED', ?)`, args: [loanId5, todayD, new Date().toISOString()] });
+  // Tópico 'devolucao' devolve a ação com as parcelas pagas.
+  r = await api('/api/support/message', { method: 'POST', body: JSON.stringify({ topic: 'devolucao' }) }, clientToken);
+  check('tópico devolucao devolve ação refund', r.status === 200 && r.data.action && r.data.action.type === 'refund', r.data.action);
+  check('ação lista a parcela 1 paga do empréstimo #5', (r.data.action.paidInstallments || []).some((p) => p.loanId === loanId5 && p.installment === 1 && p.amount === 13.5), r.data.action && r.data.action.paidInstallments);
+  r = await api('/api/support/refund-request', { method: 'POST', body: JSON.stringify({ loanId: loanId5, installment: 2, reason: 'teste' }) }, clientToken);
+  check('devolução de parcela não paga é recusada', r.status === 400, r.data);
+  r = await api('/api/support/refund-request', { method: 'POST', body: JSON.stringify({ loanId: loanId5, installment: 1, reason: 'teste' }) }, client2Token);
+  check('outro cliente pedir devolução é 403', r.status === 403, r.data);
+  r = await api('/api/support/refund-request', { method: 'POST', body: JSON.stringify({ loanId: loanId5, installment: 1, reason: 'cobrei errado' }) }, clientToken);
+  check('pedido de devolução criado (pendente, nada estornado)', r.status === 200 && r.data.status === 'pending' && r.data.amount === 13.5, r.data);
+  const refundId1 = r.data.id;
+  r = await api('/api/cashflow', { method: 'GET' }, adminToken);
+  check('caixa sem saída de estorno antes da aprovação', !r.data.entries.some((e) => (e.description || '').startsWith('Estorno')), r.data.entries.map((e) => e.description));
+  r = await api('/api/support/refund-request', { method: 'POST', body: JSON.stringify({ loanId: loanId5, installment: 1 }) }, clientToken);
+  check('segundo pedido pendente da mesma parcela é recusado', r.status === 400, r.data);
+  r = await api('/api/support/refunds', { method: 'GET' }, clientToken);
+  check('cliente vê o pedido de devolução pendente', (r.data.refunds || []).some((x) => x.id === refundId1 && x.status === 'pending'), r.data.refunds);
+  r = await api('/api/admin/refund-requests', { method: 'GET' }, adminToken);
+  check('admin vê o pedido de devolução', (r.data.refunds || []).some((x) => x.id === refundId1 && x.status === 'pending'), r.data.refunds);
+  // Admin aprova com chave falsa: o estorno falha no Asaas, erro visível, sem mexer no caixa.
+  r = await api(`/api/admin/refund-requests/${refundId1}/review`, { method: 'POST', body: JSON.stringify({ approve: true }) }, adminToken);
+  check('aprovar com chave falsa -> status failed', r.status === 200 && r.data.status === 'failed' && !!r.data.error, r.data);
+  r = await api('/api/admin/refund-requests', { method: 'GET' }, adminToken);
+  const failedReq = (r.data.refunds || []).find((x) => x.id === refundId1);
+  check('pedido falho guarda a mensagem de erro', failedReq && failedReq.status === 'failed' && !!failedReq.errorMessage, failedReq);
+  r = await api('/api/cashflow', { method: 'GET' }, adminToken);
+  check('caixa sem saída de estorno após falha', !r.data.entries.some((e) => (e.description || '').startsWith('Estorno')), r.data.entries.map((e) => e.description));
+  r = await api('/api/support/refunds', { method: 'GET' }, clientToken);
+  check('cliente vê o pedido como erro no estorno', (r.data.refunds || []).some((x) => x.id === refundId1 && x.status === 'failed'), r.data.refunds);
+  // Pedido refeito após a falha é permitido; admin recusa.
+  r = await api('/api/support/refund-request', { method: 'POST', body: JSON.stringify({ loanId: loanId5, installment: 1, reason: 'tentar de novo' }) }, clientToken);
+  check('pedido após falha pode ser refeito', r.status === 200 && r.data.status === 'pending', r.data);
+  const refundId3 = r.data.id;
+  r = await api(`/api/admin/refund-requests/${refundId3}/review`, { method: 'POST', body: JSON.stringify({ approve: false }) }, adminToken);
+  check('admin recusa o pedido refeito', r.status === 200 && r.data.status === 'rejected', r.data);
+  // Admin recusa outro pedido (parcela 1 do empréstimo quitado #1).
+  r = await api('/api/support/refund-request', { method: 'POST', body: JSON.stringify({ loanId, installment: 1, reason: 'não quero mais' }) }, clientToken);
+  check('pedido de devolução do empréstimo quitado criado', r.status === 200 && r.data.status === 'pending', r.data);
+  const refundId2 = r.data.id;
+  r = await api(`/api/admin/refund-requests/${refundId2}/review`, { method: 'POST', body: JSON.stringify({ approve: false }) }, adminToken);
+  check('admin recusa o pedido', r.status === 200 && r.data.status === 'rejected', r.data);
+  r = await api(`/api/admin/refund-requests/${refundId2}/review`, { method: 'POST', body: JSON.stringify({ approve: false }) }, adminToken);
+  check('revisar pedido já analisado é recusado', r.status === 400, r.data);
+  r = await api('/api/support/refunds', { method: 'GET' }, clientToken);
+  check('cliente vê o pedido recusado', (r.data.refunds || []).some((x) => x.id === refundId2 && x.status === 'rejected'), r.data.refunds);
+
+  // Pedido direto no chat.
+  r = await api('/api/support/message', { method: 'POST', body: JSON.stringify({ topic: 'pedido-chat' }) }, clientToken);
+  check('tópico pedido-chat devolve ação order', r.status === 200 && r.data.action && r.data.action.type === 'order', r.data.action);
+  check('perfil da cliente está completo para pedir pelo chat', r.data.action.profileComplete === true, r.data.action);
+  r = await api('/api/support/order', { method: 'POST', body: JSON.stringify({ amount: 5, installments: 5 }) }, clientToken);
+  check('pedido pelo chat de R$ 5 é recusado', r.status === 400, r.data);
+  r = await api('/api/support/order', { method: 'POST', body: JSON.stringify({ amount: 600, installments: 5 }) }, clientToken);
+  check('pedido pelo chat de R$ 600 é recusado', r.status === 400, r.data);
+  r = await api('/api/support/order', { method: 'POST', body: JSON.stringify({ amount: 100, installments: 7 }) }, clientToken);
+  check('pedido pelo chat com 7 parcelas é recusado', r.status === 400, r.data);
+  r = await api('/api/support/order', { method: 'POST', body: JSON.stringify({ amount: 100, installments: 40 }) }, clientToken);
+  check('pedido pelo chat com 40 parcelas é recusado', r.status === 400, r.data);
+  r = await api('/api/support/order', { method: 'POST', body: JSON.stringify({ amount: 100, installments: 5 }) }, client2Token);
+  check('pedido pelo chat sem dados completos é recusado', r.status === 400, r.data);
+  r = await api('/api/support/order', { method: 'POST', body: JSON.stringify({ amount: 100, installments: 5 }) }, clientToken);
+  check('pedido pelo chat ok', r.status === 200 && r.data.ok && r.data.source === 'chat', r.data);
+  check('pedido pelo chat: parcela R$ 27,00', r.data.installmentAmount === 27, r.data);
+  check('pedido pelo chat: total R$ 135,00', r.data.totalToPay === 135, r.data);
+  const chatAppId = r.data.id;
+  r = await api('/api/applications', { method: 'GET' }, adminToken);
+  const chatApp = (r.data.applications || []).find((a) => a.id === chatAppId);
+  check('admin vê o pedido feito pelo chat', chatApp && chatApp.source === 'chat', chatApp);
+  check('pedido do chat começa como não visto', chatApp && chatApp.seenByAdmin === false, chatApp);
+  check('contagem de pedidos não vistos inclui o pedido do chat', r.data.unseenPending === 1 && r.data.unseenChatOrders === 1, { unseenPending: r.data.unseenPending, unseenChatOrders: r.data.unseenChatOrders });
+  r = await api('/api/summary', { method: 'GET' }, adminToken);
+  check('summary traz pedidos não vistos e nenhuma devolução pendente', r.data.unseenPending === 1 && r.data.unseenChatOrders === 1 && r.data.pendingRefunds === 0, { unseenPending: r.data.unseenPending, unseenChatOrders: r.data.unseenChatOrders, pendingRefunds: r.data.pendingRefunds });
+  r = await api(`/api/application/${chatAppId}/mark-seen`, { method: 'POST', body: '{}' }, adminToken);
+  check('mark-seen ok', r.status === 200 && r.data.ok, r.data);
+  r = await api('/api/applications', { method: 'GET' }, adminToken);
+  const chatAppSeen = (r.data.applications || []).find((a) => a.id === chatAppId);
+  check('pedido marcado como visto', chatAppSeen && chatAppSeen.seenByAdmin === true, chatAppSeen);
+  check('após marcar como visto, nenhum pedido não visto', r.data.unseenPending === 0, { unseenPending: r.data.unseenPending });
+  r = await api('/api/admin/support-chats', { method: 'GET' }, adminToken);
+  const mariaChat2 = (r.data.chats || []).find((c) => c.clientCpf === '11144477735');
+  check('admin vê o pedido do chat na conversa', mariaChat2 && mariaChat2.messages.some((m) => m.text.includes('Pedido #' + chatAppId + ' criado pelo chat')), mariaChat2 && mariaChat2.messages.map((m) => m.text));
+
+  // Frontend: os fluxos novos existem na tela.
+  const html2 = fs.readFileSync(require('node:path').join(__dirname, 'public/index.html'), 'utf8');
+  check('frontend tem ação de cancelar no chat', html2.includes('/api/support/cancel-loan'), null);
+  check('frontend tem ação de devolução no chat', html2.includes('/api/support/refund-request'), null);
+  check('frontend tem pedido pelo chat', html2.includes('/api/support/order'), null);
+  check('frontend marca pedido como feito pelo chat', html2.includes('Pelo chat'), null);
+  check('frontend tem selo de pedidos não vistos', html2.includes('tab-badge-pedidos') && html2.includes('Não visto'), null);
+  check('frontend tem seção de devoluções no atendimento do admin', html2.includes('/api/admin/refund-requests'), null);
+  check('frontend mostra devoluções na aba Acompanhar', html2.includes('track-refunds-list'), null);
+  check('frontend mostra parcela estornada', html2.includes('Estornada'), null);
+
+  server.kill('SIGTERM');
+})().catch((e) => { console.error('ERRO NO TESTE:', e); process.exit(1); });

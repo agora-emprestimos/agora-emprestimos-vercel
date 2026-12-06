@@ -8,10 +8,11 @@ Não precisa de cartão de crédito em nenhum dos dois serviços.
 mesmas regras (juros de 7% sobre o valor total em cada parcela, pedidos de
 R$ 10 a R$ 500, parcelas de aprovação 5, 10, 13, 15, 20, 25 ou 30, aceite do
 cliente quando o valor aprovado é diferente do pedido (maior ou menor) — o
-cliente escolhe o valor e a quantidade de parcelas no cartão de aceite —,
-depósito só via chave Pix, documento de identificação com foto (RG ou CNH)
-obrigatório no cadastro, atendimento automatizado, cancelamento e exclusão
-de empréstimos, integração Asaas).
+cliente aceita o valor aprovado (e escolhe a quantidade de parcelas no
+cartão de aceite) ou recusa a contraproposta, e a recusa cancela o pedido
+sem criar empréstimo —, depósito só via chave Pix, documento de identificação
+com foto (RG ou CNH) obrigatório no cadastro, atendimento automatizado,
+cancelamento e exclusão de empréstimos, integração Asaas).
 O que mudou foi só a forma de guardar os dados e de servir a aplicação —
 nada de regra de negócio.
 
@@ -132,11 +133,43 @@ apague a pasta `data/` antes de subir.
 Para rodar a bateria de testes automatizados (administrador, cliente,
 comprovante, pedido de R$ 100 em 5x, aprovação por R$ 150 com aceite,
 pagamentos, caixa, atendimento, cancelamento e exclusão, persistência após
-reiniciar):
+reiniciar, atendimento ampliado):
 
 ```bash
 node test-e2e.js
 ```
+
+## Atendimento ampliado (chat do cliente)
+
+Além das respostas automáticas, o chat tem três fluxos com ações:
+
+- **Cancelar empréstimo** — o cliente escolhe um empréstimo ativo e
+  confirma. O cancelamento para as cobranças futuras, inclusive as
+  cobranças Pix pendentes no Asaas (`DELETE /v3/payments/{id}`), marca as
+  cobranças geradas pelo app como canceladas e avisa o administrador na
+  conversa. Falhas no Asaas não impedem o cancelamento local, mas ficam
+  registradas na auditoria e na resposta.
+- **Devolução de valores / estorno** — o cliente escolhe uma parcela paga
+  e informa o motivo. O pedido fica pendente para o administrador
+  analisar; nada é estornado sozinho. Ao aprovar, o sistema executa o
+  estorno no Asaas (`POST /v3/payments/{id}/refund`, com o valor e o
+  motivo), lança a saída no caixa e marca a parcela como estornada. Sem
+  chave do Asaas ou sem cobrança no Asaas para a parcela, o pedido fica
+  como erro visível para o administrador. O cliente acompanha o estado
+  (pendente, estornado, recusado ou erro) no chat e na aba Acompanhar.
+- **Fazer um pedido** — o cliente informa valor (R$ 10 a R$ 500) e
+  parcelas (5, 10, 13, 15, 20, 25 ou 30), vê a prévia com a regra de 7%
+  e envia. O pedido reutiliza os dados, o comprovante e a chave Pix já
+  salvos no cadastro, aparece na lista de Pedidos marcado como "Pelo
+  chat" e o administrador é avisado: selo com a quantidade de pedidos
+  novos não vistos na aba Pedidos (e na aba Hoje), selo de devoluções
+  pendentes na aba Atendimento, e o pedido é marcado como visto quando
+  ele abre o detalhe.
+
+Para testar o caminho de sucesso do estorno sem o Asaas de verdade, dá
+para apontar o servidor para um Asaas simulado com a variável de
+ambiente `ASAAS_BASE_URL` (só para testes locais; em produção ela não é
+definida e valem as URLs oficiais do Asaas).
 
 O teste usa um banco temporário em `/tmp/ae-test-vercel/` e não toca no
 seu banco local.

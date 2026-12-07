@@ -2274,6 +2274,69 @@ route('POST', '/api/delete-cancelled-loans', async (req, res) => {
   sendJSON(res, 200, { ok: true, deleted });
 });
 
+// Apaga o cliente e TODOS os dados dele no app: perfil, conta de acesso,
+// pedidos, empréstimos (com parcelas, cobranças, pagamentos, envios e
+// lançamentos de caixa), conversas de atendimento, pedidos de devolução e
+// registro de sincronização. Empréstimos ativos são cancelados antes com
+// cancelLoanInternal, o que cancela as cobranças Pix pendentes no Asaas.
+// O cadastro no Asaas NÃO é apagado: é registro financeiro e fica lá.
+async function deleteClientFully(cpf, adminId) {
+  const d = digits(cpf);
+  const acc = await db.prepare('SELECT * FROM client_accounts WHERE cpf = ?').get(d);
+  const cli = await db.prepare('SELECT * FROM clients WHERE cpf = ?').get(d);
+  if (!acc && !cli) return null;
+  const name = (acc && acc.name) || (cli && cli.name) || '';
+  const accountId = acc ? acc.id : null;
+  const clientId = cli ? cli.id : null;
+  const loans = await db.prepare('SELECT * FROM loans WHERE client_cpf = ? OR client_account_id = ? OR client_id = ?').all(d, accountId, clientId);
+  let cancelledLoans = 0;
+  const cancelWarnings = [];
+  for (const loan of loans) {
+    if (loan.status !== 'active') continue;
+    try {
+      const res = await cancelLoanInternal(loan, { type: 'admin', adminId });
+      cancelledLoans++;
+      if (res.asaasFailures && res.asaasFailures.length) cancelWarnings.push(`empréstimo #${loan.id}: ${res.asaasFailures.length} cobrança(s) no Asaas não pôde(ram) ser cancelada(s)`);
+    } catch (e) { cancelWarnings.push(`empréstimo #${loan.id}: não foi cancelado antes da exclusão (${e.message})`); }
+  }
+  const appCount = (await db.prepare('SELECT COUNT(*) AS n FROM loan_applications WHERE cpf = ? OR client_account_id = ?').get(d, accountId)).n;
+  const refundCount = (await db.prepare('SELECT COUNT(*) AS n FROM refund_requests WHERE client_cpf = ? OR client_account_id = ?').get(d, accountId)).n;
+  for (const loan of loans) await deleteLoanFully(loan.id);
+  await db.transaction(async (tx) => {
+    await tx.prepare('DELETE FROM loan_applications WHERE cpf = ? OR client_account_id = ?').run(d, accountId);
+    await tx.prepare('DELETE FROM refund_requests WHERE client_cpf = ? OR client_account_id = ?').run(d, accountId);
+    if (accountId) {
+      await tx.prepare('DELETE FROM support_chats WHERE client_account_id = ?').run(accountId);
+      await tx.prepare('DELETE FROM client_profiles WHERE client_account_id = ?').run(accountId);
+      await tx.prepare("DELETE FROM auth_sessions WHERE role = 'client' AND account_id = ?").run(accountId);
+    }
+    await tx.prepare('DELETE FROM clients WHERE cpf = ?').run(d);
+    await tx.prepare('DELETE FROM client_accounts WHERE cpf = ?').run(d);
+    await tx.prepare('DELETE FROM asaas_customer_syncs WHERE cpf = ?').run(d);
+  });
+  const details = `Cliente ${name} (CPF ${fmtCPF(d)}) excluído com todos os dados do app: ${loans.length} empréstimo(s) (${cancelledLoans} ativo(s) cancelado(s) antes, com cancelamento das cobranças Pix pendentes no Asaas), ${appCount} pedido(s), ${refundCount} pedido(s) de devolução, conversa de atendimento, perfil e conta de acesso. O cadastro no Asaas NÃO foi apagado.` +
+    (cancelWarnings.length ? ` Atenção: ${cancelWarnings.join('; ')}` : '');
+  await db.prepare('INSERT INTO admin_audit (action, admin_id, target_loan_id, amount, details, created_at) VALUES (?, ?, NULL, NULL, ?, ?)')
+    .run('delete_client', adminId, details, nowISO());
+  return { name, cpf: d, loans: loans.length, cancelledLoans, applications: appCount, refundRequests: refundCount, hadAccount: !!acc, cancelWarnings };
+}
+
+route('POST', '/api/delete-client', async (req, res) => {
+  const a = await adminFromSession(req, res); if (!a) return;
+  const b = await readBody(req);
+  if (String(b.confirmation || '').trim() !== 'EXCLUIR') {
+    return sendError(res, 400, 'Para excluir, digite EXCLUIR na confirmação.');
+  }
+  const cpf = digits(b.cpf);
+  if (!cpf) return sendError(res, 400, 'Informe o CPF do cliente.');
+  if (cpf === digits(a.admin.cpf)) {
+    return sendError(res, 400, 'Você não pode excluir a sua própria conta de administrador.');
+  }
+  const result = await deleteClientFully(cpf, a.admin.id);
+  if (!result) return sendError(res, 404, 'Cliente não encontrado.');
+  sendJSON(res, 200, { ok: true, ...result });
+});
+
 route('GET', '/api/admin-audit', async (req, res) => {
   const a = await adminFromSession(req, res); if (!a) return;
   const rows = await db.prepare(`SELECT aa.*, ad.name AS adminName FROM admin_audit aa

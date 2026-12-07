@@ -567,6 +567,115 @@ function startServer() {
   const mariaChat2 = (r.data.chats || []).find((c) => c.clientCpf === '11144477735');
   check('admin vê o pedido do chat na conversa', mariaChat2 && mariaChat2.messages.some((m) => m.text.includes('Pedido #' + chatAppId + ' criado pelo chat')), mariaChat2 && mariaChat2.messages.map((m) => m.text));
 
+  console.log('== 17. excluir cliente + limpar histórico ==');
+  // Cliente com empréstimo ativo, cobrança Pix e conversa de atendimento.
+  r = await api('/api/client-register', { method: 'POST', body: JSON.stringify({ name: 'Ana Teste', cpf: '98765432100', email: 'ana.teste@teste.com', phone: '81991000021', password: 'Teste1234' }) });
+  check('client-register Ana ok', r.status === 200 && r.data.ok && r.data.token, r.data);
+  const anaToken = r.data.token;
+  r = await api('/api/update-client-profile', { method: 'POST', body: JSON.stringify({
+    addressCep: '55700000', addressStreet: 'Rua Teste', addressNumber: '10', addressNeighborhood: 'Centro',
+    addressCity: 'Surubim', addressState: 'PE', pixKey: 'ana.teste@teste.com',
+    proof: { dataBase64: PNG_1X1, mimeType: 'image/png', fileName: 'comprovante.png' },
+    idDocument: { dataBase64: PNG_1X1, mimeType: 'image/png', fileName: 'rg.png' },
+  }) }, anaToken);
+  check('perfil da Ana salvo', r.status === 200 && r.data.ok, r.data);
+  r = await api('/api/submit-application', { method: 'POST', body: JSON.stringify({
+    fullName: 'Ana Teste', cpf: '98765432100', email: 'ana.teste@teste.com', phone: '81991000021',
+    amount: 100, installments: 5,
+    addressCep: '55700000', addressStreet: 'Rua Teste', addressNumber: '10', addressNeighborhood: 'Centro',
+    addressCity: 'Surubim', addressState: 'PE', pixKey: 'ana.teste@teste.com',
+  }) }, anaToken);
+  check('pedido da Ana ok', r.status === 200 && r.data.ok, r.data);
+  const anaAppId = r.data.id;
+  r = await api('/api/review-application', { method: 'POST', body: JSON.stringify({ id: anaAppId, approve: true, approvedAmount: 100, approvedInstallments: 5 }) }, adminToken);
+  check('aprovação da Ana cria empréstimo ativo', r.status === 200 && r.data.status === 'approved' && r.data.loanId, r.data);
+  const anaLoanId = r.data.loanId;
+  r = await api('/api/generate-charge', { method: 'POST', body: JSON.stringify({ loanId: anaLoanId, installment: 1, method: 'pix' }) }, anaToken);
+  check('cobrança Pix da Ana gerada', r.status === 200 && r.data.ok, r.data);
+  r = await api('/api/support/message', { method: 'POST', body: JSON.stringify({ message: 'quanto custa os juros da parcela?' }) }, anaToken);
+  check('conversa de atendimento da Ana criada', r.status === 200 && r.data.ok, r.data);
+
+  // Guardas da exclusão de cliente.
+  r = await api('/api/delete-client', { method: 'POST', body: JSON.stringify({ cpf: '98765432100', confirmation: 'EXCLUIR' }) });
+  check('excluir cliente sem token é 401', r.status === 401, r.data);
+  r = await api('/api/delete-client', { method: 'POST', body: JSON.stringify({ cpf: '98765432100', confirmation: 'EXCLUIR' }) }, clientToken);
+  check('cliente comum excluir é 403', r.status === 403, r.data);
+  r = await api('/api/delete-client', { method: 'POST', body: JSON.stringify({ cpf: '98765432100', confirmation: 'errado' }) }, adminToken);
+  check('excluir sem digitar EXCLUIR é recusado', r.status === 400, r.data);
+  r = await api('/api/delete-client', { method: 'POST', body: JSON.stringify({ cpf: '00000000000', confirmation: 'EXCLUIR' }) }, adminToken);
+  check('excluir cliente inexistente é 404', r.status === 404, r.data);
+
+  // O administrador não pode excluir a própria conta.
+  r = await api('/api/client-register', { method: 'POST', body: JSON.stringify({ name: 'Admin Como Cliente', cpf: '12345678909', email: 'admincliente@teste.com', phone: '81991000014', password: 'Teste1234' }) });
+  check('cadastro de cliente com CPF do admin ok', r.status === 200 && r.data.ok, r.data);
+  r = await api('/api/delete-client', { method: 'POST', body: JSON.stringify({ cpf: '12345678909', confirmation: 'EXCLUIR' }) }, adminToken);
+  check('excluir a própria conta de administrador é recusado', r.status === 400, r.data);
+
+  // Exclusão da Ana: cancela o empréstimo ativo e apaga tudo.
+  r = await api('/api/delete-client', { method: 'POST', body: JSON.stringify({ cpf: '98765432100', confirmation: 'EXCLUIR' }) }, adminToken);
+  check('excluir cliente com empréstimo ativo ok', r.status === 200 && r.data.ok && r.data.loans === 1 && r.data.cancelledLoans === 1 && r.data.applications === 1, r.data);
+  r = await api('/api/loans', { method: 'GET' }, adminToken);
+  check('empréstimo da Ana some da lista', !(r.data.loans || []).some((l) => l.id === anaLoanId), (r.data.loans || []).map((l) => l.id));
+  r = await api('/api/applications', { method: 'GET' }, adminToken);
+  check('pedido da Ana some da lista', !(r.data.applications || []).some((a) => a.id === anaAppId), (r.data.applications || []).map((a) => a.id));
+  r = await api('/api/asaas-customers', { method: 'GET' }, adminToken);
+  check('Ana some da lista de clientes', !(r.data.customers || []).some((c) => c.cpf === '98765432100'), (r.data.customers || []).map((c) => c.cpf));
+  r = await api('/api/admin/customers/98765432100/overview', { method: 'GET' }, adminToken);
+  check('ficha da Ana não existe mais (404)', r.status === 404, r.data);
+  r = await api('/api/admin/support-chats', { method: 'GET' }, adminToken);
+  check('conversa da Ana some do atendimento', !(r.data.chats || []).some((c) => c.clientCpf === '98765432100'), (r.data.chats || []).map((c) => c.clientCpf));
+  r = await api('/api/my-account', { method: 'GET' }, anaToken);
+  check('sessão da Ana morre com a exclusão', r.status === 401, r.data);
+  r = await api('/api/login', { method: 'POST', body: JSON.stringify({ email: 'ana.teste@teste.com', cpf: '98765432100', password: 'Teste1234' }) });
+  check('login da Ana não funciona mais', r.status !== 200, r.data);
+  r = await api('/api/admin-audit', { method: 'GET' }, adminToken);
+  check('auditoria registra delete_client', (r.data.audit || []).some((a) => a.action === 'delete_client'), (r.data.audit || []).map((a) => a.action));
+
+  // Cliente sem empréstimos nem pedidos.
+  r = await api('/api/client-register', { method: 'POST', body: JSON.stringify({ name: 'Bruno Teste', cpf: '12312312387', email: 'bruno@teste.com', phone: '81991000022', password: 'Teste1234' }) });
+  check('client-register Bruno ok', r.status === 200 && r.data.ok, r.data);
+  r = await api('/api/delete-client', { method: 'POST', body: JSON.stringify({ cpf: '12312312387', confirmation: 'EXCLUIR' }) }, adminToken);
+  check('excluir cliente sem empréstimos ok', r.status === 200 && r.data.ok && r.data.loans === 0 && r.data.applications === 0, r.data);
+  r = await api('/api/asaas-customers', { method: 'GET' }, adminToken);
+  check('Bruno some da lista de clientes', !(r.data.customers || []).some((c) => c.cpf === '12312312387'), (r.data.customers || []).map((c) => c.cpf));
+
+  // Limpar histórico: só os cancelados vão embora.
+  r = await api('/api/client-register', { method: 'POST', body: JSON.stringify({ name: 'Carla Teste', cpf: '45645645600', email: 'carla@teste.com', phone: '81991000013', password: 'Teste1234' }) });
+  check('client-register Carla ok', r.status === 200 && r.data.ok, r.data);
+  const carlaToken = r.data.token;
+  r = await api('/api/update-client-profile', { method: 'POST', body: JSON.stringify({
+    addressCep: '55700000', addressStreet: 'Rua Teste', addressNumber: '10', addressNeighborhood: 'Centro',
+    addressCity: 'Surubim', addressState: 'PE', pixKey: 'carla@teste.com',
+    proof: { dataBase64: PNG_1X1, mimeType: 'image/png', fileName: 'comprovante.png' },
+    idDocument: { dataBase64: PNG_1X1, mimeType: 'image/png', fileName: 'rg.png' },
+  }) }, carlaToken);
+  check('perfil da Carla salvo', r.status === 200 && r.data.ok, r.data);
+  async function carlaLoan(amount) {
+    const rr = await api('/api/submit-application', { method: 'POST', body: JSON.stringify({
+      fullName: 'Carla Teste', cpf: '45645645600', email: 'carla@teste.com', phone: '81991000013',
+      amount, installments: 5,
+      addressCep: '55700000', addressStreet: 'Rua Teste', addressNumber: '10', addressNeighborhood: 'Centro',
+      addressCity: 'Surubim', addressState: 'PE', pixKey: 'carla@teste.com',
+    }) }, carlaToken);
+    const rv = await api('/api/review-application', { method: 'POST', body: JSON.stringify({ id: rr.data.id, approve: true, approvedAmount: amount, approvedInstallments: 5 }) }, adminToken);
+    return rv.data.loanId;
+  }
+  const carlaLoan1 = await carlaLoan(60);
+  const carlaLoan2 = await carlaLoan(40);
+  check('dois empréstimos da Carla criados', !!carlaLoan1 && !!carlaLoan2, { carlaLoan1, carlaLoan2 });
+  r = await api('/api/cancel-loan', { method: 'POST', body: JSON.stringify({ loanId: carlaLoan1 }) }, adminToken);
+  check('cancelar primeiro empréstimo da Carla', r.status === 200 && r.data.status === 'cancelled', r.data);
+  r = await api('/api/delete-cancelled-loans', { method: 'POST', body: JSON.stringify({ confirmation: 'errado' }) }, adminToken);
+  check('limpar histórico sem EXCLUIR é recusado', r.status === 400, r.data);
+  r = await api('/api/loans', { method: 'GET' }, adminToken);
+  const cancelledBefore = (r.data.loans || []).filter((l) => l.status === 'cancelled').length;
+  r = await api('/api/delete-cancelled-loans', { method: 'POST', body: JSON.stringify({ confirmation: 'EXCLUIR' }) }, adminToken);
+  check('limpar histórico apaga todos os cancelados', r.status === 200 && r.data.ok && r.data.deleted === cancelledBefore && cancelledBefore >= 1, { deleted: r.data.deleted, cancelledBefore });
+  r = await api('/api/loans', { method: 'GET' }, adminToken);
+  check('empréstimo cancelado da Carla sumiu', !(r.data.loans || []).some((l) => l.id === carlaLoan1), (r.data.loans || []).map((l) => l.id));
+  check('empréstimo ativo da Carla continua', (r.data.loans || []).some((l) => l.id === carlaLoan2 && l.status === 'active'), (r.data.loans || []).map((l) => l.id + ':' + l.status));
+  check('empréstimos pagos continuam', (r.data.loans || []).some((l) => l.id === loanId && l.status === 'paid'), (r.data.loans || []).map((l) => l.id + ':' + l.status));
+
   // Frontend: os fluxos novos existem na tela.
   const html2 = fs.readFileSync(require('node:path').join(__dirname, 'public/index.html'), 'utf8');
   check('frontend tem ação de cancelar no chat', html2.includes('/api/support/cancel-loan'), null);
@@ -577,6 +686,8 @@ function startServer() {
   check('frontend tem seção de devoluções no atendimento do admin', html2.includes('/api/admin/refund-requests'), null);
   check('frontend mostra devoluções na aba Acompanhar', html2.includes('track-refunds-list'), null);
   check('frontend mostra parcela estornada', html2.includes('Estornada'), null);
+  check('frontend tem exclusão de cliente', html2.includes('/api/delete-client') && html2.includes('Excluir cliente'), null);
+  check('frontend tem limpar histórico de cancelados', html2.includes('Limpar histórico') && html2.includes('/api/delete-cancelled-loans'), null);
 
   server.kill('SIGTERM');
 })().catch((e) => { console.error('ERRO NO TESTE:', e); process.exit(1); });

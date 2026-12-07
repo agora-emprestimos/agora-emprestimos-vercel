@@ -1,0 +1,4 @@
+User-agent: *
+Allow: /
+
+Sitemap: https://agora-emprestimos-vercel.vercel.app/sitemap.xml

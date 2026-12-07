@@ -31,6 +31,10 @@ h1,h2,h3{margin:0 0 8px}
 .btn.danger{background:var(--red)}
 .btn.sm{padding:7px 10px;font-size:13px}
 .card{background:var(--card);border:1px solid var(--border);border-radius:12px;padding:16px;margin:12px 0}
+.info-card{border-left:4px solid var(--green);background:#f2faf5}
+.info-card h3{color:var(--green-d)}
+.info-card p{margin:0;font-size:15px;line-height:1.6;color:#3d4f45}
+.info-card p strong{color:var(--green-d)}
 .row{display:flex;gap:10px;flex-wrap:wrap;align-items:center}
 .grid2{display:grid;grid-template-columns:1fr 1fr;gap:12px}
 @media(max-width:640px){.grid2{grid-template-columns:1fr}}
@@ -69,8 +73,6 @@ code.pix{background:#f1f5f2;border:1px solid var(--border);border-radius:8px;pad
 .auth-hero svg{filter:drop-shadow(0 8px 18px rgba(11,122,62,.25))}
 .auth-hero-name{margin-top:12px;font-size:34px;font-weight:800;letter-spacing:-.02em;color:var(--green-d);line-height:1.05}
 .auth-hero-name span{display:block;font-size:14px;font-weight:700;letter-spacing:6px;color:var(--green);margin-top:2px}
-.auth-hero-sub{max-width:620px;margin:14px auto 0;font-size:15px;line-height:1.6;color:#3d4f45}
-.auth-hero-sub strong{color:var(--green-d)}
 .auth-grid{display:grid;grid-template-columns:1fr;gap:20px;max-width:980px;margin:0 auto}
 @media(min-width:860px){.auth-grid{grid-template-columns:1.05fr .95fr;align-items:start}}
 .auth-single{max-width:520px;margin:0 auto}
@@ -261,7 +263,6 @@ function renderAuth(app) {
     <div class="auth-hero">
       <svg width="64" height="64" viewBox="0 0 96 96" aria-label="Agora Empréstimos"><rect x="4" y="4" width="88" height="88" rx="22" fill="#fff"/><text x="48" y="64" font-size="52" font-weight="800" text-anchor="middle" fill="#0b7a3e" font-family="Arial,sans-serif">A</text><circle cx="72" cy="26" r="7" fill="#f2b705"/></svg>
       <div class="auth-hero-name">Agora<span>EMPRÉSTIMOS</span></div>
-      <p class="small auth-hero-sub">Empréstimos de <strong>R$ 10 a R$ 500, sob análise de crédito</strong>. Parcelas diárias, juros de 7% sobre o valor total em cada parcela. Exemplo: R$ 100,00 em 5x = R$ 27,00 por parcela, total R$ 135,00.</p>
     </div>
     <div class="auth-grid">
   <div class="card">
@@ -429,6 +430,10 @@ async function readProofFile(input) {
 function renderClientRequest(body) {
   const p = myData.profile || {};
   body.innerHTML = `
+  <div class="card info-card">
+    <h3>Sobre o empréstimo</h3>
+    <p>Empréstimos de <strong>R$ 10 a R$ 500, sob análise de crédito</strong>. Parcelas diárias, juros de 7% sobre o valor total em cada parcela. Exemplo: R$ 100,00 em 5x = R$ 27,00 por parcela, total R$ 135,00.</p>
+  </div>
   <div class="card">
     <h2>Solicitar empréstimo</h2>
     <p class="small">De R$ 10,00 a R$ 500,00, sob análise de crédito. ${myData.limit && myData.limit.amount ? `Seu limite aprovado é ${BRL(myData.limit.amount)}.` : ''}</p>
@@ -843,6 +848,10 @@ function renderAdminHoje(body) {
     <div class="card"><div class="small">Total em aberto</div><div class="v">${BRL(s.open || 0)}</div></div>
     <div class="card"><div class="small">Em atraso</div><div class="v">${BRL(s.overdue || 0)}</div></div>
   </div>
+  <div class="card info-card">
+    <h3>Sobre o empréstimo</h3>
+    <p>Empréstimos de <strong>R$ 10 a R$ 500, sob análise de crédito</strong>. Parcelas diárias, juros de 7% sobre o valor total em cada parcela. Exemplo: R$ 100,00 em 5x = R$ 27,00 por parcela, total R$ 135,00.</p>
+  </div>
   ${s.unseenPending ? `<div class="card" style="border:2px solid #b26a00;background:#fff8e1"><strong>⚠ ${s.unseenPending} pedido(s) novo(s) não visto(s)${s.unseenChatOrders ? ` — ${s.unseenChatOrders} feito(s) pelo chat` : ''}.</strong> <button class="btn sm" id="go-pedidos">Ver Pedidos</button></div>` : ''}
   ${s.pendingRefunds ? `<div class="card" style="border:2px solid #b26a00;background:#fff8e1"><strong>⚠ ${s.pendingRefunds} pedido(s) de devolução aguardando análise.</strong> <button class="btn sm" id="go-refunds">Ver devoluções</button></div>` : ''}
   ${s.pending && !s.unseenPending ? `<div class="card"><strong>${s.pending} pedido(s) aguardando análise.</strong> <button class="btn sm" id="go-pedidos">Ver Pedidos</button></div>` : ''}
@@ -994,7 +1003,7 @@ async function renderAdminLoans(body) {
   const audit = await api('/api/admin-audit').catch(() => ({ audit: [] }));
   body.innerHTML = `
   <div class="card"><h2>Empréstimos</h2>
-  <div class="row" style="margin-bottom:10px"><button class="btn sm" id="btn-new-loan">Criar empréstimo (operador)</button><button class="btn danger sm" id="btn-del-cancelled">Excluir todos os empréstimos cancelados</button></div>
+  <div class="row" style="margin-bottom:10px"><button class="btn sm" id="btn-new-loan">Criar empréstimo (operador)</button><button class="btn danger sm" id="btn-del-cancelled">Limpar histórico</button></div>
   <div id="loan-extra"></div>
   ${r.loans.length === 0 ? '<p class="small">Nenhum empréstimo ainda.</p>' : r.loans.map((l) => `
     <div class="card">
@@ -1009,7 +1018,7 @@ async function renderAdminLoans(body) {
     </div>`).join('')}
   </div>
   <div class="card"><h3>Histórico de cancelamentos e exclusões</h3>
-  ${(audit.audit || []).length === 0 ? '<p class="small">Nenhum cancelamento ou exclusão registrado.</p>' : audit.audit.map((x) => `<p class="small">${new Date(x.created_at).toLocaleString('pt-BR')} · ${esc(x.adminName || 'Cliente')} · ${{ cancel_loan: 'Cancelou', delete_loan: 'Excluiu', approval_awaiting_acceptance: 'Aprovou aguardando aceite do cliente', client_acceptance: 'Cliente aceitou o valor', client_declined_counteroffer: 'Cliente recusou a contraproposta', refund_requested: 'Cliente pediu devolução', refund_approved: 'Aprovou e estornou', refund_failed: 'Estorno falhou', refund_rejected: 'Recusou devolução' }[x.action] || x.action} ${x.target_loan_id ? 'o empréstimo #' + x.target_loan_id : ''} (${BRL(x.amount || 0)})${x.details ? ' · ' + esc(x.details) : ''}</p>`).join('')}
+  ${(audit.audit || []).length === 0 ? '<p class="small">Nenhum cancelamento ou exclusão registrado.</p>' : audit.audit.map((x) => `<p class="small">${new Date(x.created_at).toLocaleString('pt-BR')} · ${esc(x.adminName || 'Cliente')} · ${{ cancel_loan: 'Cancelou', delete_loan: 'Excluiu', delete_client: 'Excluiu cliente', approval_awaiting_acceptance: 'Aprovou aguardando aceite do cliente', client_acceptance: 'Cliente aceitou o valor', client_declined_counteroffer: 'Cliente recusou a contraproposta', refund_requested: 'Cliente pediu devolução', refund_approved: 'Aprovou e estornou', refund_failed: 'Estorno falhou', refund_rejected: 'Recusou devolução' }[x.action] || x.action} ${x.target_loan_id ? 'o empréstimo #' + x.target_loan_id : ''} (${BRL(x.amount || 0)})${x.details ? ' · ' + esc(x.details) : ''}</p>`).join('')}
   </div>`;
   $$('[data-loan]', body).forEach((b) => b.onclick = () => openLoanDetail(Number(b.dataset.loan)));
   $$('[data-cancel-loan]', body).forEach((b) => b.onclick = async () => {
@@ -1125,6 +1134,34 @@ function openDeleteLoanModal(loanId) {
         closeModal(); showOk('Empréstimo excluído com todos os dados.'); renderAdmin($('#app'));
       }
     } catch (err) { $('#del-msg').innerHTML = `<div class="err">${esc(err.message)}</div>`; }
+  };
+}
+
+async function openDeleteClientModal(cpf) {
+  let ov = null;
+  try { ov = await api('/api/admin/customers/' + encodeURIComponent(cpf) + '/overview'); } catch {}
+  const name = ov && ov.profile ? ov.profile.name : fmtCPF(cpf);
+  const loans = ov ? ov.loans : [];
+  const active = loans.filter((l) => l.status === 'active').length;
+  const apps = ov ? ov.applications.length : 0;
+  openModal(`
+  <h2>Excluir cliente — ${esc(name)}</h2>
+  <p><strong>Atenção: esta ação é permanente e não pode ser desfeita.</strong></p>
+  <p class="small">Serão apagados do app: perfil e conta de acesso, ${apps} pedido(s), ${loans.length} empréstimo(s)${active ? ` (${active} ativo(s) — serão cancelados antes, e as cobranças Pix pendentes no Asaas serão canceladas)` : ''}, parcelas, cobranças, pagamentos, envios, lançamentos de caixa, conversas de atendimento, pedidos de devolução e o registro de sincronização.</p>
+  <p class="small"><strong>O cadastro do cliente NÃO é apagado no Asaas</strong> — o registro financeiro fica lá. Só as cobranças Pix pendentes são canceladas.</p>
+  <label>Digite <strong>EXCLUIR</strong> para confirmar</label>
+  <input id="del-client-confirm" placeholder="EXCLUIR">
+  <div id="del-client-msg"></div>
+  <div class="row" style="margin-top:12px">
+    <button class="btn danger" id="btn-confirm-del-client">Excluir cliente definitivamente</button>
+    <button class="btn ghost" onclick="document.querySelector('#modal').classList.remove('open')">Voltar</button>
+  </div>`);
+  $('#btn-confirm-del-client').onclick = async () => {
+    const conf = $('#del-client-confirm').value.trim();
+    try {
+      const r = await api('/api/delete-client', { method: 'POST', body: JSON.stringify({ cpf, confirmation: conf }) });
+      closeModal(); showOk(`Cliente ${name} excluído com todos os dados (${r.loans || 0} empréstimo(s) apagado(s)).`); renderAdmin($('#app'));
+    } catch (err) { $('#del-client-msg').innerHTML = `<div class="err">${esc(err.message)}</div>`; }
   };
 }
 
@@ -1341,7 +1378,7 @@ async function openCustomerOverview(cpf) {
     </select>
     <button class="btn sm" id="btn-ov-limit">Salvar limite</button>
   </div>
-  <div class="row" style="margin-top:12px"><button class="btn ghost" onclick="document.querySelector('#modal').classList.remove('open')">Fechar</button></div>
+  <div class="row" style="margin-top:12px"><button class="btn danger sm" id="btn-ov-del-client">Excluir cliente</button><button class="btn ghost" onclick="document.querySelector('#modal').classList.remove('open')">Fechar</button></div>
   `, true);
   // Documentos carregados com o token (viewDocument): window.open() com a
   // URL crua da API não envia o Authorization e voltava 401.
@@ -1368,6 +1405,8 @@ async function openCustomerOverview(cpf) {
       openCustomerOverview(ov.cpf);
     } catch (err) { if (m) m.innerHTML = `<div class="err">${esc(err.message)}</div>`; }
   };
+  const bdc = $('#btn-ov-del-client');
+  if (bdc) bdc.onclick = () => { closeModal(); openDeleteClientModal(ov.cpf); };
 }
 
 async function renderAdminAsaas(body) {
@@ -1418,7 +1457,7 @@ async function renderAdminAsaas(body) {
       </div>
       <p class="small">Asaas: <span class="badge ${c.status === 'synced' ? 'synced' : c.status === 'failed' ? 'failed' : 'pending'}">${c.status === 'synced' ? 'Sincronizado' : c.status === 'failed' ? 'Falhou' : 'Pendente'}</span> ${c.asaasCustomerId ? '· ' + esc(c.asaasCustomerId) : ''} ${c.errorMessage && c.status !== 'synced' ? '· ' + esc(c.errorMessage) : ''}</p>
       <p class="small">${delinq ? `${d.overdueCount} parcela(s) em atraso no app · ${BRL(d.overdueTotal)}${d.asaasOverdueCount ? ` · + ${d.asaasOverdueCount} cobrança(s) em atraso no Asaas (${BRL(d.asaasOverdueTotal)})` : ''}${d.oldestOverdueDate ? ' · mais antiga: ' + d.oldestOverdueDate.split('-').reverse().join('/') : ''}` : 'Sem parcelas em atraso.'}</p>
-      <div class="row"><button class="btn sm" data-overview-cpf="${c.cpf}">Ver cadastro completo</button><button class="btn ghost sm" data-sync-cust="${c.cpf}">Sincronizar</button></div>
+      <div class="row"><button class="btn sm" data-overview-cpf="${c.cpf}">Ver cadastro completo</button><button class="btn ghost sm" data-sync-cust="${c.cpf}">Sincronizar</button><button class="btn danger sm" data-del-client="${c.cpf}">Excluir cliente</button></div>
     </div>`;
     }).join('')}
   </div>`;
@@ -1456,6 +1495,7 @@ async function renderAdminAsaas(body) {
     catch (err) { showErr(err.message); }
   });
   $$('[data-overview-cpf]').forEach((b) => b.onclick = () => openCustomerOverview(b.dataset.overviewCpf));
+  $$('[data-del-client]').forEach((b) => b.onclick = () => openDeleteClientModal(b.dataset.delClient));
   const bcf = $('#btn-clear-asaas-filter');
   if (bcf) bcf.onclick = () => { state.asaasCustomerCpf = ''; renderAdmin($('#app')); };
   // Chegou da análise de um pedido: abre direto o cadastro completo do cliente.

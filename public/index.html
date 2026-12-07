@@ -63,6 +63,37 @@ code.pix{background:#f1f5f2;border:1px solid var(--border);border-radius:8px;pad
 #splash .bar i{display:block;height:100%;width:40%;background:var(--gold);border-radius:99px;animation:load 1.2s infinite ease-in-out}
 @keyframes load{0%{margin-left:0}50%{margin-left:60%}100%{margin-left:0}}
 .proof-viewer{width:100%;border:1px solid var(--border);border-radius:8px;min-height:300px}
+/* ---------- tela pública (login / cadastro / simulador) ---------- */
+.auth{margin:-16px -16px 0;padding:36px 16px 56px;background:linear-gradient(180deg,#dcefe2 0%,#eef6f0 34%,var(--bg) 68%);min-height:calc(100vh - 32px)}
+.auth-hero{max-width:980px;margin:0 auto 26px;text-align:center}
+.auth-hero svg{filter:drop-shadow(0 8px 18px rgba(11,122,62,.25))}
+.auth-hero-name{margin-top:12px;font-size:34px;font-weight:800;letter-spacing:-.02em;color:var(--green-d);line-height:1.05}
+.auth-hero-name span{display:block;font-size:14px;font-weight:700;letter-spacing:6px;color:var(--green);margin-top:2px}
+.auth-hero-sub{max-width:620px;margin:14px auto 0;font-size:15px;line-height:1.6;color:#3d4f45}
+.auth-hero-sub strong{color:var(--green-d)}
+.auth-grid{display:grid;grid-template-columns:1fr;gap:20px;max-width:980px;margin:0 auto}
+@media(min-width:860px){.auth-grid{grid-template-columns:1.05fr .95fr;align-items:start}}
+.auth-single{max-width:520px;margin:0 auto}
+.auth .card{margin:0;border:1px solid #e2ebe5;border-radius:20px;box-shadow:0 12px 32px rgba(18,64,40,.09);padding:28px}
+.auth h1{font-size:23px;letter-spacing:-.02em;color:var(--green-d)}
+.auth h3{font-size:18px;letter-spacing:-.01em;color:var(--green-d)}
+.auth label{display:block;font-size:13px;font-weight:700;color:#33473b;margin:16px 0 6px}
+.auth input,.auth select,.auth textarea{padding:13px 14px;border:1.5px solid var(--border);border-radius:12px;font-size:16px;transition:border-color .15s,box-shadow .15s}
+.auth input:focus,.auth select:focus,.auth textarea:focus{outline:none;border-color:var(--green);box-shadow:0 0 0 4px rgba(11,122,62,.15)}
+.auth .btn{background:linear-gradient(135deg,#0d8a46,#075c2e);border-radius:12px;padding:13px 18px;box-shadow:0 8px 18px rgba(11,122,62,.25);transition:transform .15s,box-shadow .15s}
+.auth .btn:hover{background:linear-gradient(135deg,#0d8a46,#075c2e);transform:translateY(-1px);box-shadow:0 12px 24px rgba(11,122,62,.3)}
+.auth .btn:active{transform:translateY(0)}
+.auth .btn.ghost{background:#fff;border:1.5px solid #cfe3d6;color:var(--green);border-radius:999px;box-shadow:none}
+.auth .btn.ghost:hover{border-color:var(--green);transform:none;box-shadow:none}
+.auth .btn.sm{padding:8px 14px}
+.auth .err,.auth .ok{border-radius:12px}
+.auth-sim{background:linear-gradient(160deg,#0d8a46 0%,#075c2e 100%);border:0;color:#fff}
+.auth-sim h3{color:#fff}
+.auth-sim label{color:#cdeeda}
+.auth-sim input{background:#fff}
+.auth-sim #sim-out{font-size:22px;color:var(--gold);margin:16px 0 4px;line-height:1.3}
+.auth-sim::before{content:"";display:block;height:6px;width:56px;border-radius:99px;background:var(--gold);margin-bottom:14px}
+@media(max-width:640px){.auth{padding:28px 12px 44px}.auth .card{padding:22px 18px}.auth-hero-name{font-size:28px}}
 .hidden{display:none!important}
 </style>
 </head>
@@ -195,7 +226,13 @@ function render() {
 function renderAuth(app) {
   if (state.hasAdmin === false) {
     app.innerHTML = `
-    <div class="card" style="max-width:520px;margin:20px auto">
+    <div class="auth">
+      <div class="auth-hero">
+        <svg width="64" height="64" viewBox="0 0 96 96" aria-label="Agora Empréstimos"><rect x="4" y="4" width="88" height="88" rx="22" fill="#fff"/><text x="48" y="64" font-size="52" font-weight="800" text-anchor="middle" fill="#0b7a3e" font-family="Arial,sans-serif">A</text><circle cx="72" cy="26" r="7" fill="#f2b705"/></svg>
+        <div class="auth-hero-name">Agora<span>EMPRÉSTIMOS</span></div>
+      </div>
+      <div class="auth-single">
+    <div class="card">
       <h1>Primeiro acesso — criar o administrador</h1>
       <p class="small">Este é o primeiro acesso. Cadastre o administrador do Agora Empréstimos. Guarde bem a senha: só ela autoriza a conexão com o Asaas e a troca de configurações.</p>
       <div id="msg"></div>
@@ -206,6 +243,8 @@ function renderAuth(app) {
         <label>Criar senha (mín. 6 caracteres)</label><input name="password" type="password" required minlength="6">
         <div style="margin-top:14px"><button class="btn" type="submit">Criar administrador e entrar</button></div>
       </form>
+    </div>
+      </div>
     </div>`;
     $('#f-setup').addEventListener('submit', async (e) => {
       e.preventDefault();
@@ -218,9 +257,15 @@ function renderAuth(app) {
     return;
   }
   app.innerHTML = `
-  <div class="card" style="max-width:520px;margin:20px auto">
+  <div class="auth">
+    <div class="auth-hero">
+      <svg width="64" height="64" viewBox="0 0 96 96" aria-label="Agora Empréstimos"><rect x="4" y="4" width="88" height="88" rx="22" fill="#fff"/><text x="48" y="64" font-size="52" font-weight="800" text-anchor="middle" fill="#0b7a3e" font-family="Arial,sans-serif">A</text><circle cx="72" cy="26" r="7" fill="#f2b705"/></svg>
+      <div class="auth-hero-name">Agora<span>EMPRÉSTIMOS</span></div>
+      <p class="small auth-hero-sub">Empréstimos de <strong>R$ 10 a R$ 500, sob análise de crédito</strong>. Parcelas diárias, juros de 7% sobre o valor total em cada parcela. Exemplo: R$ 100,00 em 5x = R$ 27,00 por parcela, total R$ 135,00.</p>
+    </div>
+    <div class="auth-grid">
+  <div class="card">
     <h1>Entrar no Agora Empréstimos</h1>
-    <p class="small">Empréstimos de <strong>R$ 10 a R$ 500, sob análise de crédito</strong>. Parcelas diárias, juros de 7% sobre o valor total em cada parcela. Exemplo: R$ 100,00 em 5x = R$ 27,00 por parcela, total R$ 135,00.</p>
     <div id="msg"></div>
     <form id="f-login">
       <label>E-mail</label><input name="email" type="email" required>
@@ -235,13 +280,15 @@ function renderAuth(app) {
     </div>
     <div id="auth-extra"></div>
   </div>
-  <div class="card" style="max-width:520px;margin:0 auto">
+  <div class="card auth-sim">
     <h3>Simular empréstimo</h3>
     <label>Valor (R$ 10 a R$ 500)</label>
     <input id="sim-amount" type="number" min="10" max="500" value="100">
     <label>Nº de parcelas diárias (5 a 60)</label>
     <input id="sim-inst" type="number" min="5" max="60" value="5">
     <p id="sim-out" style="font-weight:700"></p>
+  </div>
+    </div>
   </div>`;
   const sim = () => {
     const a = Math.min(500, Math.max(10, Number($('#sim-amount').value) || 0));

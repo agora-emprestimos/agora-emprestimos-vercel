@@ -323,6 +323,34 @@ async function initDb() {
   // de atendimento) e se o administrador já abriu o pedido.
   try { await db.exec("ALTER TABLE loan_applications ADD COLUMN source TEXT DEFAULT 'form'"); } catch {}
   try { await db.exec('ALTER TABLE loan_applications ADD COLUMN seen_by_admin INTEGER DEFAULT 0'); } catch {}
+  // Consulta de crédito (Serasa via Asaas): cada consulta ao Serasa é um
+  // relatório em PDF do Asaas (POST /v3/creditBureauReport). O JSON da API
+  // só traz id, data, CPF e o link de download — a lista de dívidas e o
+  // score ficam DENTRO do PDF. Por isso a tabela guarda a consulta (data,
+  // relatório, link) e o resultado registrado pelo administrador depois de
+  // ler o PDF: negativado (NULL = ainda não registrado, 0 = sem dívidas,
+  // 1 = negativado), nº de dívidas e valor total. status: 'consultado' |
+  // 'erro' (a tentativa que falhou também fica registrada, com o motivo).
+  await db.exec(`
+  CREATE TABLE IF NOT EXISTS credit_checks (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    cpf TEXT NOT NULL,
+    asaas_customer_id TEXT,
+    report_id TEXT,
+    status TEXT NOT NULL DEFAULT 'consultado',
+    negativado INTEGER,
+    debts_count INTEGER,
+    total_amount REAL,
+    score INTEGER,
+    details TEXT,
+    error_message TEXT,
+    checked_at TEXT NOT NULL,
+    checked_by_admin_id INTEGER,
+    result_recorded_at TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  );
+  `);
   await seedSupportAnswers();
   await migrateSupportAnswers();
 }
@@ -593,21 +621,34 @@ function asaasBase(env) {
   if (process.env.ASAAS_BASE_URL) return process.env.ASAAS_BASE_URL.replace(/\/$/, '');
   return env === 'production' ? 'https://api.asaas.com/v3' : 'https://api-sandbox.asaas.com/v3';
 }
-async function asaasRequest(settings, method, endpoint, body) {
+async function asaasRequest(settings, method, endpoint, body, timeoutMs) {
   const url = asaasBase(settings.environment) + endpoint;
   const headers = { 'access_token': settings.api_key, 'Content-Type': 'application/json' };
   const init = { method, headers };
   if (body !== undefined) init.body = JSON.stringify(body);
-  const res = await fetch(url, init);
-  const text = await res.text();
-  let data = null;
-  try { data = JSON.parse(text); } catch { /* resposta não-JSON */ }
-  if (!res.ok) {
-    const msg = (data && (data.errors && data.errors[0] && (data.errors[0].description || data.errors[0].code))) ||
-      (data && data.message) || `Asaas respondeu ${res.status}`;
-    throw new Error(String(msg));
+  // A consulta Serasa pede timeout de ao menos 30 segundos; sem ele, uma
+  // resposta lenta do Asaas deixaria a função serverless pendurada.
+  let timer = null;
+  if (timeoutMs) {
+    const ctrl = new AbortController();
+    init.signal = ctrl.signal;
+    timer = setTimeout(() => ctrl.abort(), timeoutMs);
   }
-  return data;
+  try {
+    const res = await fetch(url, init);
+    const text = await res.text();
+    let data = null;
+    try { data = JSON.parse(text); } catch { /* resposta não-JSON */ }
+    if (!res.ok) {
+      const msg = (data && (data.errors && data.errors[0] && (data.errors[0].description || data.errors[0].code))) ||
+        (data && data.message) || `Asaas respondeu ${res.status}`;
+      throw new Error(String(msg));
+    }
+    return data;
+  } catch (e) {
+    if (e && e.name === 'AbortError') throw new Error('O Asaas demorou demais para responder (tempo esgotado).');
+    throw e;
+  } finally { if (timer) clearTimeout(timer); }
 }
 async function upsertAsaasSync(cpf, status, asaasId, error) {
   const now = nowISO();
@@ -697,6 +738,49 @@ async function attemptDisbursement(loan, app) {
       'asaas', null, null, 'failed', `O Asaas recusou a operação: ${e.message}`, nowISO());
     return { ok: false, error: e.message };
   }
+}
+
+// ------------------------------------------------- consulta de crédito (Serasa via Asaas)
+// O Asaas oferece a Consulta Serasa pela API: POST /v3/creditBureauReport
+// com `customer` (cliente já cadastrado no Asaas) ou `cpfCnpj`. A resposta
+// é um RELATÓRIO EM PDF — o JSON da API só traz id, data, CPF e o link de
+// download; a lista de dívidas e o score ficam DENTRO do PDF. Por isso o
+// aplicativo guarda a consulta (data, relatório, link do PDF) e o
+// administrador registra o resultado (negativado ou sem dívidas, nº de
+// dívidas e valor total) depois de ler o relatório. A consulta NÃO bloqueia
+// o pedido sozinha: só informa o administrador, que decide.
+// Cada consulta custa R$ 16,99 (preço padrão do Asaas) e a conta precisa
+// estar habilitada para "Consultas Serasa" via API (liberação pelo gerente
+// de contas Asaas). A consulta usa a mesma chave de API do Asaas já
+// configurada na aba Asaas — não precisa de outra credencial.
+async function latestCreditCheck(cpf) {
+  return await db.prepare('SELECT * FROM credit_checks WHERE cpf = ? ORDER BY id DESC LIMIT 1').get(digits(cpf));
+}
+function creditCheckPublic(row) {
+  if (!row) return null;
+  let details = null;
+  try { details = row.details ? JSON.parse(row.details) : null; } catch { details = null; }
+  return {
+    id: row.id, cpf: row.cpf, asaasCustomerId: row.asaas_customer_id || null,
+    reportId: row.report_id || null, status: row.status,
+    negativado: row.negativado === null || row.negativado === undefined ? null : !!row.negativado,
+    debtsCount: row.debts_count === null || row.debts_count === undefined ? null : row.debts_count,
+    totalAmount: row.total_amount === null || row.total_amount === undefined ? null : row.total_amount,
+    score: row.score === null || row.score === undefined ? null : row.score,
+    downloadUrl: details ? details.downloadUrl || null : null,
+    reportDate: details ? details.dateCreated || null : null,
+    checkedAt: row.checked_at, resultRecordedAt: row.result_recorded_at || null,
+    errorMessage: row.error_message || null,
+    provider: 'asaas-serasa',
+  };
+}
+async function runSerasaCreditCheck(settings, cpf) {
+  const d = digits(cpf);
+  const sync = await db.prepare('SELECT * FROM asaas_customer_syncs WHERE cpf = ?').get(d);
+  const body = sync && sync.asaas_customer_id ? { customer: sync.asaas_customer_id } : { cpfCnpj: d };
+  // O Asaas pede timeout de ao menos 30 segundos para esta operação.
+  const rep = await asaasRequest(settings, 'POST', '/creditBureauReport', body, 45000);
+  return { report: rep, asaasCustomerId: sync ? sync.asaas_customer_id : null };
 }
 
 // ------------------------------------------------------------- loan helpers
@@ -855,6 +939,9 @@ async function buildCustomerOverview(cpfRaw) {
       updatedAt: sync ? sync.updated_at : null,
     },
     delinquency,
+    // Última consulta de crédito (Serasa via Asaas) deste CPF — null quando
+    // nunca foi consultado. O selo da ficha usa este campo.
+    creditCheck: creditCheckPublic(await latestCreditCheck(cpf)),
     applications,
     loans,
     totals: {
@@ -2312,6 +2399,7 @@ async function deleteClientFully(cpf, adminId) {
     }
     await tx.prepare('DELETE FROM clients WHERE cpf = ?').run(d);
     await tx.prepare('DELETE FROM client_accounts WHERE cpf = ?').run(d);
+    await tx.prepare('DELETE FROM credit_checks WHERE cpf = ?').run(d);
     await tx.prepare('DELETE FROM asaas_customer_syncs WHERE cpf = ?').run(d);
   });
   const details = `Cliente ${name} (CPF ${fmtCPF(d)}) excluído com todos os dados do app: ${loans.length} empréstimo(s) (${cancelledLoans} ativo(s) cancelado(s) antes, com cancelamento das cobranças Pix pendentes no Asaas), ${appCount} pedido(s), ${refundCount} pedido(s) de devolução, conversa de atendimento, perfil e conta de acesso. O cadastro no Asaas NÃO foi apagado.` +
@@ -2697,6 +2785,84 @@ route('POST', '/api/sync-all-asaas-customers', async (req, res) => {
   const a = await adminFromSession(req, res); if (!a) return;
   const r = await syncAllCustomers();
   sendJSON(res, 200, { ok: true, ...r });
+});
+
+// ------------------------------------------- consulta de crédito (Serasa via Asaas)
+// POST /api/admin/credit-check {cpf} — faz a consulta no Serasa pelo Asaas
+// e guarda o relatório. GET /api/admin/credit-check/:cpf — última consulta
+// do CPF. POST /api/admin/credit-check/:id/result — o administrador registra
+// o resultado depois de ler o PDF (negativado ou sem dívidas, nº de dívidas
+// e valor total). GET /api/admin/credit-check/:id/download — baixa o PDF do
+// relatório pelo Asaas (o PDF só fica disponível no dia da consulta).
+route('POST', '/api/admin/credit-check', async (req, res) => {
+  const a = await adminFromSession(req, res); if (!a) return;
+  const b = await readBody(req);
+  const cpf = digits(b.cpf);
+  if (cpf.length !== 11) return sendError(res, 400, 'Informe um CPF válido com 11 dígitos.');
+  const settings = await getAsaasSettings();
+  if (!settings || !settings.api_key) return sendError(res, 400, 'Asaas não conectado. Cole a chave de API do Asaas na aba Asaas para consultar o Serasa.');
+  const now = nowISO();
+  try {
+    const { report, asaasCustomerId } = await runSerasaCreditCheck(settings, cpf);
+    const details = JSON.stringify({ reportId: report.id || null, downloadUrl: report.downloadUrl || null, dateCreated: report.dateCreated || null });
+    const ins = await db.prepare(`INSERT INTO credit_checks (cpf, asaas_customer_id, report_id, status, details, checked_at, checked_by_admin_id, created_at, updated_at)
+      VALUES (?, ?, ?, 'consultado', ?, ?, ?, ?, ?)`)
+      .run(cpf, asaasCustomerId, report.id || null, details, now, a.admin.id, now, now);
+    await db.prepare('INSERT INTO admin_audit (action, admin_id, target_loan_id, amount, details, created_at) VALUES (?, ?, NULL, NULL, ?, ?)')
+      .run('credit_check', a.admin.id, `Consulta Serasa do CPF ${fmtCPF(cpf)} — relatório ${report.id || 'sem id'} em ${now}.`, now);
+    const row = await db.prepare('SELECT * FROM credit_checks WHERE id = ?').get(Number(ins.lastInsertRowid));
+    sendJSON(res, 200, { ok: true, check: creditCheckPublic(row) });
+  } catch (e) {
+    await db.prepare(`INSERT INTO credit_checks (cpf, status, error_message, checked_at, checked_by_admin_id, created_at, updated_at)
+      VALUES (?, 'erro', ?, ?, ?, ?, ?)`)
+      .run(cpf, e.message, now, a.admin.id, now, now);
+    sendError(res, 400, `A consulta ao Serasa falhou: ${e.message} Se a conta ainda não tem a função "Consultas Serasa" liberada, solicite a liberação ao gerente de contas Asaas.`);
+  }
+});
+
+route('GET', '/api/admin/credit-check/:cpf', async (req, res, params) => {
+  const a = await adminFromSession(req, res); if (!a) return;
+  const settings = await getAsaasSettings();
+  const row = await latestCreditCheck(params.cpf);
+  sendJSON(res, 200, { ok: true, check: creditCheckPublic(row), asaasConnected: !!(settings && settings.api_key) });
+});
+
+route('POST', '/api/admin/credit-check/:id/result', async (req, res, params) => {
+  const a = await adminFromSession(req, res); if (!a) return;
+  const row = await db.prepare('SELECT * FROM credit_checks WHERE id = ?').get(Number(params.id));
+  if (!row) return sendError(res, 404, 'Consulta não encontrada.');
+  const b = await readBody(req);
+  if (typeof b.negativado !== 'boolean') return sendError(res, 400, 'Informe se o cliente está negativado (sim ou não).');
+  let debtsCount = b.debtsCount === null || b.debtsCount === undefined || b.debtsCount === '' ? 0 : Math.floor(Number(b.debtsCount));
+  let totalAmount = b.totalAmount === null || b.totalAmount === undefined || b.totalAmount === '' ? 0 : Number(b.totalAmount);
+  if (!Number.isFinite(debtsCount) || debtsCount < 0) return sendError(res, 400, 'Informe o número de dívidas (0 ou mais).');
+  if (!Number.isFinite(totalAmount) || totalAmount < 0) return sendError(res, 400, 'Informe o valor total das dívidas (0 ou mais).');
+  if (!b.negativado) { debtsCount = 0; totalAmount = 0; }
+  const now = nowISO();
+  await db.prepare('UPDATE credit_checks SET negativado = ?, debts_count = ?, total_amount = ?, result_recorded_at = ?, updated_at = ? WHERE id = ?')
+    .run(b.negativado ? 1 : 0, debtsCount, round2(totalAmount), now, now, row.id);
+  await db.prepare('INSERT INTO admin_audit (action, admin_id, target_loan_id, amount, details, created_at) VALUES (?, ?, NULL, NULL, ?, ?)')
+    .run('credit_check_result', a.admin.id, `Resultado da consulta Serasa do CPF ${fmtCPF(row.cpf)}: ${b.negativado ? `negativado, ${debtsCount} dívida(s), total ${fmtBRL(round2(totalAmount))}` : 'sem dívidas encontradas'}.`, now);
+  const updated = await db.prepare('SELECT * FROM credit_checks WHERE id = ?').get(row.id);
+  sendJSON(res, 200, { ok: true, check: creditCheckPublic(updated) });
+});
+
+route('GET', '/api/admin/credit-check/:id/download', async (req, res, params) => {
+  const a = await adminFromSession(req, res); if (!a) return;
+  const row = await db.prepare('SELECT * FROM credit_checks WHERE id = ?').get(Number(params.id));
+  if (!row || !row.report_id) return sendError(res, 404, 'Relatório não encontrado.');
+  const settings = await getAsaasSettings();
+  if (!settings || !settings.api_key) return sendError(res, 400, 'Asaas não conectado.');
+  try {
+    const url = asaasBase(settings.environment) + `/creditBureauReport/${encodeURIComponent(row.report_id)}/download`;
+    const r = await fetch(url, { headers: { 'access_token': settings.api_key } });
+    if (!r.ok) throw new Error(`Asaas respondeu ${r.status}`);
+    const buf = Buffer.from(await r.arrayBuffer());
+    res.writeHead(200, { 'Content-Type': 'application/pdf', 'Content-Disposition': `inline; filename="consulta-serasa-${row.cpf}.pdf"` });
+    res.end(buf);
+  } catch (e) {
+    sendError(res, 400, 'O relatório em PDF não está mais disponível para download (o PDF do Serasa só fica disponível no dia da consulta). Faça uma nova consulta.');
+  }
 });
 
 // ------------------------------------------------------- arquivos estáticos

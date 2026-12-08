@@ -3,6 +3,7 @@
 'use strict';
 const { spawn } = require('node:child_process');
 const fs = require('node:fs');
+const http = require('node:http');
 const path = require('node:path');
 
 const PORT = 3457;
@@ -31,11 +32,11 @@ async function api(p, opts, token) {
   try { data = JSON.parse(text); } catch { data = text; }
   return { status: res.status, data, raw: text };
 }
-function startServer() {
+function startServer(extraEnv) {
   return new Promise((resolve, reject) => {
     const child = spawn('node', ['server.js'], {
       cwd: __dirname,
-      env: { ...process.env, PORT: String(PORT), TURSO_DATABASE_URL: DB_URL },
+      env: { ...process.env, PORT: String(PORT), TURSO_DATABASE_URL: DB_URL, ...(extraEnv || {}) },
       stdio: ['ignore', 'pipe', 'pipe'],
     });
     child.stdout.on('data', (d) => process.stdout.write('[srv] ' + d));
@@ -688,6 +689,105 @@ function startServer() {
   check('frontend mostra parcela estornada', html2.includes('Estornada'), null);
   check('frontend tem exclusão de cliente', html2.includes('/api/delete-client') && html2.includes('Excluir cliente'), null);
   check('frontend tem limpar histórico de cancelados', html2.includes('Limpar histórico') && html2.includes('/api/delete-cancelled-loans'), null);
+
+  console.log('== 18. consulta de crédito (Serasa via Asaas simulado) ==');
+  // Asaas simulado em HTTP local: responde /myAccount (validação da chave),
+  // /customers (sincronização), /payments (inadimplência no Asaas) e
+  // /creditBureauReport (a consulta Serasa: devolve um relatório em PDF,
+  // como o Asaas de verdade — o JSON só traz id, data, CPF e o link).
+  const MOCK_ASAAS_PORT = 3458;
+  const FAKE_PDF = Buffer.from('%PDF-1.4\n% relatorio Serasa simulado\n1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n2 0 obj\n<< /Type /Pages /Kids [] /Count 0 >>\nendobj\ntrailer\n<< /Root 1 0 R >>\n%%EOF\n');
+  const mockAsaas = http.createServer((req, res) => {
+    const u = new URL(req.url, 'http://127.0.0.1');
+    const send = (status, obj) => { res.writeHead(status, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(obj)); };
+    if (req.method === 'GET' && u.pathname === '/myAccount') return send(200, { name: 'Conta Mock Asaas', email: 'mock@asaas.test' });
+    if (req.method === 'GET' && u.pathname === '/customers') return send(200, { data: [] });
+    if (req.method === 'POST' && u.pathname === '/customers') return send(200, { id: 'cus_mock_1' });
+    if (req.method === 'PUT' && u.pathname.startsWith('/customers/')) return send(200, { id: u.pathname.split('/')[2] });
+    if (req.method === 'GET' && u.pathname === '/payments') return send(200, { data: [] });
+    if (req.method === 'POST' && u.pathname === '/creditBureauReport') {
+      let body = '';
+      req.on('data', (c) => { body += c; });
+      req.on('end', () => {
+        let parsed = {};
+        try { parsed = JSON.parse(body || '{}'); } catch {}
+        send(200, { id: 'rep_mock_1', dateCreated: new Date().toISOString(), cpfCnpj: parsed.cpfCnpj || '11144477735', downloadUrl: `http://127.0.0.1:${MOCK_ASAAS_PORT}/creditBureauReport/rep_mock_1/download`, reportFile: FAKE_PDF.toString('base64') });
+      });
+      return;
+    }
+    if (req.method === 'GET' && u.pathname === '/creditBureauReport/rep_mock_1/download') {
+      res.writeHead(200, { 'Content-Type': 'application/pdf', 'Content-Disposition': 'attachment; filename="consulta-serasa.pdf"' });
+      return res.end(FAKE_PDF);
+    }
+    send(404, { errors: [{ code: 'not_found', description: 'Rota não encontrada no Asaas simulado' }] });
+  });
+  await new Promise((resolve) => mockAsaas.listen(MOCK_ASAAS_PORT, '127.0.0.1', resolve));
+  // O servidor precisa reiniciar com ASAAS_BASE_URL apontando para o mock.
+  server.kill('SIGTERM');
+  await new Promise((r) => setTimeout(r, 800));
+  server = await startServer({ ASAAS_BASE_URL: `http://127.0.0.1:${MOCK_ASAAS_PORT}` });
+  console.log('  servidor reiniciado contra o Asaas simulado');
+
+  // Salvar a chave pela rota: valida contra o mock e migra os clientes.
+  r = await api('/api/asaas-settings', { method: 'POST', body: JSON.stringify({ accountCpf: '12345678909', environment: 'sandbox', apiKey: 'mock-chave-asaas-serasa-teste', adminPassword: 'Admin123' }) }, adminToken);
+  check('salvar chave do Asaas contra o mock ok', r.status === 200 && r.data.ok, r.data);
+
+  // Guardas da consulta.
+  r = await api('/api/admin/credit-check', { method: 'POST', body: JSON.stringify({ cpf: '11144477735' }) });
+  check('consultar Serasa sem token é 401', r.status === 401, r.data);
+  r = await api('/api/admin/credit-check', { method: 'POST', body: JSON.stringify({ cpf: '11144477735' }) }, clientToken);
+  check('cliente comum consultar Serasa é 403', r.status === 403, r.data);
+  r = await api('/api/admin/credit-check', { method: 'POST', body: JSON.stringify({ cpf: '123' }) }, adminToken);
+  check('consultar Serasa com CPF inválido é 400', r.status === 400, r.data);
+
+  // Consulta com sucesso (mock): relatório guardado, resultado ainda não registrado.
+  r = await api('/api/admin/credit-check', { method: 'POST', body: JSON.stringify({ cpf: '11144477735' }) }, adminToken);
+  check('consultar Serasa da Maria ok', r.status === 200 && r.data.ok && r.data.check && r.data.check.status === 'consultado' && r.data.check.reportId === 'rep_mock_1', r.data);
+  const checkId = r.data.check && r.data.check.id;
+  r = await api('/api/admin/credit-check/11144477735', { method: 'GET' }, adminToken);
+  check('última consulta da Maria (aguardando leitura)', r.status === 200 && r.data.check && r.data.check.id === checkId && r.data.check.negativado === null && r.data.asaasConnected === true, r.data);
+  r = await api('/api/admin/credit-check/11144477735', { method: 'GET' });
+  check('última consulta sem token é 401', r.status === 401, r.data);
+
+  // Download do PDF do relatório (via proxy com o token).
+  const dl = await fetch(BASE + '/api/admin/credit-check/' + checkId + '/download', { headers: { Authorization: 'Bearer ' + adminToken } });
+  const dlBuf = Buffer.from(await dl.arrayBuffer());
+  check('baixar relatório em PDF ok', dl.status === 200 && dl.headers.get('content-type') === 'application/pdf' && dlBuf.slice(0, 5).toString() === '%PDF-', { status: dl.status, ct: dl.headers.get('content-type') });
+  const dlNo = await fetch(BASE + '/api/admin/credit-check/' + checkId + '/download');
+  check('baixar relatório sem token é 401', dlNo.status === 401, dlNo.status);
+
+  // Registrar o resultado lido no PDF: negativada, 2 dívidas, R$ 350,50.
+  r = await api('/api/admin/credit-check/' + checkId + '/result', { method: 'POST', body: JSON.stringify({ negativado: true, debtsCount: 2, totalAmount: 350.50 }) }, adminToken);
+  check('registrar resultado negativado ok', r.status === 200 && r.data.check.negativado === true && r.data.check.debtsCount === 2 && r.data.check.totalAmount === 350.5, r.data);
+  r = await api('/api/admin/credit-check/' + checkId + '/result', { method: 'POST', body: JSON.stringify({ negativado: 'sim' }) }, adminToken);
+  check('registrar resultado sem booleano é 400', r.status === 400, r.data);
+  r = await api('/api/admin/credit-check/999999/result', { method: 'POST', body: JSON.stringify({ negativado: false }) }, adminToken);
+  check('registrar resultado de consulta inexistente é 404', r.status === 404, r.data);
+
+  // A ficha do cliente traz a consulta (selo "Negativado").
+  r = await api('/api/admin/customers/11144477735/overview', { method: 'GET' }, adminToken);
+  check('ficha da Maria traz a consulta Serasa', r.status === 200 && r.data.creditCheck && r.data.creditCheck.negativado === true && r.data.creditCheck.debtsCount === 2 && r.data.creditCheck.totalAmount === 350.5, r.data.creditCheck);
+  r = await api('/api/admin-audit', { method: 'GET' }, adminToken);
+  check('auditoria registra credit_check e credit_check_result', (r.data.audit || []).some((a) => a.action === 'credit_check') && (r.data.audit || []).some((a) => a.action === 'credit_check_result'), (r.data.audit || []).map((a) => a.action));
+
+  // A consulta some junto quando o cliente é excluído.
+  r = await api('/api/delete-client', { method: 'POST', body: JSON.stringify({ cpf: '45645645600', confirmation: 'EXCLUIR' }) }, adminToken);
+  check('excluir a Carla ok', r.status === 200 && r.data.ok, r.data);
+  r = await api('/api/admin/credit-check/45645645600', { method: 'GET' }, adminToken);
+  check('consulta da Carla some com a exclusão', r.status === 200 && r.data.check === null, r.data);
+
+  // Caminho de erro: Asaas fora do ar — a tentativa fica registrada como erro.
+  await new Promise((resolve) => mockAsaas.close(resolve));
+  r = await api('/api/admin/credit-check', { method: 'POST', body: JSON.stringify({ cpf: '13579246828' }) }, adminToken);
+  check('consultar Serasa com Asaas fora do ar é 400', r.status === 400, r.data);
+  r = await api('/api/admin/credit-check/13579246828', { method: 'GET' }, adminToken);
+  check('tentativa que falhou fica registrada como erro', r.status === 200 && r.data.check && r.data.check.status === 'erro' && !!r.data.check.errorMessage, r.data.check);
+
+  // Frontend: a consulta existe na ficha, na análise do pedido e na aba Asaas.
+  check('frontend tem consulta Serasa', html2.includes('/api/admin/credit-check') && html2.includes('Consultar Serasa'), null);
+  check('frontend tem selo de negativado / sem dívidas / não consultado', html2.includes('Negativado') && html2.includes('Sem dívidas encontradas') && html2.includes('Não consultado'), null);
+  check('frontend tem consulta Serasa na análise do pedido', html2.includes('app-credit'), null);
+  check('frontend tem cartão da consulta na aba Asaas', html2.includes('Consulta de crédito (Serasa)'), null);
 
   server.kill('SIGTERM');
 })().catch((e) => { console.error('ERRO NO TESTE:', e); process.exit(1); });

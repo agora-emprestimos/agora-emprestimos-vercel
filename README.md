@@ -171,6 +171,32 @@ para apontar o servidor para um Asaas simulado com a variável de
 ambiente `ASAAS_BASE_URL` (só para testes locais; em produção ela não é
 definida e valem as URLs oficiais do Asaas).
 
+## Consulta de crédito (Serasa via Asaas)
+
+O administrador pode consultar se o cliente tem dívidas atrasadas e está
+negativado, na ficha do cliente (aba Asaas → "Ver cadastro completo") ou
+na análise do pedido. A consulta usa o **Asaas — Consulta Serasa**
+(`POST /v3/creditBureauReport`): o app chama o Asaas com a mesma chave
+de API já configurada na aba Asaas (não precisa de outra credencial) e
+guarda o relatório (id, data e link do PDF). A resposta da API é um
+**relatório em PDF** — a lista de dívidas e o score ficam dentro do PDF,
+não no JSON — então o aplicativo mostra o botão para baixar o PDF e o
+administrador registra o resultado depois de ler o relatório
+(negativado ou sem dívidas, nº de dívidas e valor total). A consulta
+nunca aprova nem recusa o pedido sozinha: só informa o administrador,
+que decide. O selo fica na ficha do cliente e na análise do pedido
+("Negativado" / "Sem dívidas encontradas" / "Consultado — aguardando
+leitura" / "Não consultado").
+
+Cada consulta custa **R$ 16,99** (preço padrão do Asaas por consulta
+Serasa; a proposta comercial da conta pode ter outro valor) e a conta
+do Asaas precisa estar habilitada para **"Consultas Serasa" via API** —
+a liberação é feita pelo gerente de contas Asaas. O PDF do relatório só
+fica disponível para download no dia da consulta. A consulta com sucesso
+contra o Asaas de verdade ainda não foi validada — os testes usam um
+Asaas simulado (veja a seção 18 de `test-e2e.js`); valide uma vez no
+Sandbox com a chave real antes de usar em produção.
+
 O teste usa um banco temporário em `/tmp/ae-test-vercel/` e não toca no
 seu banco local.
 

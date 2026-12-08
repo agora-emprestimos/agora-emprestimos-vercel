@@ -132,7 +132,7 @@ code.pix{background:#f1f5f2;border:1px solid var(--border);border-radius:8px;pad
 <script>
 'use strict';
 // ------------------------------------------------------------------ estado
-const state = { token: localStorage.getItem('ae_token') || '', role: '', name: '', hasAdmin: null, adminTab: 'hoje', clientTab: 'solicitar', cashPeriod: 'all', apps: [], lastAppsAt: null, seenAppIds: new Set(), summary: null, loans: [], clients: [], asaas: null, asaasCustomerCpf: '', chatMessages: [], supportTopics: [] };
+const state = { token: localStorage.getItem('ae_token') || '', role: '', name: '', hasAdmin: null, adminTab: 'hoje', clientTab: 'solicitar', cashPeriod: 'all', apps: [], lastAppsAt: null, seenAppIds: new Set(), summary: null, loans: [], clients: [], asaas: null, asaasCustomerCpf: '', chatMessages: [], supportTopics: [], flashMsg: '' };
 const $ = (s, el) => (el || document).querySelector(s);
 const $$ = (s, el) => Array.from((el || document).querySelectorAll(s));
 const BRL = (n) => Number(n || 0).toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' });
@@ -149,7 +149,15 @@ function defaultApprovalInstallments(requested) {
   return below.length ? below[below.length - 1] : APPROVAL_INSTALLMENTS[0];
 }
 function showErr(msg) { const el = $('#msg'); if (el) el.innerHTML = `<div class="err">${esc(msg)}</div>`; }
-function showOk(msg) { const el = $('#msg'); if (el) el.innerHTML = `<div class="ok">${esc(msg)}</div>`; }
+function showOk(msg) {
+  // A mensagem fica guardada (flashMsg) porque muitas ações redesenham
+  // a tela logo depois (renderAdmin/renderClient) e o #msg antigo some
+  // com o redesenho — antes, o "Pedido enviado!" e os "Cancelado!"
+  // sumiam na hora e o usuário não via nada.
+  state.flashMsg = msg;
+  const el = $('#msg'); if (el) el.innerHTML = `<div class="ok">${esc(msg)}</div>`;
+}
+function showFlash() { if (state.flashMsg) { const m = state.flashMsg; state.flashMsg = ''; showOk(m); } }
 
 async function api(path, opts) {
   const res = await fetch(path, {
@@ -216,7 +224,7 @@ async function boot() {
         else saveToken('');
       } catch { saveToken(''); }
     }
-  } catch (e) { state.hasAdmin = false; }
+  } catch (e) { state.hasAdmin = null; }
   $('#splash').classList.add('hide');
   setTimeout(() => $('#splash').remove(), 500);
   render();
@@ -232,6 +240,19 @@ function render() {
 
 // -------------------------------------------------------------- acesso
 function renderAuth(app) {
+  if (state.hasAdmin === null) {
+    app.innerHTML = `
+    <div class="auth">
+      <div class="auth-single">
+    <div class="card">
+      <h1>Não foi possível carregar</h1>
+      <p class="small">O site não respondeu. Verifique a conexão com a internet e recarregue a página.</p>
+      <div style="margin-top:14px"><button class="btn" onclick="location.reload()">Recarregar</button></div>
+    </div>
+      </div>
+    </div>`;
+    return;
+  }
   if (state.hasAdmin === false) {
     app.innerHTML = `
     <div class="auth">
@@ -387,6 +408,7 @@ async function renderClient(app) {
   <p class="small">Empréstimos de R$ 10 a R$ 500, sob análise de crédito. ${myData.limit ? (myData.limit.approved === 'approved' ? `Seu limite aprovado: <strong>${BRL(myData.limit.amount)}</strong>.` : myData.limit.approved === 'not_approved' ? 'Sua análise de crédito não foi aprovada para novos empréstimos.' : 'Sua análise de crédito está em andamento.') : 'Sua análise de crédito está em andamento.'}</p>
   <div class="tabs">${tabs.map(([k, l]) => `<button data-t="${k}" class="${state.clientTab === k ? 'active' : ''}">${l}${k === 'acompanhar' && pendingCount ? ` <span class="badge">${pendingCount}</span>` : ''}</button>`).join('')}</div>
   <div id="client-body"></div>`;
+  showFlash();
   $$('.tabs button', app).forEach((b) => b.onclick = () => { state.clientTab = b.dataset.t; renderClient(app); });
   const body = $('#client-body');
   if (state.clientTab === 'solicitar') renderClientRequest(body);
@@ -531,12 +553,12 @@ function renderClientTrack(body) {
         <span class="badge ${a.status === 'approved' ? 'synced' : a.status === 'rejected' ? 'failed' : 'pending'}">${a.status === 'approved' ? 'Aprovado' : a.status === 'rejected' ? 'Recusado' : a.status === 'awaiting_acceptance' ? 'Aguardando seu aceite' : 'Em análise'}</span>
       </div>
       ${a.status === 'awaiting_acceptance' ? `<p><strong>Aprovado por ${BRL(a.proposedAmount || a.approvedAmount)}</strong> — aceite o valor aprovado ou recuse a contraproposta no cartão acima.</p>` : ''}
-      ${a.status === 'approved' && a.acceptanceChoice ? `<p>Você escolheu receber <strong>${BRL(a.approvedAmount)}</strong> em ${a.approvedInstallments || a.installments}x (${a.acceptanceChoice === 'approved' ? 'aceitou o valor aprovado' : 'manteve o valor pedido'})</p>` : ''}
+      ${a.status === 'approved' && a.acceptanceChoice ? `<p>Você escolheu receber <strong>${BRL(a.approvedAmount)}</strong> em ${a.approvedInstallments || a.installments}x (aceitou o valor aprovado)</p>` : ''}
       ${a.status === 'rejected' && a.acceptanceChoice === 'declined' ? `<p><strong>Você recusou a contraproposta</strong> — o pedido foi cancelado e nenhum valor foi enviado.</p>` : ''}
       ${a.status === 'approved' && a.approvedAmount !== null && a.approvedAmount !== undefined && a.approvedAmount !== a.amount
         ? `<p>Valor solicitado: <strong>${BRL(a.amount)}</strong> em ${a.installments}x · Valor aprovado: <strong>${BRL(a.approvedAmount)}</strong> em ${a.approvedInstallments || a.installments}x</p>`
         : a.status === 'approved' ? `<p>Valor aprovado: <strong>${BRL(a.approvedAmount ?? a.amount)}</strong> em ${a.approvedInstallments || a.installments}x</p>` : ''}
-      <p class="small">Parcela de ${BRL(a.installmentAmount)} · total ${BRL(a.totalToPay)} · enviado em ${new Date(a.createdAt).toLocaleString('pt-BR')}</p>
+      <p class="small">Parcela de ${BRL(a.installmentAmount)} · total ${BRL(a.totalToPay)} · pedido em ${new Date(a.createdAt).toLocaleString('pt-BR')}</p>
     </div>`).join('')}
   </div>
   <div class="card"><h2>Minhas devoluções</h2><div id="track-refunds-list"><p class="small">Carregando…</p></div></div>
@@ -663,7 +685,9 @@ async function renderClientSupport(body) {
     } else if (act.type === 'order') {
       if (!act.profileComplete) {
         el.innerHTML = `<div class="card" style="border:2px solid #b26a00;background:#fff8e1"><h3>Fazer um pedido</h3>
-        <p class="small">Para pedir pelo chat, complete seus dados primeiro: falta ${esc(act.missing.join(', '))}. Vá em “Meus dados”.</p></div>`;
+        <p class="small">Para pedir pelo chat, complete seus dados primeiro: falta ${esc(act.missing.join(', '))}.</p><button class="btn sm" id="btn-go-profile">Ir para Meus dados</button></div>`;
+        const bgp = $('#btn-go-profile');
+        if (bgp) bgp.onclick = () => { state.clientTab = 'meus-dados'; renderClient($('#app')); };
       } else {
         el.innerHTML = `<div class="card" style="border:2px solid #2e7d32;background:#f1f8f1"><h3>Fazer um pedido</h3>
         <p class="small">O pedido usa os dados, o comprovante e a chave Pix já salvos no seu cadastro. O administrador é avisado e faz a análise.</p>
@@ -832,6 +856,7 @@ async function renderAdmin(app) {
   <h1>Painel do administrador</h1>
   <div class="tabs">${tabs.map(([k, l]) => `<button data-t="${k}" class="${state.adminTab === k ? 'active' : ''}">${l}${k === 'pedidos' && state.summary ? ` <span class="badge" id="tab-badge-pedidos">${state.summary.unseenPending ? `⚠ ${state.summary.unseenPending} novo(s)` : state.summary.pending}</span>` : ''}${k === 'atendimento' && state.summary ? ` <span class="badge" id="tab-badge-atendimento" style="${state.summary.pendingRefunds ? '' : 'display:none'}">⚠ ${state.summary.pendingRefunds} devolução(ões)</span>` : ''}</button>`).join('')}</div>
   <div id="admin-body"></div>`;
+  showFlash();
   $$('.tabs button', app).forEach((b) => b.onclick = () => { state.adminTab = b.dataset.t; clearInterval(adminTimer); renderAdmin(app); });
   const body = $('#admin-body');
   try { state.summary = await api('/api/summary'); } catch {}
@@ -936,7 +961,7 @@ async function openApplicationDetail(id) {
   <p><strong>Valor solicitado: ${BRL(a.amount)}</strong> em ${a.installments}x de ${BRL(a.installmentAmount)} · total ${BRL(a.totalToPay)}</p>
   ${a.approved_amount ? `<p>Valor aprovado: <strong>${BRL(a.approved_amount)}</strong> em ${a.approvedInstallments || a.installments}x</p>` : ''}
   ${a.status === 'awaiting_acceptance' ? `<div class="card" style="border:2px solid #2e7d32;background:#f1f8f1"><strong>Aguardando aceite do cliente.</strong><br>Você aprovou ${BRL(a.proposed_amount || a.approved_amount)} em ${a.approvedInstallments || a.installments}x (pedido ${BRL(a.amount)} em ${a.installments}x). O empréstimo ainda não foi criado e o valor ainda não foi enviado — o cliente vai aceitar o valor aprovado ou recusar a contraproposta na área dele. Se recusar, o pedido é cancelado e nenhum empréstimo é criado.</div>` : ''}
-  ${a.status === 'approved' && a.acceptance_choice ? `<p><strong>Escolha do cliente:</strong> recebeu ${BRL(a.approved_amount)} em ${a.approvedInstallments || a.installments}x (${a.acceptance_choice === 'approved' ? 'aceitou o valor aprovado' : 'manteve o valor pedido'})${a.acceptance_responded_at ? ' em ' + new Date(a.acceptance_responded_at).toLocaleString('pt-BR') : ''}.</p>` : ''}
+  ${a.status === 'approved' && a.acceptance_choice ? `<p><strong>Escolha do cliente:</strong> recebeu ${BRL(a.approved_amount)} em ${a.approvedInstallments || a.installments}x (aceitou o valor aprovado)${a.acceptance_responded_at ? ' em ' + new Date(a.acceptance_responded_at).toLocaleString('pt-BR') : ''}.</p>` : ''}
   ${a.status === 'rejected' && a.acceptance_choice === 'declined' ? `<p><strong>O cliente recusou a contraproposta</strong>${a.acceptance_responded_at ? ' em ' + new Date(a.acceptance_responded_at).toLocaleString('pt-BR') : ''} — o pedido foi cancelado e nenhum empréstimo foi criado.</p>` : ''}
   <p class="small">CPF ${esc(fmtCPF(a.cpf))} · Tel ${esc(a.phone)} · ${esc(a.email)}</p>
   <p class="small">Endereço: ${esc(a.address_street)}, ${esc(a.address_number)}${a.address_complement ? ' — ' + esc(a.address_complement) : ''} — ${esc(a.address_neighborhood)}, ${esc(a.address_city)}/${esc(a.address_state)} · CEP ${esc(a.address_cep)}</p>
@@ -973,7 +998,7 @@ async function openApplicationDetail(id) {
     if (!box) return;
     try {
       const cc = await api('/api/admin/credit-check/' + encodeURIComponent(a.cpf));
-      box.innerHTML = creditCheckBlockHTML(cc.check, a.cpf, { serasaDirectConfigured: cc.serasaDirectConfigured });
+      box.innerHTML = creditCheckBlockHTML(cc.check, a.cpf, { serasaDirectConfigured: cc.serasaDirectConfigured, asaasConnected: cc.asaasConnected });
       bindCreditCheck(box, a.cpf, () => openApplicationDetail(id));
     } catch (err) { box.innerHTML = `<p class="err">${esc(err.message)}</p>`; }
   })();
@@ -1109,11 +1134,15 @@ async function openLoanDetail(id) {
   });
   $$('[data-pay]').forEach((b) => b.onclick = async () => {
     const [loanId, inst] = b.dataset.pay.split(':');
-    const amount = prompt('Valor do pagamento (R$):');
-    if (!amount) return;
+    const rawAmount = prompt('Valor do pagamento (R$):');
+    if (!rawAmount) return;
+    // Aceita "27,00" e "27.00": com vírgula, os pontos são milhar.
+    const norm = String(rawAmount).trim().includes(',') ? String(rawAmount).replace(/\./g, '').replace(',', '.') : String(rawAmount).trim();
+    const amount = Number(norm);
+    if (!amount || amount <= 0) { $('#loan-msg').innerHTML = '<div class="err">Informe o valor do pagamento (ex.: 27,00).</div>'; return; }
     const method = prompt('Forma de pagamento (Pix, Dinheiro, Cartão, Transferência, Outro):', 'Pix') || 'Pix';
     try {
-      const p = await api('/api/record-payment', { method: 'POST', body: JSON.stringify({ loanId: Number(loanId), installment: Number(inst), amount: Number(amount), method }) });
+      const p = await api('/api/record-payment', { method: 'POST', body: JSON.stringify({ loanId: Number(loanId), installment: Number(inst), amount, method }) });
       $('#loan-msg').innerHTML = `<div class="ok">Pagamento registrado. Restante: ${BRL(p.remaining)}.${p.settled ? ' Empréstimo quitado!' : ''}</div>`;
       openLoanDetail(id);
     } catch (err) { $('#loan-msg').innerHTML = `<div class="err">${esc(err.message)}</div>`; }
@@ -1254,7 +1283,8 @@ async function renderAdminSupport(body) {
   }));
   $$('[data-del-ans]', body).forEach((b) => b.onclick = async () => {
     if (!confirm('Excluir esta resposta pré-definida?')) return;
-    await api('/api/admin/support-answer/' + b.dataset.delAns, { method: 'DELETE' }); renderAdmin($('#app'));
+    try { await api('/api/admin/support-answer/' + b.dataset.delAns, { method: 'DELETE' }); showOk('Resposta excluída.'); renderAdmin($('#app')); }
+    catch (err) { const m = $('#ans-msg'); if (m) m.innerHTML = `<div class="err">${esc(err.message)}</div>`; }
   });
   $('#f-new-ans').addEventListener('submit', async (e) => {
     e.preventDefault();
@@ -1266,8 +1296,22 @@ async function renderAdminSupport(body) {
 
 async function renderAdminCash(body) {
   const r = await api('/api/cashflow?period=' + state.cashPeriod);
+  const appSettings = await api('/api/app-settings').catch(() => ({ settings: null }));
+  const aps = (appSettings && appSettings.settings) || {};
   body.innerHTML = `
   <div class="card"><h2>Caixa</h2>
+    <div class="card"><h3>Chave Pix para receber pagamentos</h3>
+      <p class="small">Quando o Asaas não está conectado, o botão "Pagar via Pix" do cliente gera o código Pix com esta chave — é a chave que recebe o dinheiro das parcelas. Sem ela, o cliente vê um aviso para falar com o administrador e nenhum código é gerado.</p>
+      <p class="small">Status: ${aps.configured ? `<span class="badge synced">Configurada</span> ${esc(aps.receivePixKey || '')}` : '<span class="badge failed">Não configurada</span>'}</p>
+      <form id="f-pix-key" class="row">
+        <input name="receivePixKey" placeholder="Chave Pix (CPF, e-mail, telefone ou aleatória)" value="${esc(aps.receivePixKey || '')}" style="flex:1" required>
+        <input name="receivePixName" placeholder="Nome de quem recebe" value="${esc(aps.receivePixName || '')}" style="width:190px">
+        <input name="receivePixCity" placeholder="Cidade" value="${esc(aps.receivePixCity || '')}" style="width:130px">
+        <input name="adminPassword" type="password" placeholder="Sua senha de administrador" style="width:200px" required>
+        <button class="btn sm" type="submit">Salvar chave Pix</button>
+      </form>
+      <div id="pix-key-msg"></div>
+    </div>
     <div class="tabs">${[['today', 'Hoje'], ['7', '7 dias'], ['30', '30 dias'], ['all', 'Tudo']].map(([k, l]) => `<button data-p="${k}" class="${state.cashPeriod === k ? 'active' : ''}">${l}</button>`).join('')}</div>
     <div class="kpi">
       <div class="card"><div class="small">Entradas</div><div class="v">${BRL(r.inTotal)}</div></div>
@@ -1288,10 +1332,21 @@ async function renderAdminCash(body) {
     <h3>Resumo por dia</h3>
     ${Object.entries(r.daily).sort().reverse().slice(0, 14).map(([d, v]) => `<p class="small">${d.split('-').reverse().join('/')}: entradas ${BRL(v.in)} · saídas ${BRL(v.out)}</p>`).join('')}
     <h3>Lançamentos</h3>
-    ${(r.entries || []).slice(0, 50).map((e) => `<p class="small">${e.date} · ${e.type === 'in' ? 'Entrada' : 'Saída'} · ${BRL(e.amount)} · ${esc(e.method)} · ${esc(e.description || '')} <button class="btn ghost sm" data-del-cash="${e.id}">Excluir</button></p>`).join('') || '<p class="small">Sem lançamentos.</p>'}
+    ${(r.entries || []).slice(0, 50).map((e) => `<p class="small">${e.date} · ${e.type === 'in' ? 'Entrada' : 'Saída'} · ${BRL(e.amount)} · ${esc(e.method)} · ${esc(e.description || '')}${e.loan_id ? ' · <span class="small">ligado ao empréstimo #' + e.loan_id + ' (não pode ser excluído sozinho)</span>' : ` <button class="btn ghost sm" data-del-cash="${e.id}">Excluir</button>`}</p>`).join('') || '<p class="small">Sem lançamentos.</p>'}
   </div>`;
   $$('[data-p]', body).forEach((b) => b.onclick = () => { state.cashPeriod = b.dataset.p; renderAdminCash(body); });
-  $$('[data-del-cash]', body).forEach((b) => b.onclick = async () => { await api('/api/cash-entry/' + b.dataset.delCash, { method: 'DELETE' }); renderAdminCash(body); });
+  $$('[data-del-cash]', body).forEach((b) => b.onclick = async () => {
+    if (!confirm('Excluir este lançamento manual do caixa?')) return;
+    try { await api('/api/cash-entry/' + b.dataset.delCash, { method: 'DELETE' }); renderAdminCash(body); }
+    catch (err) { showErr(err.message); }
+  });
+  const fpk = $('#f-pix-key');
+  if (fpk) fpk.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const fd = Object.fromEntries(new FormData(fpk));
+    try { await api('/api/app-settings', { method: 'POST', body: JSON.stringify(fd) }); showOk('Chave Pix para receber pagamentos salva.'); renderAdminCash(body); }
+    catch (err) { const m = $('#pix-key-msg'); if (m) m.innerHTML = `<div class="err">${esc(err.message)}</div>`; }
+  });
   $('#f-cash').addEventListener('submit', async (e) => {
     e.preventDefault();
     const fd = Object.fromEntries(new FormData(e.target));
@@ -1343,9 +1398,13 @@ async function renderAdminClients(body) {
     try { await api('/api/set-client-limit', { method: 'POST', body: JSON.stringify({ clientId: Number(b.dataset.notapp), limit: null, approved: false }) }); renderAdminClients(body); }
     catch (err) { showErr(err.message); }
   });
-  $$('[data-del]', body).forEach((b) => b.onclick = async () => {
-    if (!confirm('Excluir este cliente e todo o histórico?')) return;
-    await api('/api/client/' + b.dataset.del, { method: 'DELETE' }); renderAdminClients(body);
+  $$('[data-del]', body).forEach((b) => b.onclick = () => {
+    // Exclusão completa, igual à da ficha do cliente: cancela os
+    // empréstimos ativos (com as cobranças Pix do Asaas) e apaga perfil,
+    // conta de acesso, pedidos e conversas, com confirmação digitando
+    // EXCLUIR. Apagar só a linha da lista deixava a conta ativa.
+    const c = (r.clients || []).find((x) => String(x.id) === b.dataset.del);
+    openDeleteClientModal(c ? c.cpf : '');
   });
 }
 
@@ -1380,10 +1439,11 @@ function creditCheckBlockHTML(check, cpf, opts) {
     <p>${creditBadge(check)}</p>
     ${inner}
     <div class="row" style="margin:8px 0">
-      <button class="btn sm" data-credit-consult>${check ? 'Consultar novamente (R$ 16,99)' : 'Consultar Serasa (R$ 16,99)'}</button>
+      <button class="btn sm" data-credit-consult ${opts && opts.asaasConnected === false ? 'disabled title="Asaas não conectado — cole a chave na aba Asaas"' : ''}>${check ? 'Consultar novamente (R$ 16,99)' : 'Consultar Serasa (R$ 16,99)'}</button>
       <button class="btn ghost sm" data-credit-consult-direct ${sdConfigured ? '' : 'disabled title="Serasa direto não configurado — configure na aba Asaas"'}>${check && check.provider === 'serasa-direct' ? 'Consultar novamente (Serasa direto)' : 'Consultar Serasa direto'}</button>
       ${check && check.status === 'consultado' && check.provider !== 'serasa-direct' ? `<button class="btn ghost sm" data-credit-download="${check.id}">Baixar relatório (PDF)</button>` : ''}
     </div>
+    ${opts && opts.asaasConnected === false ? '<p class="small">Asaas não conectado — para consultar pelo Asaas, cole a chave na aba Asaas.</p>' : ''}
     ${!sdConfigured ? '<p class="small">Serasa direto não configurado — para usar o botão acima, salve o Client ID e o Client Secret no cartão "Serasa direto (API)" da aba Asaas.</p>' : ''}
     ${check && check.status === 'consultado' ? `
     <div class="row" style="flex-wrap:wrap;gap:8px">
@@ -1474,7 +1534,7 @@ async function openCustomerOverview(cpf) {
   ${d.asaasOverdueError ? `<p class="small">Não foi possível conferir as cobranças do Asaas: ${esc(d.asaasOverdueError)}</p>` : ''}
   ${!d.asaasChecked && as.connected ? '<p class="small">Cobranças do Asaas não conferidas: este cliente ainda não tem cadastro sincronizado no Asaas.</p>' : ''}
   <h3>Consulta de crédito (Serasa)</h3>
-  <div id="ov-credit">${creditCheckBlockHTML(ov.creditCheck, ov.cpf, { serasaDirectConfigured: ov.serasaDirectConfigured })}</div>
+  <div id="ov-credit">${creditCheckBlockHTML(ov.creditCheck, ov.cpf, { serasaDirectConfigured: ov.serasaDirectConfigured, asaasConnected: ov.asaas.connected })}</div>
   <h3>Pedidos</h3>
   ${ov.applications.length === 0 ? '<p class="small">Nenhum pedido.</p>' : ov.applications.map((a) => `<p class="small">Pedido #${a.id} · ${BRL(a.amount)} em ${a.installments}x${a.approvedAmount ? ' · aprovado ' + BRL(a.approvedAmount) + ' em ' + (a.approvedInstallments || a.installments) + 'x' : ''} · ${a.status === 'approved' ? 'Aprovado' : a.status === 'rejected' ? 'Recusado' : 'Aguardando análise'} · ${new Date(a.createdAt).toLocaleDateString('pt-BR')}</p>`).join('')}
   <h3>Empréstimos</h3>
@@ -1544,6 +1604,7 @@ async function renderAdminAsaas(body) {
       <label>CPF do titular da conta Asaas</label><input name="accountCpf" required value="${esc(st.accountCpf || '')}">
       <label>Ambiente</label><select name="environment"><option value="sandbox" ${st.environment !== 'production' ? 'selected' : ''}>Testes (Sandbox)</option><option value="production" ${st.environment === 'production' ? 'selected' : ''}>Produção</option></select>
       <label>Chave de API do Asaas</label><input name="apiKey" required placeholder="Começa com $aact_">
+      <p class="small">A chave precisa ser informada de novo a cada salvamento — ela nunca aparece aqui por segurança.</p>
       <label>Sua senha de administrador do Agora (para autorizar)</label><input name="adminPassword" type="password" required>
       <div class="row" style="margin-top:12px">
         <button class="btn" type="submit">Conectar / salvar chave</button>

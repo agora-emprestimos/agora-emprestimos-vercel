@@ -719,12 +719,28 @@ async function upsertAsaasSync(cpf, status, asaasId, error) {
       .run(digits(cpf), asaasId || null, status, error || null, status === 'synced' ? now : null, now);
   }
 }
+// Chave Pix por telefone: DDD (11–99) + 9 + 8 dígitos (celular) ou DDD +
+// 8 dígitos começando por 2–5 (fixo).
+function isPhoneKey(d) {
+  if (/^[1-9][1-9]9\d{8}$/.test(d)) return true;
+  if (/^[1-9][1-9][2-5]\d{7}$/.test(d)) return true;
+  return false;
+}
 function pixKeyType(key) {
   const k = String(key || '').trim();
-  if (/^\d{11}$/.test(digits(k)) && digits(k).length === 11 && !k.includes('@')) return 'CPF';
-  if (/^\d{14}$/.test(digits(k))) return 'CNPJ';
+  const d = digits(k);
   if (k.includes('@')) return 'EMAIL';
-  if (/^\+?55?\d{10,11}$/.test(digits(k))) return 'PHONE';
+  if (/^\d{14}$/.test(d)) return 'CNPJ';
+  if (/^\d{11}$/.test(d)) {
+    // Antes, qualquer sequência de 11 dígitos era classificada como CPF:
+    // um celular (DDD + 9 + 8 dígitos) ia para o Asaas como pixKeyType
+    // 'CPF' e o envio era recusado. Agora só é CPF se os dígitos
+    // verificadores conferirem; se parecer telefone, é PHONE.
+    if (validCPF(d)) return 'CPF';
+    if (isPhoneKey(d)) return 'PHONE';
+    return 'CPF';
+  }
+  if (/^\+?55?\d{10,11}$/.test(d)) return 'PHONE';
   return 'EVP';
 }
 async function syncAsaasCustomer(data) {

@@ -1058,5 +1058,185 @@ function startServer(extraEnv) {
   check('frontend desabilita consulta Serasa sem Asaas', html2.includes('Asaas não conectado — cole a chave na aba Asaas'), null);
   check('frontend tem botão para Meus dados no pedido pelo chat', html2.includes('btn-go-profile') && html2.includes('Ir para Meus dados'), null);
 
+  console.log('== 21. fluxos de dinheiro no Asaas (desembolso e recebimentos, simulado) ==');
+  // Asaas simulado com os endpoints de dinheiro: /transfers (envio Pix),
+  // /payments (cobrança Pix + QR Code), /payments/:id (consulta de status),
+  // DELETE /payments/:id (cancelamento) e POST /payments/:id/refund (estorno).
+  // Os status de envio e de pagamento são controlados pelo teste para
+  // simular o Asaas confirmando cada operação.
+  const MOCK_MONEY_PORT = 3460;
+  const moneyState = { transfers: [], payments: [], deletes: [], refunds: [], transferStatus: 'PENDING', paymentStatus: 'PENDING' };
+  let moneyPaySeq = 0;
+  const readJsonBody = (req) => new Promise((resolve) => { let b = ''; req.on('data', (c) => { b += c; }); req.on('end', () => { try { resolve(JSON.parse(b || '{}')); } catch { resolve({}); } }); });
+  const mockMoney = http.createServer(async (req, res) => {
+    const u = new URL(req.url, 'http://127.0.0.1');
+    const send = (status, obj) => { res.writeHead(status, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(obj)); };
+    if (req.method === 'GET' && u.pathname === '/myAccount') return send(200, { name: 'Conta Mock Asaas Dinheiro', email: 'mock@asaas.test' });
+    if (req.method === 'GET' && u.pathname === '/customers') return send(200, { data: [] });
+    if (req.method === 'POST' && u.pathname === '/customers') return send(200, { id: 'cus_money_1' });
+    if (req.method === 'PUT' && u.pathname.startsWith('/customers/')) return send(200, { id: u.pathname.split('/')[2] });
+    if (req.method === 'GET' && u.pathname === '/payments') return send(200, { data: [] });
+    if (req.method === 'POST' && u.pathname === '/transfers') {
+      const body = await readJsonBody(req);
+      moneyState.transfers.push(body);
+      return send(200, { id: 'tra_money_1', status: 'PENDING' });
+    }
+    if (req.method === 'GET' && u.pathname.startsWith('/transfers/')) {
+      return send(200, { id: u.pathname.split('/')[2], status: moneyState.transferStatus });
+    }
+    if (req.method === 'POST' && u.pathname === '/payments') {
+      const body = await readJsonBody(req);
+      moneyPaySeq++;
+      const id = 'pay_money_' + moneyPaySeq;
+      moneyState.payments.push({ id, ...body });
+      return send(200, { id, status: 'PENDING' });
+    }
+    const payQr = u.pathname.match(/^\/payments\/([^/]+)\/pixQrCode$/);
+    if (req.method === 'GET' && payQr) {
+      return send(200, { payload: '00020126580014BR.GOV.BCB.PIX0136123abc-1234-1234-1234-123456789012520400005303986540527.005802BR5908AGORA EM6007SURUBIM62070503***6304ABCD', encodedImage: PNG_1X1 });
+    }
+    const payRefund = u.pathname.match(/^\/payments\/([^/]+)\/refund$/);
+    if (req.method === 'POST' && payRefund) {
+      const body = await readJsonBody(req);
+      moneyState.refunds.push({ id: payRefund[1], ...body });
+      return send(200, { id: 'ref_money_1' });
+    }
+    const payOne = u.pathname.match(/^\/payments\/([^/]+)$/);
+    if (req.method === 'GET' && payOne) {
+      return send(200, { id: payOne[1], status: moneyState.paymentStatus });
+    }
+    if (req.method === 'DELETE' && payOne) {
+      moneyState.deletes.push(payOne[1]);
+      return send(200, { deleted: true });
+    }
+    send(404, { errors: [{ code: 'not_found', description: 'Rota não encontrada no Asaas simulado' }] });
+  });
+  await new Promise((resolve) => mockMoney.listen(MOCK_MONEY_PORT, '127.0.0.1', resolve));
+  server.kill('SIGTERM');
+  await new Promise((rr) => setTimeout(rr, 800));
+  server = await startServer({ ASAAS_BASE_URL: `http://127.0.0.1:${MOCK_MONEY_PORT}` });
+  console.log('  servidor reiniciado contra o Asaas simulado (dinheiro)');
+
+  // CPFs válidos gerados no teste (dígitos verificadores calculados).
+  function makeCpf(base9) {
+    const calc = (s, f) => { let t = 0; for (let i = 0; i < s.length; i++) t += Number(s[i]) * (f - i); const rr = (t * 10) % 11; return rr === 10 ? 0 : rr; };
+    const d1 = calc(base9, 10);
+    const d2 = calc(base9 + String(d1), 11);
+    return base9 + d1 + d2;
+  }
+  const pauloCpf = makeCpf('864209753'); // 86420975310
+  const ritaCpf = makeCpf('246813579'); // 24681357928
+
+  // Salvar a chave do Asaas (valida contra o mock e migra os clientes).
+  r = await api('/api/asaas-settings', { method: 'POST', body: JSON.stringify({ accountCpf: '12345678909', environment: 'sandbox', apiKey: 'mock-chave-dinheiro-teste', adminPassword: 'Admin123' }) }, adminToken);
+  check('salvar chave do Asaas (dinheiro) ok', r.status === 200 && r.data.ok, r.data);
+
+  // Cliente com chave Pix = telefone (11 dígitos): o envio precisa ir
+  // como pixKeyType PHONE, não CPF.
+  r = await api('/api/client-register', { method: 'POST', body: JSON.stringify({ name: 'Paulo Fone', cpf: pauloCpf, email: 'paulo@teste.com', phone: '81992207503', password: 'Teste1234' }) });
+  check('cliente Paulo (chave Pix telefone) criado', r.status === 200 && r.data.token, r.data);
+  const pauloToken = r.data.token;
+  r = await api('/api/update-client-profile', { method: 'POST', body: JSON.stringify({
+    addressCep: '55700000', addressStreet: 'Rua B', addressNumber: '20', addressNeighborhood: 'Centro', addressCity: 'Surubim', addressState: 'PE',
+    pixKey: '81992207503', proof: { dataBase64: PNG_1X1, mimeType: 'image/png', fileName: 'comp.png' },
+    idDocument: { dataBase64: PNG_1X1, mimeType: 'image/png', fileName: 'rg.png' },
+  }) }, pauloToken);
+  check('perfil do Paulo com chave Pix telefone', r.status === 200 && r.data.ok, r.data);
+  r = await api('/api/submit-application', { method: 'POST', body: JSON.stringify({
+    fullName: 'Paulo Fone', cpf: pauloCpf, email: 'paulo@teste.com', phone: '81992207503',
+    addressCep: '55700000', addressStreet: 'Rua B', addressNumber: '20', addressNeighborhood: 'Centro',
+    addressCity: 'Surubim', addressState: 'PE', pixKey: '81992207503', amount: 100, installments: 5,
+  }) }, pauloToken);
+  check('pedido do Paulo ok', r.status === 200 && r.data.ok, r.data);
+  const pauloApp = r.data.id;
+  r = await api('/api/review-application', { method: 'POST', body: JSON.stringify({ id: pauloApp, approve: true, approvedAmount: 100, approvedInstallments: 5 }) }, adminToken);
+  check('pedido do Paulo aprovado com envio Asaas', r.status === 200 && r.data.status === 'approved' && r.data.disbursement && r.data.disbursement.ok === true, r.data);
+  const pauloLoan = r.data.loanId;
+  check('envio do Paulo foi como PHONE (não CPF)', moneyState.transfers.length === 1 && moneyState.transfers[0].pixKeyType === 'PHONE' && moneyState.transfers[0].pixAddressKey === '81992207503' && moneyState.transfers[0].value === 100, moneyState.transfers);
+  r = await api('/api/asaas-transfers', { method: 'GET' }, adminToken);
+  const pauloTr = (r.data.transfers || []).find((t) => t.loan_id === pauloLoan);
+  check('envio do Paulo registrado como pendente no Asaas', !!pauloTr && pauloTr.provider === 'asaas' && pauloTr.provider_status === 'PENDING' && pauloTr.status === 'pending', pauloTr);
+  r = await api('/api/cashflow', { method: 'GET' }, adminToken);
+  check('caixa tem a saída do empréstimo do Paulo', (r.data.entries || []).some((e) => e.loan_id === pauloLoan && e.type === 'out' && e.amount === 100), null);
+
+  // O Asaas confirma o envio: a sincronização marca como concluído.
+  moneyState.transferStatus = 'DONE';
+  r = await api('/api/sync-asaas-transfers', { method: 'POST', body: '{}' }, adminToken);
+  check('sincronizar envios conclui o do Paulo', r.status === 200 && r.data.done === 1, r.data);
+  r = await api('/api/asaas-transfers', { method: 'GET' }, adminToken);
+  check('envio do Paulo está concluído', ((r.data.transfers || []).find((t) => t.loan_id === pauloLoan) || {}).status === 'done', r.data.transfers);
+  r = await api('/api/send-transfer', { method: 'POST', body: JSON.stringify({ loanId: pauloLoan }) }, adminToken);
+  check('reenviar envio concluído é recusado', r.status === 400, r.data);
+
+  // Cobrança Pix da parcela 1 pelo Asaas (QR Code do Asaas).
+  r = await api('/api/generate-charge', { method: 'POST', body: JSON.stringify({ loanId: pauloLoan, installment: 1, method: 'pix' }) }, pauloToken);
+  check('cobrança Pix da parcela 1 pelo Asaas', r.status === 200 && r.data.ok && r.data.provider === 'asaas' && !!r.data.code && !!r.data.providerPaymentId, r.data);
+  check('cobrança Pix traz o payload do Asaas', (r.data.code || '').startsWith('000201'), r.data.code);
+  check('cobrança criada no Asaas como PIX de R$ 27,00', moneyState.payments.length === 1 && moneyState.payments[0].billingType === 'PIX' && moneyState.payments[0].value === 27, moneyState.payments);
+  // O cliente paga no Asaas: a sincronização baixa a parcela e o caixa.
+  moneyState.paymentStatus = 'RECEIVED';
+  r = await api('/api/sync-asaas-payments', { method: 'POST', body: '{}' }, adminToken);
+  check('sincronizar recebimentos baixa a parcela 1', r.status === 200 && r.data.done === 1, r.data);
+  r = await api(`/api/loan/${pauloLoan}`, { method: 'GET' }, adminToken);
+  check('parcela 1 do Paulo paga via Asaas', (r.data.payments || []).some((p) => p.installment === 1 && p.amount === 27 && p.method === 'Pix'), r.data.payments);
+  r = await api('/api/cashflow', { method: 'GET' }, adminToken);
+  check('caixa tem a entrada da parcela 1 do Paulo', (r.data.entries || []).some((e) => e.loan_id === pauloLoan && e.type === 'in' && e.amount === 27), null);
+  // Pagar as parcelas 2 a 5 do mesmo jeito: gerar cobrança + sincronizar.
+  for (let i = 2; i <= 5; i++) {
+    r = await api('/api/generate-charge', { method: 'POST', body: JSON.stringify({ loanId: pauloLoan, installment: i, method: 'pix' }) }, pauloToken);
+    check(`cobrança Pix da parcela ${i} pelo Asaas`, r.status === 200 && r.data.ok && r.data.provider === 'asaas', r.data);
+    r = await api('/api/sync-asaas-payments', { method: 'POST', body: '{}' }, adminToken);
+    check(`sincronizar recebimentos baixa a parcela ${i}`, r.status === 200 && r.data.done === 1, r.data);
+  }
+  r = await api(`/api/loan/${pauloLoan}`, { method: 'GET' }, adminToken);
+  check('empréstimo do Paulo quitado via Asaas', r.data.loan.status === 'paid' && r.data.loan.remaining === 0, r.data.loan);
+
+  // Devolução da parcela 1: o estorno vai para o Asaas e sai do caixa.
+  r = await api('/api/support/refund-request', { method: 'POST', body: JSON.stringify({ loanId: pauloLoan, installment: 1, reason: 'teste de estorno' }) }, pauloToken);
+  check('pedido de devolução da parcela 1 criado', r.status === 200 && r.data.ok && r.data.status === 'pending', r.data);
+  const refundId = r.data.id;
+  r = await api(`/api/admin/refund-requests/${refundId}/review`, { method: 'POST', body: JSON.stringify({ approve: true }) }, adminToken);
+  check('estorno aprovado no Asaas', r.status === 200 && r.data.status === 'refunded', r.data);
+  check('estorno chamado no Asaas com o valor certo', moneyState.refunds.length === 1 && moneyState.refunds[0].value === 27, moneyState.refunds);
+  r = await api('/api/cashflow', { method: 'GET' }, adminToken);
+  check('caixa tem a saída do estorno', (r.data.entries || []).some((e) => e.loan_id === pauloLoan && e.type === 'out' && e.amount === 27 && /Estorno/.test(e.description || '')), null);
+
+  // Cliente com chave Pix = CPF: o envio vai como CPF. E o cancelamento
+  // apaga a cobrança pendente no Asaas (DELETE /payments/:id).
+  r = await api('/api/client-register', { method: 'POST', body: JSON.stringify({ name: 'Rita Cpf', cpf: ritaCpf, email: 'rita@teste.com', phone: '81992000003', password: 'Teste1234' }) });
+  check('cliente Rita (chave Pix CPF) criada', r.status === 200 && r.data.token, r.data);
+  const ritaToken = r.data.token;
+  r = await api('/api/update-client-profile', { method: 'POST', body: JSON.stringify({
+    addressCep: '55700000', addressStreet: 'Rua C', addressNumber: '30', addressNeighborhood: 'Centro', addressCity: 'Surubim', addressState: 'PE',
+    pixKey: ritaCpf, proof: { dataBase64: PNG_1X1, mimeType: 'image/png', fileName: 'comp.png' },
+    idDocument: { dataBase64: PNG_1X1, mimeType: 'image/png', fileName: 'rg.png' },
+  }) }, ritaToken);
+  check('perfil da Rita com chave Pix CPF', r.status === 200 && r.data.ok, r.data);
+  r = await api('/api/submit-application', { method: 'POST', body: JSON.stringify({
+    fullName: 'Rita Cpf', cpf: ritaCpf, email: 'rita@teste.com', phone: '81992000003',
+    addressCep: '55700000', addressStreet: 'Rua C', addressNumber: '30', addressNeighborhood: 'Centro',
+    addressCity: 'Surubim', addressState: 'PE', pixKey: ritaCpf, amount: 50, installments: 5,
+  }) }, ritaToken);
+  check('pedido da Rita ok', r.status === 200 && r.data.ok, r.data);
+  const ritaApp = r.data.id;
+  r = await api('/api/review-application', { method: 'POST', body: JSON.stringify({ id: ritaApp, approve: true, approvedAmount: 50, approvedInstallments: 5 }) }, adminToken);
+  check('pedido da Rita aprovado', r.status === 200 && r.data.status === 'approved', r.data);
+  const ritaLoan = r.data.loanId;
+  const ritaTr = moneyState.transfers.find((t) => t.pixAddressKey === ritaCpf);
+  check('envio da Rita foi como CPF', !!ritaTr && ritaTr.pixKeyType === 'CPF' && ritaTr.value === 50, ritaTr);
+  r = await api('/api/generate-charge', { method: 'POST', body: JSON.stringify({ loanId: ritaLoan, installment: 1, method: 'pix' }) }, ritaToken);
+  check('cobrança Pix da Rita pelo Asaas', r.status === 200 && r.data.ok && r.data.provider === 'asaas', r.data);
+  const ritaPayId = r.data.providerPaymentId;
+  r = await api('/api/cancel-loan', { method: 'POST', body: JSON.stringify({ loanId: ritaLoan }) }, adminToken);
+  check('cancelar empréstimo da Rita', r.status === 200 && r.data.status === 'cancelled', r.data);
+  check('cancelamento apagou a cobrança no Asaas', moneyState.deletes.includes(ritaPayId), moneyState.deletes);
+  r = await api('/api/asaas-charges', { method: 'GET' }, adminToken);
+  const ritaCharge = (r.data.charges || []).find((c) => c.loan_id === ritaLoan && c.installment === 1);
+  check('cobrança da Rita marcada como DELETED', !!ritaCharge && ritaCharge.provider_status === 'DELETED', ritaCharge);
+
+  // Frontend: a aba Asaas tem os botões de sincronizar envios e recebimentos.
+  check('frontend tem sincronizar envios e recebimentos', html2.includes('Sincronizar envios') && html2.includes('Sincronizar recebimentos') && html2.includes('/api/sync-asaas-payments') && html2.includes('/api/sync-asaas-transfers') && html2.includes('/api/send-transfer'), null);
+
+  await new Promise((resolve) => mockMoney.close(resolve));
   server.kill('SIGTERM');
 })().catch((e) => { console.error('ERRO NO TESTE:', e); process.exit(1); });

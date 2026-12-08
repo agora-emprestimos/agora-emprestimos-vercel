@@ -973,7 +973,7 @@ async function openApplicationDetail(id) {
     if (!box) return;
     try {
       const cc = await api('/api/admin/credit-check/' + encodeURIComponent(a.cpf));
-      box.innerHTML = creditCheckBlockHTML(cc.check, a.cpf);
+      box.innerHTML = creditCheckBlockHTML(cc.check, a.cpf, { serasaDirectConfigured: cc.serasaDirectConfigured });
       bindCreditCheck(box, a.cpf, () => openApplicationDetail(id));
     } catch (err) { box.innerHTML = `<p class="err">${esc(err.message)}</p>`; }
   })();
@@ -1361,26 +1361,30 @@ function creditBadge(check) {
   if (check.negativado === false) return '<span class="badge synced">Sem dívidas encontradas</span>';
   return '<span class="badge pending">Consultado — aguardando leitura</span>';
 }
-function creditCheckBlockHTML(check, cpf) {
+function creditCheckBlockHTML(check, cpf, opts) {
+  const sdConfigured = !!(opts && opts.serasaDirectConfigured);
   const fmtD = (iso) => iso ? new Date(iso).toLocaleString('pt-BR') : '—';
+  const providerLabel = check && check.provider === 'serasa-direct' ? 'Serasa direto' : 'Asaas';
   let inner = '';
   if (!check) {
-    inner = `<p class="small">Ainda não foi feita nenhuma consulta ao Serasa para este CPF. A consulta usa a chave do Asaas e custa R$ 16,99 (preço padrão do Asaas por consulta).</p>`;
+    inner = `<p class="small">Ainda não foi feita nenhuma consulta ao Serasa para este CPF. Pela via Asaas, a consulta usa a chave do Asaas e custa R$ 16,99 (preço padrão do Asaas por consulta). Pelo Serasa direto, o preço é o do seu contrato com a Serasa.</p>`;
   } else if (check.status === 'erro') {
-    inner = `<p class="small">Última tentativa em ${fmtD(check.checkedAt)}: ${esc(check.errorMessage || 'erro na consulta')}. Se a conta ainda não tem a função "Consultas Serasa" liberada, solicite a liberação ao gerente de contas Asaas.</p>`;
+    inner = `<p class="small">Última tentativa em ${fmtD(check.checkedAt)} (${esc(providerLabel)}): ${esc(check.errorMessage || 'erro na consulta')}. ${check.provider === 'serasa-direct' ? 'Confira as credenciais e a URL do endpoint com o consultor da Serasa.' : 'Se a conta ainda não tem a função "Consultas Serasa" liberada, solicite a liberação ao gerente de contas Asaas.'}</p>`;
   } else {
-    inner = `<p class="small">Consultado em ${fmtD(check.checkedAt)}${check.reportId ? ' · relatório ' + esc(check.reportId) : ''}.</p>`;
-    if (check.negativado === true) inner += `<p><strong>Negativado: ${check.debtsCount ?? 0} dívida(s) · total ${BRL(check.totalAmount || 0)}</strong>${check.resultRecordedAt ? ' · resultado registrado em ' + fmtD(check.resultRecordedAt) : ''}.</p>`;
-    else if (check.negativado === false) inner += `<p><strong>Sem dívidas encontradas</strong>${check.resultRecordedAt ? ' · resultado registrado em ' + fmtD(check.resultRecordedAt) : ''}.</p>`;
-    else inner += `<p class="small">O relatório do Serasa vem em PDF: baixe e leia as dívidas e o score, depois registre o resultado abaixo.</p>`;
+    inner = `<p class="small">Consultado em ${fmtD(check.checkedAt)} · via ${esc(providerLabel)}${check.reportId ? ' · relatório ' + esc(check.reportId) : ''}.</p>`;
+    if (check.negativado === true) inner += `<p><strong>Negativado: ${check.debtsCount ?? 0} dívida(s) · total ${BRL(check.totalAmount || 0)}</strong>${check.score !== null && check.score !== undefined ? ' · score ' + esc(String(check.score)) : ''}${check.resultRecordedAt ? ' · resultado registrado em ' + fmtD(check.resultRecordedAt) : ''}.</p>`;
+    else if (check.negativado === false) inner += `<p><strong>Sem dívidas encontradas</strong>${check.score !== null && check.score !== undefined ? ' · score ' + esc(String(check.score)) : ''}${check.resultRecordedAt ? ' · resultado registrado em ' + fmtD(check.resultRecordedAt) : ''}.</p>`;
+    else inner += `<p class="small">${check.provider === 'serasa-direct' ? 'A resposta da API não trouxe o resumo das dívidas: leia o relatório da consulta e registre o resultado abaixo.' : 'O relatório do Serasa vem em PDF: baixe e leia as dívidas e o score, depois registre o resultado abaixo.'}</p>`;
   }
   return `<div class="credit-check">
     <p>${creditBadge(check)}</p>
     ${inner}
     <div class="row" style="margin:8px 0">
       <button class="btn sm" data-credit-consult>${check ? 'Consultar novamente (R$ 16,99)' : 'Consultar Serasa (R$ 16,99)'}</button>
-      ${check && check.status === 'consultado' ? `<button class="btn ghost sm" data-credit-download="${check.id}">Baixar relatório (PDF)</button>` : ''}
+      <button class="btn ghost sm" data-credit-consult-direct ${sdConfigured ? '' : 'disabled title="Serasa direto não configurado — configure na aba Asaas"'}>${check && check.provider === 'serasa-direct' ? 'Consultar novamente (Serasa direto)' : 'Consultar Serasa direto'}</button>
+      ${check && check.status === 'consultado' && check.provider !== 'serasa-direct' ? `<button class="btn ghost sm" data-credit-download="${check.id}">Baixar relatório (PDF)</button>` : ''}
     </div>
+    ${!sdConfigured ? '<p class="small">Serasa direto não configurado — para usar o botão acima, salve o Client ID e o Client Secret no cartão "Serasa direto (API)" da aba Asaas.</p>' : ''}
     ${check && check.status === 'consultado' ? `
     <div class="row" style="flex-wrap:wrap;gap:8px">
       <select data-credit-negativado style="width:170px">
@@ -1396,7 +1400,7 @@ function creditCheckBlockHTML(check, cpf) {
     <div class="credit-msg"></div>
   </div>`;
 }
-async function bindCreditCheck(container, cpf, reload) {
+async function bindCreditCheck(container, cpf, reload, opts) {
   const q = (sel) => container.querySelector(sel);
   const btnC = q('[data-credit-consult]');
   if (btnC) btnC.onclick = async () => {
@@ -1407,6 +1411,17 @@ async function bindCreditCheck(container, cpf, reload) {
       showOk('Consulta ao Serasa concluída. Baixe o relatório em PDF e registre o resultado.');
       if (reload) reload();
     } catch (err) { if (msg) msg.innerHTML = `<div class="err">${esc(err.message)}</div>`; btnC.disabled = false; btnC.textContent = 'Consultar Serasa (R$ 16,99)'; }
+  };
+  // Serasa direto (Serasa Experian): mesmo resultado, outro provedor.
+  const btnSD = q('[data-credit-consult-direct]');
+  if (btnSD) btnSD.onclick = async () => {
+    const msg = q('.credit-msg');
+    try {
+      btnSD.disabled = true; btnSD.textContent = 'Consultando o Serasa direto…';
+      await api('/api/admin/credit-check/serasa-direct', { method: 'POST', body: JSON.stringify({ cpf }) });
+      showOk('Consulta ao Serasa direto concluída. Confira o resultado e, se a resposta não trouxe o resumo das dívidas, registre-o manualmente.');
+      if (reload) reload();
+    } catch (err) { if (msg) msg.innerHTML = `<div class="err">${esc(err.message)}</div>`; btnSD.disabled = false; btnSD.textContent = 'Consultar Serasa direto'; }
   };
   const btnD = q('[data-credit-download]');
   if (btnD) btnD.onclick = async () => {
@@ -1459,7 +1474,7 @@ async function openCustomerOverview(cpf) {
   ${d.asaasOverdueError ? `<p class="small">Não foi possível conferir as cobranças do Asaas: ${esc(d.asaasOverdueError)}</p>` : ''}
   ${!d.asaasChecked && as.connected ? '<p class="small">Cobranças do Asaas não conferidas: este cliente ainda não tem cadastro sincronizado no Asaas.</p>' : ''}
   <h3>Consulta de crédito (Serasa)</h3>
-  <div id="ov-credit">${creditCheckBlockHTML(ov.creditCheck, ov.cpf)}</div>
+  <div id="ov-credit">${creditCheckBlockHTML(ov.creditCheck, ov.cpf, { serasaDirectConfigured: ov.serasaDirectConfigured })}</div>
   <h3>Pedidos</h3>
   ${ov.applications.length === 0 ? '<p class="small">Nenhum pedido.</p>' : ov.applications.map((a) => `<p class="small">Pedido #${a.id} · ${BRL(a.amount)} em ${a.installments}x${a.approvedAmount ? ' · aprovado ' + BRL(a.approvedAmount) + ' em ' + (a.approvedInstallments || a.installments) + 'x' : ''} · ${a.status === 'approved' ? 'Aprovado' : a.status === 'rejected' ? 'Recusado' : 'Aguardando análise'} · ${new Date(a.createdAt).toLocaleDateString('pt-BR')}</p>`).join('')}
   <h3>Empréstimos</h3>
@@ -1512,6 +1527,8 @@ async function openCustomerOverview(cpf) {
 async function renderAdminAsaas(body) {
   const s = await api('/api/asaas-settings');
   const st = s.settings;
+  const sdRes = await api('/api/admin/serasa-direct-settings');
+  const sd = sdRes.settings;
   const transfers = await api('/api/asaas-transfers');
   const charges = await api('/api/asaas-charges');
   const customers = await api('/api/asaas-customers');
@@ -1538,6 +1555,22 @@ async function renderAdminAsaas(body) {
   <div class="card"><h3>Consulta de crédito (Serasa)</h3>
     <p class="small">A consulta ao Serasa usa a mesma chave de API do Asaas acima — não precisa de outra chave. Cada consulta custa R$ 16,99 (preço padrão do Asaas por consulta Serasa) e o relatório vem em PDF, com as dívidas e o score. A conta do Asaas precisa estar habilitada para "Consultas Serasa" via API: se a consulta falhar, solicite a liberação ao gerente de contas Asaas. O aplicativo guarda a data da consulta e o link do PDF; o administrador lê o relatório e registra o resultado (negativado ou sem dívidas) na ficha do cliente ou na análise do pedido. A consulta nunca aprova nem recusa o pedido sozinha — só informa o administrador, que decide.</p>
     <p class="small">${st.configured ? 'Chave configurada — as consultas podem ser feitas na ficha do cliente ou na análise do pedido.' : 'Sem chave do Asaas — configure a chave acima para consultar.'}</p>
+  </div>
+  <div class="card"><h3>Serasa direto (API)</h3>
+    <p class="small">Consulta direto na Serasa Experian, sem passar pelo Asaas. As credenciais chegam do consultor de vendas da Serasa depois do contrato comercial (veja o guia CONTRATAR-SERASA-DIRETO.md na pasta do site). O login usa OAuth: o app pede o token com o Client ID e o Client Secret e reutiliza o token por até 1 hora. O preço por consulta é o do seu contrato com a Serasa (não é público). A URL do endpoint de consulta é a que o consultor informar — sem ela, o botão "Consultar Serasa direto" não funciona. A consulta direta nunca aprova nem recusa o pedido sozinha — só informa o administrador, que decide. A consulta via Asaas continua funcionando do mesmo jeito.</p>
+    <p>Status: ${sd.configured ? `<span class="badge synced">Configurado — ${esc(sd.environment === 'producao' ? 'Produção' : 'Homologação')}</span> Client ID ${esc(sd.maskedClientId || '')}${sd.endpointConfigured ? ' · endpoint configurado' : ' · <span class="badge pending">endpoint não configurado</span>'}` : '<span class="badge failed">Não configurado</span>'}</p>
+    <form id="f-serasa-direct">
+      <label>Client ID (Serasa direto)</label><input name="clientId" required placeholder="Enviado pelo consultor da Serasa">
+      <label>Client Secret (Serasa direto)</label><input name="clientSecret" type="password" required placeholder="Enviado pelo consultor da Serasa">
+      <label>Ambiente</label><select name="environment"><option value="homologacao" ${sd.environment !== 'producao' ? 'selected' : ''}>Homologação (testes)</option><option value="producao" ${sd.environment === 'producao' ? 'selected' : ''}>Produção</option></select>
+      <label>URL do endpoint de consulta (informada pelo consultor)</label><input name="endpointUrl" placeholder="https://api.serasaexperian.com.br/… (deixe em branco até o consultor informar)" value="${esc(sd.endpointUrl || '')}">
+      <label>Sua senha de administrador do Agora (para autorizar)</label><input name="adminPassword" type="password" required>
+      <div class="row" style="margin-top:12px">
+        <button class="btn" type="submit">Salvar credenciais do Serasa direto</button>
+        <button class="btn ghost" type="button" id="btn-test-serasa-direct">Testar credenciais (só o login, sem consultar)</button>
+      </div>
+    </form>
+    <div id="msg-serasa-direct"></div>
   </div>
   <div class="card"><h3>Envios aos clientes (após aprovação)</h3>
     <div class="row" style="margin-bottom:8px"><button class="btn sm" id="btn-sync-tr">Sincronizar envios</button></div>
@@ -1586,6 +1619,23 @@ async function renderAdminAsaas(body) {
     if (!pw) return;
     try { await api('/api/disconnect-asaas', { method: 'POST', body: JSON.stringify({ adminPassword: pw }) }); showOk('Asaas desconectado.'); renderAdmin($('#app')); }
     catch (err) { showErr(err.message); }
+  };
+  // Serasa direto: salvar credenciais e testar só o login OAuth.
+  const fsd = $('#f-serasa-direct');
+  if (fsd) fsd.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const fd = Object.fromEntries(new FormData(e.target));
+    try {
+      await api('/api/admin/serasa-direct-settings', { method: 'POST', body: JSON.stringify(fd) });
+      showOk('Credenciais do Serasa direto salvas. Use "Testar credenciais" para confirmar o login antes da primeira consulta.');
+      setTimeout(() => renderAdmin($('#app')), 2000);
+    } catch (err) { const m = $('#msg-serasa-direct'); if (m) m.innerHTML = `<div class="err">${esc(err.message)}</div>`; }
+  });
+  const btsd = $('#btn-test-serasa-direct');
+  if (btsd) btsd.onclick = async () => {
+    const m = $('#msg-serasa-direct');
+    try { await api('/api/admin/serasa-direct-settings/test', { method: 'POST', body: '{}' }); if (m) m.innerHTML = '<p class="small">Login na Serasa funcionou — as credenciais estão válidas. Se o endpoint de consulta ainda não estiver configurado, peça a URL ao consultor da Serasa.</p>'; }
+    catch (err) { if (m) m.innerHTML = `<div class="err">${esc(err.message)}</div>`; }
   };
   $('#btn-sync-tr').onclick = async () => { const r = await api('/api/sync-asaas-transfers', { method: 'POST', body: '{}' }); showOk(`Envios conferidos: ${r.checked}, concluídos: ${r.done}.`); };
   $('#btn-sync-pay').onclick = async () => { const r = await api('/api/sync-asaas-payments', { method: 'POST', body: '{}' }); showOk(`Cobranças conferidas, baixas feitas: ${r.done}.`); };

@@ -197,6 +197,49 @@ contra o Asaas de verdade ainda não foi validada — os testes usam um
 Asaas simulado (veja a seção 18 de `test-e2e.js`); valide uma vez no
 Sandbox com a chave real antes de usar em produção.
 
+## Consulta de crédito (Serasa direto)
+
+Além da via Asaas, o administrador pode consultar o CPF direto na
+**Serasa Experian**, na mesma seção (ficha do cliente ou análise do
+pedido), com o botão **"Consultar Serasa direto"**. A consulta via
+Asaas continua funcionando do mesmo jeito.
+
+- **Contratação:** não existe cadastro automático na API. O acesso é
+  comercial: o consultor de vendas da Serasa cria a conta e envia o
+  **Client ID** e o **Client Secret** após o contrato (veja o guia
+  `CONTRATAR-SERASA-DIRETO.md`, com os passos, os links oficiais e o
+  que ter em mãos). O preço por consulta da API não é público: vem na
+  proposta comercial do consultor.
+- **Credenciais no app:** aba Asaas → cartão "Serasa direto (API)".
+  Salva Client ID, Client Secret, ambiente (Homologação/Produção) e a
+  **URL do endpoint de consulta** informada pelo consultor (configurável,
+  porque a URL exata do endpoint de crédito PF não é pública — os layouts
+  ficam no Developer Portal, com acesso após o cadastro). O segredo nunca
+  volta para o navegador (só a máscara do Client ID). O botão "Testar
+  credenciais" testa só o login OAuth, sem consultar e sem cobrar.
+- **Como funciona:** login OAuth no IAM da Serasa
+  (`POST /security/iam/v1/client-identities/login`, Basic Auth
+  `clientId:clientSecret`, host `api.serasaexperian.com.br` em Produção
+  e `uat-api.serasaexperian.com.br` em Homologação; token válido por
+  1 hora, reutilizado até quase expirar), depois `POST` na URL do
+  endpoint configurada com o CPF. O app lê o resumo nos formatos
+  conhecidos (anotações negativas PEFIN/REFIN/dívida vencida/protesto e
+  score) e já registra negativado, nº de dívidas, valor total e score;
+  se a resposta vier noutro formato, a consulta fica como "Consultado —
+  aguardando leitura" e o administrador registra o resultado manualmente.
+  A consulta direta também nunca aprova nem recusa o pedido sozinha.
+- **Endpoints:** `POST /api/admin/credit-check/serasa-direct` (consulta),
+  `GET/POST /api/admin/serasa-direct-settings` (configuração),
+  `POST /api/admin/serasa-direct-settings/test` (só o login). Todos só
+  com token de administrador; salvar as credenciais exige a senha do
+  administrador. As consultas ficam na mesma tabela `credit_checks`, com
+  `provider='serasa-direct'`.
+- **Testes:** seção 19 de `test-e2e.js`, contra um Serasa simulado
+  (login OAuth + endpoint de consulta no formato "Serasa Recomenda",
+  com e sem dívidas, formato desconhecido, credencial errada e Serasa
+  fora do ar). A consulta com credenciais reais ainda não foi validada —
+  faça uma consulta em Homologação com a chave real antes de Produção.
+
 O teste usa um banco temporário em `/tmp/ae-test-vercel/` e não toca no
 seu banco local.
 

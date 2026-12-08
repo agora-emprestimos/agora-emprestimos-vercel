@@ -233,6 +233,15 @@ async function initDb() {
     last_checked_at TEXT,
     created_at TEXT NOT NULL
   );
+  CREATE TABLE IF NOT EXISTS serasa_direct_settings (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    client_id TEXT NOT NULL,
+    client_secret TEXT NOT NULL,
+    environment TEXT NOT NULL,
+    endpoint_url TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  );
   CREATE TABLE IF NOT EXISTS asaas_customer_syncs (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     cpf TEXT NOT NULL UNIQUE,
@@ -256,6 +265,9 @@ async function initDb() {
   try { await db.exec('ALTER TABLE loan_applications ADD COLUMN acceptance_choice TEXT'); } catch {}
   try { await db.exec('ALTER TABLE loan_applications ADD COLUMN acceptance_responded_at TEXT'); } catch {}
   try { await db.exec('ALTER TABLE loan_applications ADD COLUMN approved_installments INTEGER'); } catch {}
+  // Provedor da consulta de crédito: 'asaas-serasa' (consulta Serasa via
+  // Asaas, que já existia) ou 'serasa-direct' (Serasa Experian direto).
+  try { await db.exec("ALTER TABLE credit_checks ADD COLUMN provider TEXT DEFAULT 'asaas-serasa'"); } catch {}
   await db.exec(`
   CREATE TABLE IF NOT EXISTS support_answers (
     key TEXT PRIMARY KEY,
@@ -771,7 +783,7 @@ function creditCheckPublic(row) {
     reportDate: details ? details.dateCreated || null : null,
     checkedAt: row.checked_at, resultRecordedAt: row.result_recorded_at || null,
     errorMessage: row.error_message || null,
-    provider: 'asaas-serasa',
+    provider: row.provider || 'asaas-serasa',
   };
 }
 async function runSerasaCreditCheck(settings, cpf) {
@@ -781,6 +793,164 @@ async function runSerasaCreditCheck(settings, cpf) {
   // O Asaas pede timeout de ao menos 30 segundos para esta operação.
   const rep = await asaasRequest(settings, 'POST', '/creditBureauReport', body, 45000);
   return { report: rep, asaasCustomerId: sync ? sync.asaas_customer_id : null };
+}
+
+// ------------------------------------------- consulta de crédito (Serasa direto)
+// Serasa Experian direto (developer.serasaexperian.com.br): o acesso à API
+// é comercial — o consultor de vendas da Serasa cria a conta e envia o
+// clientId e o clientSecret. A autenticação é OAuth 2.0 no IAM da Serasa:
+// POST /security/iam/v1/client-identities/login com Basic Auth
+// (clientId:clientSecret em base64); o bearer token devolvido vale 1 hora
+// e é reutilizado até quase expirar.
+// ATENÇÃO — o que ainda não é público e precisa ser confirmado com o
+// consultor quando as credenciais chegarem: o endpoint exato da consulta
+// de crédito PF (relatórios Crednet/Concentre/Relato/Credit Bureau estão
+// migrando do meio "String" para API; os layouts de retorno ficam no
+// Developer Portal, com acesso após o cadastro) e o formato exato do
+// corpo da requisição e da resposta. Por isso a URL do endpoint é
+// CONFIGURÁVEL nas configurações (aba Asaas → cartão "Serasa direto") e
+// o leitor da resposta aceita os formatos conhecidos (abaixo) — se a
+// resposta vier num formato diferente, a consulta fica guardada como
+// "consultado — aguardando leitura" e o administrador registra o
+// resultado manualmente, como já acontece na via Asaas. A consulta NUNCA
+// bloqueia o pedido sozinha: só informa o administrador, que decide.
+// O preço por consulta do Serasa direto não é público: vem na proposta
+// comercial do consultor (na consulta pela web, a Serasa vende pacotes
+// de créditos; os valores aparecem no site ao escolher o pacote).
+async function getSerasaDirectSettings() {
+  const row = await db.prepare('SELECT * FROM serasa_direct_settings WHERE id = 1').get();
+  if (row) return row;
+  if (process.env.SERASA_DIRECT_CLIENT_ID && process.env.SERASA_DIRECT_CLIENT_SECRET) {
+    return {
+      client_id: process.env.SERASA_DIRECT_CLIENT_ID,
+      client_secret: process.env.SERASA_DIRECT_CLIENT_SECRET,
+      environment: process.env.SERASA_DIRECT_ENV || 'homologacao',
+      endpoint_url: process.env.SERASA_DIRECT_ENDPOINT_URL || null,
+    };
+  }
+  return null;
+}
+function serasaDirectPublicSettings() {
+  return getSerasaDirectSettings().then((s) => {
+    if (!s) return { configured: false, environment: 'homologacao', maskedClientId: null, endpointConfigured: false, endpointUrl: null };
+    return {
+      configured: true, environment: s.environment || 'homologacao',
+      maskedClientId: maskKey(s.client_id), endpointConfigured: !!(s.endpoint_url && String(s.endpoint_url).trim()),
+      endpointUrl: s.endpoint_url || null,
+    };
+  });
+}
+function serasaDirectHost(environment) {
+  // SERASA_DIRECT_BASE_URL existe só para testes locais com um servidor
+  // Serasa simulado; em produção ela não é definida e valem os hosts
+  // oficiais da Serasa Experian.
+  if (process.env.SERASA_DIRECT_BASE_URL) return process.env.SERASA_DIRECT_BASE_URL.replace(/\/$/, '');
+  return environment === 'producao'
+    ? 'https://api.serasaexperian.com.br'
+    : 'https://uat-api.serasaexperian.com.br';
+}
+// Token OAuth do IAM da Serasa, guardado em memória até quase expirar
+// (o token vale 1 hora, segundo a documentação do Developer Portal).
+let serasaDirectTokenCache = { token: null, expiresAt: 0, clientId: null };
+async function serasaDirectToken(settings) {
+  const now = Date.now();
+  if (serasaDirectTokenCache.token && serasaDirectTokenCache.expiresAt > now + 60000 &&
+      serasaDirectTokenCache.clientId === settings.client_id) {
+    return serasaDirectTokenCache.token;
+  }
+  const url = serasaDirectHost(settings.environment) + '/security/iam/v1/client-identities/login';
+  const basic = Buffer.from(`${settings.client_id}:${settings.client_secret}`).toString('base64');
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 30000);
+  try {
+    const res = await fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Authorization': `Basic ${basic}` },
+      signal: ctrl.signal,
+    });
+    const text = await res.text();
+    let data = null;
+    try { data = JSON.parse(text); } catch { /* resposta não-JSON */ }
+    if (!res.ok) {
+      const msg = (data && (data.message || data.error || data.error_description)) || `Serasa respondeu ${res.status}`;
+      throw new Error(msg);
+    }
+    const token = data && (data.accessToken || data.access_token || data.token || data.idToken);
+    if (!token) throw new Error('A resposta do login da Serasa não trouxe o token de acesso (campo accessToken). Confirme o formato com o consultor da Serasa.');
+    // O token vale 1 hora: o cache usa 55 minutos de segurança.
+    const ttlMs = (data && Number(data.expiresIn) > 0 ? Number(data.expiresIn) : 3600) * 1000;
+    serasaDirectTokenCache = { token, expiresAt: now + Math.min(ttlMs, 55 * 60 * 1000), clientId: settings.client_id };
+    return token;
+  } catch (e) {
+    if (e.name === 'AbortError') throw new Error('O login na Serasa demorou demais (timeout de 30 segundos).');
+    throw e;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+// Lê o resultado da consulta direta nos formatos conhecidos. Formato 1:
+// "Serasa Recomenda" (anotacoesNegativas com totais de PEFIN/REFIN,
+// dívida vencida e protesto, e bloco score). Formato 2: genérico
+// (possui_restricao + ocorrencias com valor + scores). Se nenhum dos dois
+// for reconhecido, devolve nulos — a consulta fica como "aguardando
+// leitura" e o administrador registra o resultado manualmente.
+function parseSerasaDirectResult(data) {
+  if (!data || typeof data !== 'object') return { negativado: null, debtsCount: null, totalAmount: null, score: null };
+  const num = (v) => { const n = Number(v); return Number.isFinite(n) ? n : null; };
+  let debtsCount = null, totalAmount = null, score = null, negativado = null;
+  const an = data.anotacoesNegativas || data.negativeAnnotations || null;
+  if (an && typeof an === 'object') {
+    const counts = [an.quantidadeTotalPefin, an.quantidadeTotalRefin, an.quantidadeTotalDividaVencida, an.quantidadeTotalProtesto].map(num);
+    const totals = [an.valorTotalPefin, an.valorTotalRefin, an.valorTotalDividaVencida, an.valorTotalProtesto].map(num);
+    if (counts.some((c) => c !== null) || totals.some((t) => t !== null)) {
+      debtsCount = counts.reduce((s, c) => s + (c || 0), 0);
+      totalAmount = round2(totals.reduce((s, t) => s + (t || 0), 0));
+      negativado = debtsCount > 0;
+    }
+  }
+  if (negativado === null && typeof data.possui_restricao === 'boolean') {
+    negativado = data.possui_restricao;
+    if (Array.isArray(data.ocorrencias)) {
+      debtsCount = data.ocorrencias.length;
+      totalAmount = round2(data.ocorrencias.reduce((s, o) => s + (num(o && o.valor) || 0), 0));
+    } else { debtsCount = negativado ? 1 : 0; totalAmount = negativado ? null : 0; }
+  }
+  const sc = data.score;
+  if (sc && typeof sc === 'object') score = num(sc.score ?? sc.value ?? sc.scoreValue);
+  else score = num(data.score);
+  if (Array.isArray(data.scores) && data.scores.length) score = num(data.scores[0].score ?? data.scores[0].value) ?? score;
+  return { negativado, debtsCount, totalAmount, score };
+}
+async function runSerasaDirectCreditCheck(settings, cpf) {
+  const endpointUrl = String(settings.endpoint_url || '').trim();
+  if (!endpointUrl) throw new Error('URL do endpoint da consulta Serasa direta não configurada. Cole a URL informada pelo consultor da Serasa nas configurações (aba Asaas → cartão "Serasa direto").');
+  let url;
+  try { url = new URL(endpointUrl); } catch { throw new Error('URL do endpoint da consulta Serasa direta inválida. Confira a URL informada pelo consultor da Serasa.'); }
+  if (url.protocol !== 'https:' && url.protocol !== 'http:') throw new Error('URL do endpoint da consulta Serasa direta inválida (precisa começar com https://).');
+  const token = await serasaDirectToken(settings);
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 45000);
+  try {
+    const res = await fetch(url.toString(), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${token}` },
+      body: JSON.stringify({ cpf: digits(cpf) }),
+      signal: ctrl.signal,
+    });
+    const text = await res.text();
+    let data = null;
+    try { data = JSON.parse(text); } catch { /* resposta não-JSON */ }
+    if (!res.ok) {
+      const msg = (data && (data.message || data.error || data.error_description)) || `Serasa respondeu ${res.status}`;
+      throw new Error(msg);
+    }
+    return { data, parsed: parseSerasaDirectResult(data) };
+  } catch (e) {
+    if (e.name === 'AbortError') throw new Error('A consulta ao Serasa demorou demais (timeout de 45 segundos).');
+    throw e;
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 // ------------------------------------------------------------- loan helpers
@@ -939,9 +1109,12 @@ async function buildCustomerOverview(cpfRaw) {
       updatedAt: sync ? sync.updated_at : null,
     },
     delinquency,
-    // Última consulta de crédito (Serasa via Asaas) deste CPF — null quando
-    // nunca foi consultado. O selo da ficha usa este campo.
+    // Última consulta de crédito (Serasa via Asaas ou Serasa direto) deste
+    // CPF — null quando nunca foi consultado. O selo da ficha usa este
+    // campo; serasaDirectConfigured diz se o botão do Serasa direto pode
+    // ser usado.
     creditCheck: creditCheckPublic(await latestCreditCheck(cpf)),
+    serasaDirectConfigured: !!((await getSerasaDirectSettings()) || {}).client_id,
     applications,
     loans,
     totals: {
@@ -2823,8 +2996,103 @@ route('POST', '/api/admin/credit-check', async (req, res) => {
 route('GET', '/api/admin/credit-check/:cpf', async (req, res, params) => {
   const a = await adminFromSession(req, res); if (!a) return;
   const settings = await getAsaasSettings();
+  const sd = await getSerasaDirectSettings();
   const row = await latestCreditCheck(params.cpf);
-  sendJSON(res, 200, { ok: true, check: creditCheckPublic(row), asaasConnected: !!(settings && settings.api_key) });
+  sendJSON(res, 200, { ok: true, check: creditCheckPublic(row), asaasConnected: !!(settings && settings.api_key), serasaDirectConfigured: !!(sd && sd.client_id && sd.client_secret) });
+});
+
+// ------------------------------------------- Serasa direto (Serasa Experian)
+// GET /api/admin/serasa-direct-settings — se o Serasa direto está
+// configurado (o segredo nunca volta para o navegador). POST — salva
+// clientId, clientSecret, ambiente e a URL do endpoint de consulta
+// (exige a senha do administrador, como a chave do Asaas).
+// POST /api/admin/serasa-direct-settings/test — testa só o login OAuth
+// (não faz consulta e não cobra nada). As credenciais chegam do
+// consultor de vendas da Serasa após o contrato comercial.
+route('GET', '/api/admin/serasa-direct-settings', async (req, res) => {
+  const a = await adminFromSession(req, res); if (!a) return;
+  sendJSON(res, 200, { ok: true, settings: await serasaDirectPublicSettings() });
+});
+
+route('POST', '/api/admin/serasa-direct-settings', async (req, res) => {
+  const a = await adminFromSession(req, res); if (!a) return;
+  const b = await readBody(req);
+  if (hashPassword(b.adminPassword || '', a.admin.salt) !== a.admin.password_hash) {
+    return sendError(res, 401, 'Senha do administrador não confere.');
+  }
+  const clientId = String(b.clientId || '').trim();
+  const clientSecret = String(b.clientSecret || '').trim();
+  const environment = b.environment === 'producao' ? 'producao' : 'homologacao';
+  const endpointUrl = String(b.endpointUrl || '').trim();
+  if (!clientId || !clientSecret) {
+    return sendError(res, 400, 'Informe o Client ID e o Client Secret do Serasa direto (enviados pelo consultor de vendas da Serasa).');
+  }
+  if (endpointUrl) {
+    let u = null;
+    try { u = new URL(endpointUrl); } catch {}
+    if (!u || (u.protocol !== 'https:' && u.protocol !== 'http:')) {
+      return sendError(res, 400, 'A URL do endpoint de consulta é inválida (precisa começar com https://).');
+    }
+  }
+  const now = nowISO();
+  await db.prepare(`INSERT INTO serasa_direct_settings (id, client_id, client_secret, environment, endpoint_url, created_at, updated_at)
+    VALUES (1, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(id) DO UPDATE SET client_id = excluded.client_id, client_secret = excluded.client_secret,
+    environment = excluded.environment, endpoint_url = excluded.endpoint_url, updated_at = excluded.updated_at`)
+    .run(clientId, clientSecret, environment, endpointUrl || null, now, now);
+  sendJSON(res, 200, { ok: true, settings: await serasaDirectPublicSettings() });
+});
+
+route('POST', '/api/admin/serasa-direct-settings/test', async (req, res) => {
+  const a = await adminFromSession(req, res); if (!a) return;
+  const s = await getSerasaDirectSettings();
+  if (!s || !s.client_id || !s.client_secret) return sendError(res, 400, 'Serasa direto não configurado. Salve o Client ID e o Client Secret primeiro.');
+  try {
+    await serasaDirectToken(s);
+    sendJSON(res, 200, { ok: true });
+  } catch (e) {
+    sendError(res, 400, `O login na Serasa falhou: ${e.message} Confira o Client ID, o Client Secret e o ambiente (Homologação ou Produção) com o consultor da Serasa.`);
+  }
+});
+
+// POST /api/admin/credit-check/serasa-direct {cpf} — consulta o CPF no
+// Serasa Experian direto (OAuth + endpoint configurável) e guarda o
+// resultado na mesma tabela das consultas via Asaas, com
+// provider='serasa-direct'. Se a resposta trouxer o resumo das dívidas
+// (PEFIN/REFIN/protesto e score), o resultado já fica registrado; se
+// não trouxer, a consulta fica como "aguardando leitura" e o
+// administrador registra o resultado manualmente. Nunca bloqueia o
+// pedido sozinha.
+route('POST', '/api/admin/credit-check/serasa-direct', async (req, res) => {
+  const a = await adminFromSession(req, res); if (!a) return;
+  const b = await readBody(req);
+  const cpf = digits(b.cpf);
+  if (cpf.length !== 11) return sendError(res, 400, 'Informe um CPF válido com 11 dígitos.');
+  const settings = await getSerasaDirectSettings();
+  if (!settings || !settings.client_id || !settings.client_secret) {
+    return sendError(res, 400, 'Serasa direto não configurado. Salve o Client ID e o Client Secret nas configurações (aba Asaas → cartão "Serasa direto").');
+  }
+  const now = nowISO();
+  try {
+    const { data, parsed } = await runSerasaDirectCreditCheck(settings, cpf);
+    const reportId = (data && (data.numero_proposta || data.proposalNumber || data.id)) || null;
+    const details = JSON.stringify({ provider: 'serasa-direct', endpoint: String(settings.endpoint_url || ''), raw: data });
+    const ins = await db.prepare(`INSERT INTO credit_checks (cpf, report_id, status, provider, negativado, debts_count, total_amount, score, details, checked_at, checked_by_admin_id, created_at, updated_at)
+      VALUES (?, ?, 'consultado', 'serasa-direct', ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+      .run(cpf, reportId ? String(reportId) : null,
+        parsed.negativado === null ? null : (parsed.negativado ? 1 : 0),
+        parsed.debtsCount, parsed.totalAmount === null ? null : round2(parsed.totalAmount), parsed.score,
+        details, now, a.admin.id, now, now);
+    await db.prepare('INSERT INTO admin_audit (action, admin_id, target_loan_id, amount, details, created_at) VALUES (?, ?, NULL, NULL, ?, ?)')
+      .run('credit_check', a.admin.id, `Consulta Serasa direto do CPF ${fmtCPF(cpf)}${parsed.negativado === true ? ` — negativado, ${parsed.debtsCount} dívida(s), total ${fmtBRL(parsed.totalAmount || 0)}` : parsed.negativado === false ? ' — sem dívidas encontradas' : ' — aguardando leitura do resultado'} em ${now}.`, now);
+    const row = await db.prepare('SELECT * FROM credit_checks WHERE id = ?').get(Number(ins.lastInsertRowid));
+    sendJSON(res, 200, { ok: true, check: creditCheckPublic(row) });
+  } catch (e) {
+    await db.prepare(`INSERT INTO credit_checks (cpf, status, provider, error_message, checked_at, checked_by_admin_id, created_at, updated_at)
+      VALUES (?, 'erro', 'serasa-direct', ?, ?, ?, ?, ?)`)
+      .run(cpf, e.message, now, a.admin.id, now, now);
+    sendError(res, 400, `A consulta ao Serasa direto falhou: ${e.message} Se as credenciais ou o endpoint estiverem errados, confira com o consultor da Serasa.`);
+  }
 });
 
 route('POST', '/api/admin/credit-check/:id/result', async (req, res, params) => {

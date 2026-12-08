@@ -789,5 +789,154 @@ function startServer(extraEnv) {
   check('frontend tem consulta Serasa na análise do pedido', html2.includes('app-credit'), null);
   check('frontend tem cartão da consulta na aba Asaas', html2.includes('Consulta de crédito (Serasa)'), null);
 
+  console.log('== 19. consulta de crédito (Serasa direto simulado) ==');
+  // Serasa simulado em HTTP local: login OAuth no IAM (Basic Auth com
+  // clientId:clientSecret, devolve bearer token de 1 hora) e o endpoint
+  // de consulta de crédito (resposta no formato "Serasa Recomenda":
+  // anotacoesNegativas com totais de PEFIN/REFIN e bloco score).
+  const MOCK_SERASA_PORT = 3459;
+  let serasaLoginCount = 0;
+  const mockSerasa = http.createServer((req, res) => {
+    const u = new URL(req.url, 'http://127.0.0.1');
+    const send = (status, obj) => { res.writeHead(status, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(obj)); };
+    if (req.method === 'POST' && u.pathname === '/security/iam/v1/client-identities/login') {
+      serasaLoginCount++;
+      const want = 'Basic ' + Buffer.from('mock-serasa-client-id:mock-serasa-client-secret').toString('base64');
+      if (req.headers.authorization !== want) return send(401, { message: 'credenciais inválidas' });
+      return send(201, { accessToken: 'mock-serasa-token', tokenType: 'Bearer', expiresIn: 3600 });
+    }
+    if (req.method === 'POST' && u.pathname === '/consulta') {
+      if (req.headers.authorization !== 'Bearer mock-serasa-token') return send(401, { message: 'token inválido' });
+      let body = '';
+      req.on('data', (c) => { body += c; });
+      req.on('end', () => {
+        let parsed = {};
+        try { parsed = JSON.parse(body || '{}'); } catch {}
+        const cpf = String(parsed.cpf || '');
+        if (cpf === '11144477735') {
+          return send(200, {
+            numero_proposta: 'prop_mock_1',
+            anotacoesNegativas: {
+              quantidadeTotalPefin: 2, valorTotalPefin: 350.50,
+              quantidadeTotalRefin: 1, valorTotalRefin: 120.00,
+              quantidadeTotalDividaVencida: 0, valorTotalDividaVencida: 0,
+              quantidadeTotalProtesto: 0, valorTotalProtesto: 0,
+            },
+            score: { score: 420, probabilidadePagamento: 0.35, mensagemScore: 'Score baixo' },
+          });
+        }
+        if (cpf === '24681357928') {
+          return send(200, {
+            numero_proposta: 'prop_mock_2',
+            anotacoesNegativas: {
+              quantidadeTotalPefin: 0, valorTotalPefin: 0,
+              quantidadeTotalRefin: 0, valorTotalRefin: 0,
+              quantidadeTotalDividaVencida: 0, valorTotalDividaVencida: 0,
+              quantidadeTotalProtesto: 0, valorTotalProtesto: 0,
+            },
+            score: { score: 800, probabilidadePagamento: 0.92, mensagemScore: 'Score alto' },
+          });
+        }
+        if (cpf === '22233344405') return send(200, { formatoDesconhecido: true, detalhe: 'resposta sem o resumo das dívidas' });
+        return send(404, { message: 'CPF não encontrado no Serasa simulado' });
+      });
+      return;
+    }
+    send(404, { message: 'Rota não encontrada no Serasa simulado' });
+  });
+  await new Promise((resolve) => mockSerasa.listen(MOCK_SERASA_PORT, '127.0.0.1', resolve));
+  // O servidor precisa reiniciar com SERASA_DIRECT_BASE_URL apontando
+  // para o mock (o Asaas simulado da seção 18 já foi fechado).
+  server.kill('SIGTERM');
+  await new Promise((r) => setTimeout(r, 800));
+  server = await startServer({ SERASA_DIRECT_BASE_URL: `http://127.0.0.1:${MOCK_SERASA_PORT}` });
+  console.log('  servidor reiniciado contra o Serasa simulado');
+
+  // Guardas da consulta direta.
+  r = await api('/api/admin/credit-check/serasa-direct', { method: 'POST', body: JSON.stringify({ cpf: '11144477735' }) });
+  check('consultar Serasa direto sem token é 401', r.status === 401, r.data);
+  r = await api('/api/admin/credit-check/serasa-direct', { method: 'POST', body: JSON.stringify({ cpf: '11144477735' }) }, clientToken);
+  check('cliente comum consultar Serasa direto é 403', r.status === 403, r.data);
+  r = await api('/api/admin/credit-check/serasa-direct', { method: 'POST', body: JSON.stringify({ cpf: '11144477735' }) }, adminToken);
+  check('consultar Serasa direto sem configurar é 400', r.status === 400, r.data);
+  r = await api('/api/admin/serasa-direct-settings', { method: 'GET' }, adminToken);
+  check('config do Serasa direto começa vazia', r.status === 200 && r.data.settings && r.data.settings.configured === false, r.data);
+  r = await api('/api/admin/serasa-direct-settings', { method: 'GET' });
+  check('ver config do Serasa direto sem token é 401', r.status === 401, r.data);
+
+  // Salvar as credenciais: senha errada, campos faltando, URL inválida.
+  r = await api('/api/admin/serasa-direct-settings', { method: 'POST', body: JSON.stringify({ clientId: 'mock-serasa-client-id', clientSecret: 'mock-serasa-client-secret', environment: 'homologacao', endpointUrl: `http://127.0.0.1:${MOCK_SERASA_PORT}/consulta`, adminPassword: 'errada' }) }, adminToken);
+  check('salvar Serasa direto com senha errada é 401', r.status === 401, r.data);
+  r = await api('/api/admin/serasa-direct-settings', { method: 'POST', body: JSON.stringify({ clientId: 'mock-serasa-client-id', clientSecret: '', environment: 'homologacao', adminPassword: 'Admin123' }) }, adminToken);
+  check('salvar Serasa direto sem o segredo é 400', r.status === 400, r.data);
+  r = await api('/api/admin/serasa-direct-settings', { method: 'POST', body: JSON.stringify({ clientId: 'mock-serasa-client-id', clientSecret: 'x', environment: 'homologacao', endpointUrl: 'notaurl', adminPassword: 'Admin123' }) }, adminToken);
+  check('salvar Serasa direto com URL inválida é 400', r.status === 400, r.data);
+
+  // Credenciais erradas: o teste de login falha e a consulta também.
+  r = await api('/api/admin/serasa-direct-settings', { method: 'POST', body: JSON.stringify({ clientId: 'mock-serasa-client-id', clientSecret: 'segredo-errado', environment: 'homologacao', endpointUrl: `http://127.0.0.1:${MOCK_SERASA_PORT}/consulta`, adminPassword: 'Admin123' }) }, adminToken);
+  check('salvar Serasa direto com credencial errada ok (só valida no login)', r.status === 200 && r.data.ok, r.data);
+  r = await api('/api/admin/serasa-direct-settings/test', { method: 'POST', body: '{}' }, adminToken);
+  check('testar login do Serasa direto com credencial errada é 400', r.status === 400, r.data);
+  r = await api('/api/admin/credit-check/serasa-direct', { method: 'POST', body: JSON.stringify({ cpf: '11144477735' }) }, adminToken);
+  check('consultar Serasa direto com credencial errada é 400', r.status === 400, r.data);
+  r = await api('/api/admin/credit-check/11144477735', { method: 'GET' }, adminToken);
+  check('tentativa direta que falhou fica registrada como erro', r.status === 200 && r.data.check && r.data.check.status === 'erro' && r.data.check.provider === 'serasa-direct', r.data.check);
+
+  // Credenciais certas: o segredo nunca volta para o navegador.
+  r = await api('/api/admin/serasa-direct-settings', { method: 'POST', body: JSON.stringify({ clientId: 'mock-serasa-client-id', clientSecret: 'mock-serasa-client-secret', environment: 'homologacao', endpointUrl: `http://127.0.0.1:${MOCK_SERASA_PORT}/consulta`, adminPassword: 'Admin123' }) }, adminToken);
+  check('salvar Serasa direto ok', r.status === 200 && r.data.ok && r.data.settings.configured === true && r.data.settings.endpointConfigured === true, r.data);
+  r = await api('/api/admin/serasa-direct-settings', { method: 'GET' }, adminToken);
+  check('segredo do Serasa direto não volta na leitura (só máscara do client id)', r.status === 200 && !JSON.stringify(r.data).includes('mock-serasa-client-secret') && (r.data.settings.maskedClientId || '').endsWith('t-id'), r.data);
+
+  // Testar só o login (não consulta, não cobra): o token é gerado 1 vez.
+  // (contagem: 1 no teste com a credencial errada, 1 na consulta com a
+  // credencial errada, 1 agora com a credencial certa.)
+  r = await api('/api/admin/serasa-direct-settings/test', { method: 'POST', body: '{}' }, adminToken);
+  check('testar login do Serasa direto ok', r.status === 200 && r.data.ok && serasaLoginCount === 3, { status: r.status, logins: serasaLoginCount });
+
+  // Consulta com dívidas (Maria): o resumo já vem registrado (3 dívidas,
+  // total R$ 470,50, score 420) e o token é reutilizado (login só 2 vezes).
+  r = await api('/api/admin/credit-check/serasa-direct', { method: 'POST', body: JSON.stringify({ cpf: '11144477735' }) }, adminToken);
+  check('consultar Serasa direto da Maria ok (negativada, 3 dívidas)', r.status === 200 && r.data.ok && r.data.check && r.data.check.status === 'consultado' && r.data.check.provider === 'serasa-direct' && r.data.check.negativado === true && r.data.check.debtsCount === 3 && r.data.check.totalAmount === 470.5 && r.data.check.score === 420 && r.data.check.reportId === 'prop_mock_1', r.data);
+  check('token da Serasa reutilizado (sem novo login)', serasaLoginCount === 3, { logins: serasaLoginCount });
+
+  // Consulta sem dívidas: negativado false, 0 dívidas, score 800.
+  r = await api('/api/admin/credit-check/serasa-direct', { method: 'POST', body: JSON.stringify({ cpf: '24681357928' }) }, adminToken);
+  check('consultar Serasa direto sem dívidas ok', r.status === 200 && r.data.check.negativado === false && r.data.check.debtsCount === 0 && r.data.check.totalAmount === 0 && r.data.check.score === 800, r.data);
+
+  // Resposta em formato desconhecido: fica aguardando leitura e o
+  // administrador registra o resultado manualmente (mesmo fluxo da Asaas).
+  r = await api('/api/admin/credit-check/serasa-direct', { method: 'POST', body: JSON.stringify({ cpf: '22233344405' }) }, adminToken);
+  check('consultar Serasa direto com formato desconhecido fica aguardando leitura', r.status === 200 && r.data.check.status === 'consultado' && r.data.check.negativado === null, r.data);
+  const sdCheckId = r.data.check && r.data.check.id;
+  r = await api('/api/admin/credit-check/' + sdCheckId + '/result', { method: 'POST', body: JSON.stringify({ negativado: true, debtsCount: 1, totalAmount: 50 }) }, adminToken);
+  check('registrar resultado manual da consulta direta ok', r.status === 200 && r.data.check.negativado === true && r.data.check.debtsCount === 1 && r.data.check.totalAmount === 50, r.data);
+
+  // A última consulta e a ficha trazem o provedor Serasa direto.
+  r = await api('/api/admin/credit-check/11144477735', { method: 'GET' }, adminToken);
+  check('última consulta da Maria é Serasa direto', r.status === 200 && r.data.check && r.data.check.provider === 'serasa-direct' && r.data.check.negativado === true && r.data.serasaDirectConfigured === true, r.data);
+  r = await api('/api/admin/customers/11144477735/overview', { method: 'GET' }, adminToken);
+  check('ficha da Maria traz a consulta Serasa direto', r.status === 200 && r.data.creditCheck && r.data.creditCheck.provider === 'serasa-direct' && r.data.creditCheck.debtsCount === 3 && r.data.serasaDirectConfigured === true, r.data.creditCheck);
+  r = await api('/api/admin-audit', { method: 'GET' }, adminToken);
+  check('auditoria registra a consulta Serasa direto', (r.data.audit || []).some((a) => a.action === 'credit_check' && String(a.details || '').includes('Serasa direto')), (r.data.audit || []).map((a) => a.action));
+
+  // A via Asaas não foi quebrada: a tentativa antiga (erro) continua lá
+  // com o provedor asaas-serasa e a chave do Asaas continua salva.
+  r = await api('/api/admin/credit-check/13579246828', { method: 'GET' }, adminToken);
+  check('consulta antiga via Asaas continua registrada', r.status === 200 && r.data.check && r.data.check.status === 'erro' && r.data.check.provider === 'asaas-serasa' && r.data.asaasConnected === true, r.data.check);
+  r = await api('/api/asaas-settings', { method: 'GET' }, adminToken);
+  check('chave do Asaas continua configurada', r.status === 200 && r.data.settings && r.data.settings.configured === true, r.data.settings);
+
+  // Caminho de erro: Serasa fora do ar — a tentativa fica registrada.
+  await new Promise((resolve) => mockSerasa.close(resolve));
+  r = await api('/api/admin/credit-check/serasa-direct', { method: 'POST', body: JSON.stringify({ cpf: '13579246828' }) }, adminToken);
+  check('consultar Serasa direto com Serasa fora do ar é 400', r.status === 400, r.data);
+  r = await api('/api/admin/credit-check/13579246828', { method: 'GET' }, adminToken);
+  check('tentativa direta que falhou fica registrada como erro', r.status === 200 && r.data.check && r.data.check.status === 'erro' && r.data.check.provider === 'serasa-direct' && !!r.data.check.errorMessage, r.data.check);
+
+  // Frontend: o botão do Serasa direto e o cartão de credenciais existem.
+  check('frontend tem botão do Serasa direto', html2.includes('Consultar Serasa direto') && html2.includes('/api/admin/credit-check/serasa-direct'), null);
+  check('frontend tem cartão do Serasa direto na aba Asaas', html2.includes('Serasa direto (API)') && html2.includes('/api/admin/serasa-direct-settings'), null);
+
   server.kill('SIGTERM');
 })().catch((e) => { console.error('ERRO NO TESTE:', e); process.exit(1); });

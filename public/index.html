@@ -139,6 +139,50 @@ const BRL = (n) => Number(n || 0).toLocaleString('pt-BR', { style: 'currency', c
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const onlyDigits = (s) => String(s || '').replace(/\D/g, '');
 function fmtCPF(v) { const d = onlyDigits(v); return d.length === 11 ? `${d.slice(0,3)}.${d.slice(3,6)}.${d.slice(6,9)}-${d.slice(9)}` : v; }
+// Validação dos dígitos do CPF no navegador (mesma regra do servidor:
+// dígitos verificadores). Só confirma formato e dígitos — não consulta
+// nenhuma base externa.
+function validCPFClient(v) {
+  const d = onlyDigits(v);
+  if (d.length !== 11 || /^(\d)\1{10}$/.test(d)) return false;
+  const calc = (base, factor) => {
+    let sum = 0;
+    for (let i = 0; i < base.length; i++) sum += Number(base[i]) * (factor - i);
+    const r = sum % 11;
+    return r < 2 ? 0 : 11 - r;
+  };
+  return calc(d.slice(0, 9), 10) === Number(d[9]) && calc(d.slice(0, 10), 11) === Number(d[10]);
+}
+// Data de nascimento: data real, não no futuro, 18 anos ou mais. Devolve
+// '' quando está válida ou a mensagem do problema.
+function birthDateErrorClient(value) {
+  const s = String(value || '').trim();
+  if (!s) return 'Informe a data de nascimento.';
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(s);
+  if (!m) return 'Informe uma data de nascimento válida.';
+  const y = Number(m[1]), mo = Number(m[2]), d = Number(m[3]);
+  const dt = new Date(y, mo - 1, d);
+  if (dt.getFullYear() !== y || dt.getMonth() !== mo - 1 || dt.getDate() !== d) return 'Informe uma data de nascimento válida.';
+  const today = new Date(); today.setHours(0, 0, 0, 0);
+  if (dt > today) return 'A data de nascimento não pode ser no futuro.';
+  let age = today.getFullYear() - y;
+  if (today.getMonth() < mo - 1 || (today.getMonth() === mo - 1 && today.getDate() < d)) age--;
+  if (age < 18) return 'O empréstimo é só para maiores de 18 anos.';
+  return '';
+}
+// Mostra na hora se o CPF está certo ("CPF válido", verde) ou errado
+// ("CPF inválido, confira os números", vermelho) enquanto o cliente digita.
+function bindCpfFeedback(input, msgEl) {
+  if (!input || !msgEl) return;
+  const check = () => {
+    const d = onlyDigits(input.value);
+    if (d.length < 11) { msgEl.textContent = ''; return; }
+    if (validCPFClient(input.value)) { msgEl.textContent = 'CPF válido'; msgEl.style.color = 'var(--green-d)'; }
+    else { msgEl.textContent = 'CPF inválido, confira os números'; msgEl.style.color = 'var(--red)'; }
+  };
+  input.addEventListener('input', check);
+  input.addEventListener('blur', check);
+}
 function installmentOf(amount, n) { return Math.round((amount / n + 0.07 * amount) * 100) / 100; }
 // Parcelas permitidas na aprovação: 5, 10, 13, 15, 20, 25 ou 30 (máximo 30).
 const APPROVAL_INSTALLMENTS = [5, 10, 13, 15, 20, 25, 30];
@@ -339,16 +383,23 @@ function renderAuth(app) {
       <h3>Criar conta de cliente</h3>
       <label>Nome completo</label><input name="name" required>
       <label>CPF</label><input name="cpf" required>
+      <span id="reg-cpf-msg" class="small"></span>
+      <label>Data de nascimento</label><input name="birthDate" type="date" required>
+      <p class="small">O empréstimo é só para maiores de 18 anos.</p>
       <label>E-mail</label><input name="email" type="email" required>
       <label>Telefone com DDD</label><input name="phone" required>
       <label>Senha (mín. 6 caracteres)</label><input name="password" type="password" required minlength="6">
       <div style="margin-top:10px"><button class="btn" type="submit">Criar minha conta</button></div>
     </form>`;
+    bindCpfFeedback($('#f-reg input[name="cpf"]'), $('#reg-cpf-msg'));
     $('#f-reg').addEventListener('submit', async (e) => {
       e.preventDefault();
-      const fd = new FormData(e.target);
+      const fd = Object.fromEntries(new FormData(e.target));
+      if (!validCPFClient(fd.cpf)) { showErr('CPF inválido, confira os números.'); return; }
+      const be = birthDateErrorClient(fd.birthDate);
+      if (be) { showErr(be); return; }
       try {
-        const r = await api('/api/client-register', { method: 'POST', body: JSON.stringify(Object.fromEntries(fd)) });
+        const r = await api('/api/client-register', { method: 'POST', body: JSON.stringify(fd) });
         saveToken(r.token); state.role = 'client'; state.name = r.client.name; render();
       } catch (err) { showErr(err.message); }
     });
@@ -485,7 +536,9 @@ function renderClientRequest(body) {
         <div><label>Cidade</label><input name="addressCity" required value="${esc(p.addressCity || '')}"></div>
         <div><label>Estado (UF)</label><input name="addressState" required maxlength="2" value="${esc(p.addressState || '')}"></div>
         <div><label>Chave Pix para o depósito</label><input name="pixKey" required value="${esc(p.pixKey || '')}"></div>
+        ${p.birthDate ? '' : `<div><label>Data de nascimento</label><input name="birthDate" type="date" required></div>`}
       </div>
+      ${p.birthDate ? '' : '<p class="small">Complete sua data de nascimento para enviar o pedido. O empréstimo é só para maiores de 18 anos.</p>'}
       ${proofInputHTML()}
       ${idDocumentInputHTML()}
       <div style="margin-top:14px"><button class="btn" type="submit">Enviar para análise</button></div>
@@ -511,6 +564,11 @@ function renderClientRequest(body) {
     if (idDocument) fd.idDocument = idDocument;
     if (!p.hasIdDocument && !idDocument) { const m = $('#msg2'); m.innerHTML = `<div class="err">Envie o documento de identificação com foto (RG ou CNH).</div>`; return; }
     if (!fd.pixKey) { const m = $('#msg2'); m.innerHTML = `<div class="err">Informe a chave Pix para o depósito.</div>`; return; }
+    const bdInput = f.querySelector('input[name="birthDate"]');
+    if (bdInput) {
+      const be = birthDateErrorClient(bdInput.value);
+      if (be) { const m = $('#msg2'); m.innerHTML = `<div class="err">${esc(be)}</div>`; return; }
+    }
     try {
       const r = await api('/api/submit-application', { method: 'POST', body: JSON.stringify(fd) });
       showOk(`Pedido enviado para análise! Parcela de ${BRL(r.installmentAmount)}, total ${BRL(r.totalToPay)}.`);
@@ -786,7 +844,9 @@ function renderClientProfile(body) {
         <div><label>Cidade</label><input name="addressCity" value="${esc(p.addressCity || '')}"></div>
         <div><label>Estado (UF)</label><input name="addressState" maxlength="2" value="${esc(p.addressState || '')}"></div>
         <div><label>Chave Pix para o depósito</label><input name="pixKey" required value="${esc(p.pixKey || '')}"></div>
+        <div><label>Data de nascimento</label><input name="birthDate" type="date" value="${esc(p.birthDate || '')}"></div>
       </div>
+      ${p.birthDate ? '' : '<p class="small">Informe sua data de nascimento — o empréstimo é só para maiores de 18 anos. Sem ela, o próximo pedido vai pedir a data.</p>'}
       ${p.hasProof ? `<p class="small">Comprovante salvo: ${esc(p.proofFileName || '')} — <button type="button" class="btn ghost sm" id="btn-view-proof">Ver comprovante</button></p>` : '<p class="small">Nenhum comprovante salvo.</p>'}
       ${proofInputHTML()}
       ${p.hasIdDocument ? `<p class="small">Documento de identificação salvo: ${esc(p.idDocumentFileName || '')} — <button type="button" class="btn ghost sm" id="btn-view-id-document">Ver documento</button></p>` : '<p class="small">Nenhum documento de identificação salvo.</p>'}
@@ -816,6 +876,10 @@ function renderClientProfile(body) {
   $('#f-prof').addEventListener('submit', async (e) => {
     e.preventDefault();
     const fd = Object.fromEntries(new FormData(e.target));
+    if (fd.birthDate) {
+      const be = birthDateErrorClient(fd.birthDate);
+      if (be) { const m = $('#msg2'); m.innerHTML = `<div class="err">${esc(be)}</div>`; return; }
+    }
     const proof = await readProofFile($('#f-proof'));
     if (proof) fd.proof = proof;
     const idDocument = await readProofFile($('#f-id-document'));
@@ -1516,6 +1580,7 @@ async function openCustomerOverview(cpf) {
   <div id="ov-msg"></div>
   <h3>Cadastro no Agora</h3>
   <p class="small">${esc(addr) || 'Endereço não informado.'}</p>
+  <p class="small">Data de nascimento: ${p.birthDate ? fmtDate(p.birthDate) + (p.age !== null && p.age !== undefined ? ` (${p.age} anos)` : '') : 'não informada'}</p>
   <p class="small">Depósito via Pix: ${esc(p.pixKey || 'não informado')}</p>
   <p class="small">Comprovante de endereço: ${p.hasProof ? esc(p.proofFileName || 'enviado') : 'não enviado'} ${p.hasProof ? `— <button class="btn ghost sm" id="btn-ov-proof">Ver comprovante</button>` : ''}</p>
   <div id="ov-doc-proof"></div>

@@ -312,6 +312,9 @@ async function initDb() {
   try { await db.exec('ALTER TABLE loan_applications ADD COLUMN id_document_data TEXT'); } catch {}
   try { await db.exec('ALTER TABLE loan_applications ADD COLUMN id_document_filename TEXT'); } catch {}
   try { await db.exec('ALTER TABLE loan_applications ADD COLUMN id_document_mimetype TEXT'); } catch {}
+  // Data de nascimento do cliente (cadastro). Perfis antigos ficam sem a
+  // data (NULL) até o cliente completar em "Meus dados" ou no próximo pedido.
+  try { await db.exec('ALTER TABLE client_profiles ADD COLUMN birth_date TEXT'); } catch {}
   // Devolução de valores / estorno: pedidos feitos pelo cliente no chat,
   // sempre pendentes de aprovação do administrador (nunca automático).
   // status: 'pending' (aguardando análise), 'refunded' (estornado no
@@ -511,6 +514,34 @@ function validCPF(cpfRaw) {
 }
 function validEmail(email) {
   return /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(String(email || ''));
+}
+// Data de nascimento: formato AAAA-MM-DD, data real (o dia precisa
+// existir no mês), não pode ser no futuro e o cliente precisa ter 18
+// anos ou mais — o empréstimo é só para maiores de idade.
+function validBirthDate(value) {
+  const s = String(value || '').trim();
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(s);
+  if (!m) return { ok: false, error: 'Informe a data de nascimento (dia, mês e ano).' };
+  const y = Number(m[1]), mo = Number(m[2]), d = Number(m[3]);
+  const dt = new Date(y, mo - 1, d);
+  if (dt.getFullYear() !== y || dt.getMonth() !== mo - 1 || dt.getDate() !== d) {
+    return { ok: false, error: 'Informe uma data de nascimento válida.' };
+  }
+  const today = new Date(); today.setHours(0, 0, 0, 0);
+  if (dt > today) return { ok: false, error: 'A data de nascimento não pode ser no futuro.' };
+  let age = today.getFullYear() - y;
+  if (today.getMonth() < mo - 1 || (today.getMonth() === mo - 1 && today.getDate() < d)) age--;
+  if (age < 18) return { ok: false, error: 'O empréstimo é só para maiores de 18 anos.' };
+  return { ok: true, date: s };
+}
+function ageFromBirthDate(value) {
+  const v = validBirthDate(value);
+  if (!v.ok) return null;
+  const [y, mo, d] = v.date.split('-').map(Number);
+  const today = new Date();
+  let age = today.getFullYear() - y;
+  if (today.getMonth() + 1 < mo || (today.getMonth() + 1 === mo && today.getDate() < d)) age--;
+  return age;
 }
 function fmtCPF(cpf) {
   const d = digits(cpf);
@@ -744,8 +775,8 @@ function pixKeyType(key) {
   return 'EVP';
 }
 async function syncAsaasCustomer(data) {
-  // data: {name, cpf, email, phone, address_cep, address_street, address_number,
-  //  address_neighborhood, address_city, address_state, pix_key}
+  // data: {name, cpf, email, phone, birth_date, address_cep, address_street,
+  //  address_number, address_neighborhood, address_city, address_state, pix_key}
   // A sincronização com o Asaas não usa conta bancária: o depósito é só
   // via chave Pix.
   const settings = await getAsaasSettings();
@@ -753,6 +784,17 @@ async function syncAsaasCustomer(data) {
   if (!settings || !settings.api_key) {
     await upsertAsaasSync(cpf, 'pending', null, 'Asaas não conectado.');
     return { ok: false, pending: true };
+  }
+  // A data de nascimento vai para o Asaas (campo birthDate) sempre que o
+  // app a conhece — mesmo quando o chamador não a passou (ex.: sincronizar
+  // pela aba Asaas): ela é buscada no perfil do cliente.
+  let birthDate = data.birth_date || null;
+  if (!birthDate) {
+    const acc = await db.prepare('SELECT id FROM client_accounts WHERE cpf = ?').get(cpf);
+    if (acc) {
+      const prof = await profileRow(acc.id);
+      if (prof && prof.birth_date) birthDate = prof.birth_date;
+    }
   }
   try {
     const found = await asaasRequest(settings, 'GET', `/customers?cpfCnpj=${cpf}`);
@@ -765,6 +807,7 @@ async function syncAsaasCustomer(data) {
       cpfCnpj: cpf,
       email: data.email || undefined,
       mobilePhone: data.phone || undefined,
+      birthDate: birthDate || undefined,
       postalCode: data.address_cep ? digits(data.address_cep) : undefined,
       address: data.address_street || undefined,
       addressNumber: data.address_number || undefined,
@@ -1153,6 +1196,8 @@ async function buildCustomerOverview(cpfRaw) {
       addressCity: src ? src.address_city : null,
       addressState: src ? src.address_state : null,
       pixKey: src ? src.pix_key : null,
+      birthDate: profile ? profile.birth_date || null : null,
+      age: profile && profile.birth_date ? ageFromBirthDate(profile.birth_date) : null,
       hasProof: !!((profile && (profile.proof_data || profile.proof_path)) || (lastApp && (lastApp.proof_data || lastApp.proof_path))),
       proofFileName: (profile && profile.proof_filename) || (lastApp && lastApp.proof_filename) || null,
       hasIdDocument: !!((profile && profile.id_document_data) || (lastApp && lastApp.id_document_data)),
@@ -1283,21 +1328,33 @@ route('POST', '/api/client-register', async (req, res) => {
   const cpf = digits(b.cpf);
   const email = String(b.email || '').trim().toLowerCase();
   const phone = digits(b.phone);
-  if (name.length < 3 || !validCPF(cpf) || !validEmail(email) || phone.length < 10 || !b.password || b.password.length < 6) {
-    return sendError(res, 400, 'Confira os dados: nome completo, CPF válido, e-mail válido, telefone com DDD e senha com pelo menos 6 caracteres.');
-  }
+  // Erros separados por campo: o cliente precisa saber exatamente o que
+  // está errado — principalmente o CPF, que é validado pelos dígitos
+  // verificadores ("CPF inválido, confira os números").
+  if (name.length < 3) return sendError(res, 400, 'Informe o nome completo.');
+  if (!validCPF(cpf)) return sendError(res, 400, 'CPF inválido, confira os números.');
+  if (!validEmail(email)) return sendError(res, 400, 'Informe um e-mail válido.');
+  if (phone.length < 10) return sendError(res, 400, 'Informe o telefone com DDD.');
+  if (!b.password || b.password.length < 6) return sendError(res, 400, 'A senha precisa ter pelo menos 6 caracteres.');
+  const bd = validBirthDate(b.birthDate);
+  if (!bd.ok) return sendError(res, 400, bd.error);
   const dup = await db.prepare('SELECT id FROM client_accounts WHERE cpf = ? OR email = ? OR phone = ?').get(cpf, email, phone);
   if (dup) return sendError(res, 400, 'Já existe um cadastro com este CPF, e-mail ou telefone.');
   const salt = newSalt();
   const info = await db.prepare('INSERT INTO client_accounts (name, cpf, email, phone, password_hash, salt, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)')
     .run(name, cpf, email, phone, hashPassword(b.password, salt), salt, nowISO());
-  const token = await createSession('client', Number(info.lastInsertRowid));
+  const accountId = Number(info.lastInsertRowid);
+  // A data de nascimento já vai para o perfil no cadastro, para aparecer
+  // em "Meus dados" e na ficha do administrador desde o primeiro acesso.
+  await db.prepare('INSERT INTO client_profiles (client_account_id, birth_date, updated_at) VALUES (?, ?, ?)')
+    .run(accountId, bd.date, nowISO());
+  const token = await createSession('client', accountId);
   // Sincroniza com a área de clientes do Asaas. É aguardado (await) de
   // propósito: na Vercel serverless, o trabalho iniciado sem await pode ser
   // interrompido quando a resposta é enviada, e a migração nunca acontecia.
   // A sincronização nunca trava o cadastro: erros viram status 'failed'.
-  try { await syncAsaasCustomer({ name, cpf, email, phone }); } catch {}
-  sendJSON(res, 200, { ok: true, token, client: { id: Number(info.lastInsertRowid), name, cpf, email, phone } });
+  try { await syncAsaasCustomer({ name, cpf, email, phone, birth_date: bd.date }); } catch {}
+  sendJSON(res, 200, { ok: true, token, client: { id: accountId, name, cpf, email, phone, birthDate: bd.date } });
 });
 
 route('POST', '/api/recover-password', async (req, res) => {
@@ -1359,6 +1416,7 @@ route('GET', '/api/my-account', async (req, res) => {
       addressNumber: profile.address_number, addressComplement: profile.address_complement,
       addressNeighborhood: profile.address_neighborhood, addressCity: profile.address_city,
       addressState: profile.address_state, pixKey: profile.pix_key,
+      birthDate: profile.birth_date || null,
       hasProof: !!(profile.proof_data || profile.proof_path), proofFileName: profile.proof_filename,
       hasIdDocument: !!profile.id_document_data, idDocumentFileName: profile.id_document_filename,
     } : null,
@@ -1490,7 +1548,16 @@ route('POST', '/api/update-client-profile', async (req, res) => {
     try { idDocument = saveIdDocument(b.idDocument); } catch (e) { return sendError(res, 400, e.message); }
   }
   const old = await profileRow(c.id);
+  // Data de nascimento: o cliente pode completar (perfil antigo, sem a
+  // data) ou corrigir. Quando enviada, é validada como no cadastro.
+  let birthDate = old && old.birth_date;
+  if (b.birthDate !== undefined && b.birthDate !== null && String(b.birthDate).trim() !== '') {
+    const bd = validBirthDate(b.birthDate);
+    if (!bd.ok) return sendError(res, 400, bd.error);
+    birthDate = bd.date;
+  }
   const row = {
+    birth_date: birthDate,
     address_cep: b.addressCep || (old && old.address_cep),
     address_street: b.addressStreet || (old && old.address_street),
     address_number: b.addressNumber || (old && old.address_number),
@@ -1508,12 +1575,13 @@ route('POST', '/api/update-client-profile', async (req, res) => {
     id_document_mimetype: idDocument ? idDocument.mimetype : (old && old.id_document_mimetype),
   };
   if (!row.pix_key) return sendError(res, 400, 'Informe a chave Pix para o depósito.');
-  await db.prepare(`INSERT INTO client_profiles (client_account_id, address_cep, address_street, address_number,
+  await db.prepare(`INSERT INTO client_profiles (client_account_id, birth_date, address_cep, address_street, address_number,
     address_complement, address_neighborhood, address_city, address_state,
     pix_key, proof_path, proof_data, proof_filename, proof_mimetype,
     id_document_data, id_document_filename, id_document_mimetype, updated_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    ON CONFLICT(client_account_id) DO UPDATE SET address_cep = excluded.address_cep,
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(client_account_id) DO UPDATE SET birth_date = excluded.birth_date,
+    address_cep = excluded.address_cep,
     address_street = excluded.address_street, address_number = excluded.address_number,
     address_complement = excluded.address_complement, address_neighborhood = excluded.address_neighborhood,
     address_city = excluded.address_city, address_state = excluded.address_state,
@@ -1523,7 +1591,7 @@ route('POST', '/api/update-client-profile', async (req, res) => {
     id_document_data = excluded.id_document_data,
     id_document_filename = excluded.id_document_filename, id_document_mimetype = excluded.id_document_mimetype,
     updated_at = excluded.updated_at`)
-    .run(c.id, row.address_cep, row.address_street, row.address_number, row.address_complement,
+    .run(c.id, row.birth_date, row.address_cep, row.address_street, row.address_number, row.address_complement,
       row.address_neighborhood, row.address_city, row.address_state,
       row.pix_key, row.proof_path, row.proof_data, row.proof_filename,
       row.proof_mimetype, row.id_document_data, row.id_document_filename, row.id_document_mimetype, nowISO());
@@ -1533,13 +1601,14 @@ route('POST', '/api/update-client-profile', async (req, res) => {
   try {
     await syncAsaasCustomer({
       name: c.name, cpf: c.cpf, email: c.email, phone: c.phone,
+      birth_date: row.birth_date,
       address_cep: row.address_cep, address_street: row.address_street,
       address_number: row.address_number, address_neighborhood: row.address_neighborhood,
       address_city: row.address_city, address_state: row.address_state,
       pix_key: row.pix_key,
     });
   } catch {}
-  sendJSON(res, 200, { ok: true, profile: { ...row, hasProof: !!(row.proof_data || row.proof_path), hasIdDocument: !!row.id_document_data } });
+  sendJSON(res, 200, { ok: true, profile: { ...row, birthDate: row.birth_date, hasProof: !!(row.proof_data || row.proof_path), hasIdDocument: !!row.id_document_data } });
 });
 
 route('GET', '/api/my-proof', async (req, res) => {
@@ -1581,6 +1650,7 @@ route('POST', '/api/sync-my-asaas', async (req, res) => {
   const p = await profileRow(c.id);
   const r = await syncAsaasCustomer({
     name: c.name, cpf: c.cpf, email: c.email, phone: c.phone,
+    birth_date: p && p.birth_date,
     address_cep: p && p.address_cep, address_street: p && p.address_street,
     address_number: p && p.address_number, address_neighborhood: p && p.address_neighborhood,
     address_city: p && p.address_city, address_state: p && p.address_state,
@@ -1602,8 +1672,11 @@ route('POST', '/api/submit-application', async (req, res) => {
   const phone = digits(b.phone || (account && account.phone));
   const amount = Number(b.amount);
   const installments = parseInt(b.installments, 10);
-  if (fullName.length < 3 || !validCPF(cpf) || !validEmail(email) || phone.length < 10) {
-    return sendError(res, 400, 'Confira os dados pessoais: nome completo, CPF válido, e-mail e telefone.');
+  if (!validCPF(cpf)) {
+    return sendError(res, 400, 'CPF inválido, confira os números.');
+  }
+  if (fullName.length < 3 || !validEmail(email) || phone.length < 10) {
+    return sendError(res, 400, 'Confira os dados pessoais: nome completo, e-mail e telefone.');
   }
   if (!amount || amount < 10 || amount > 500) {
     return sendError(res, 400, 'O valor mínimo, sob análise de crédito, é R$ 10,00 e o máximo é R$ 500,00.');
@@ -1619,6 +1692,19 @@ route('POST', '/api/submit-application', async (req, res) => {
     return sendError(res, 400, `Seu limite aprovado é de ${fmtBRL(limit.limit_amount)}. Peça até esse valor.`);
   }
   const profile = account ? await profileRow(account.id) : null;
+  // Data de nascimento: quem já tem no perfil não precisa informar de
+  // novo. Cliente antigo, sem a data, precisa informar aqui no pedido
+  // (ou completar antes em "Meus dados") — sem travar sem orientação:
+  // a mensagem diz onde completar.
+  let birthDate = (profile && profile.birth_date) || null;
+  if (b.birthDate !== undefined && b.birthDate !== null && String(b.birthDate).trim() !== '') {
+    const bd = validBirthDate(b.birthDate);
+    if (!bd.ok) return sendError(res, 400, bd.error);
+    birthDate = bd.date;
+  }
+  if (!birthDate) {
+    return sendError(res, 400, 'Informe sua data de nascimento. Você pode completar em “Meus dados” ou informar aqui no pedido.');
+  }
   const address = {
     cep: b.addressCep || (profile && profile.address_cep),
     street: b.addressStreet || (profile && profile.address_street),
@@ -1666,12 +1752,13 @@ route('POST', '/api/submit-application', async (req, res) => {
   const appId = Number(info.lastInsertRowid);
   // Salva/atualiza o perfil do cliente com os dados da solicitação.
   if (account) {
-    await db.prepare(`INSERT INTO client_profiles (client_account_id, address_cep, address_street, address_number,
+    await db.prepare(`INSERT INTO client_profiles (client_account_id, birth_date, address_cep, address_street, address_number,
       address_complement, address_neighborhood, address_city, address_state,
       pix_key, proof_path, proof_data, proof_filename, proof_mimetype,
       id_document_data, id_document_filename, id_document_mimetype, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      ON CONFLICT(client_account_id) DO UPDATE SET address_cep = excluded.address_cep,
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(client_account_id) DO UPDATE SET birth_date = excluded.birth_date,
+      address_cep = excluded.address_cep,
       address_street = excluded.address_street, address_number = excluded.address_number,
       address_complement = excluded.address_complement, address_neighborhood = excluded.address_neighborhood,
       address_city = excluded.address_city, address_state = excluded.address_state,
@@ -1681,7 +1768,7 @@ route('POST', '/api/submit-application', async (req, res) => {
       id_document_data = excluded.id_document_data,
       id_document_filename = excluded.id_document_filename, id_document_mimetype = excluded.id_document_mimetype,
       updated_at = excluded.updated_at`)
-      .run(account.id, address.cep, address.street, address.number, address.complement,
+      .run(account.id, birthDate, address.cep, address.street, address.number, address.complement,
         address.neighborhood, address.city, address.state,
         pixKey, proof.filename, proof.data, proof.filename, proof.mimetype,
         idDocument.data, idDocument.filename, idDocument.mimetype, nowISO());
@@ -1692,6 +1779,7 @@ route('POST', '/api/submit-application', async (req, res) => {
   try {
     await syncAsaasCustomer({
       name: fullName, cpf, email, phone,
+      birth_date: birthDate,
       address_cep: address.cep, address_street: address.street, address_number: address.number,
       address_neighborhood: address.neighborhood, address_city: address.city, address_state: address.state,
       pix_key: pixKey,
@@ -1778,12 +1866,13 @@ async function clientPaidInstallmentsForChat(client) {
 }
 
 function profileMissingItems(profile) {
-  if (!profile) return ['endereço completo', 'chave Pix', 'comprovante de endereço', 'documento de identificação'];
+  if (!profile) return ['endereço completo', 'chave Pix', 'comprovante de endereço', 'documento de identificação', 'data de nascimento'];
   const missing = [];
   if (!profile.address_cep || !profile.address_street || !profile.address_number || !profile.address_neighborhood || !profile.address_city || !profile.address_state) missing.push('endereço completo');
   if (!profile.pix_key) missing.push('chave Pix');
   if (!(profile.proof_data || profile.proof_path)) missing.push('comprovante de endereço');
   if (!profile.id_document_data) missing.push('documento de identificação');
+  if (!profile.birth_date) missing.push('data de nascimento');
   return missing;
 }
 
@@ -1953,6 +2042,7 @@ route('POST', '/api/support/order', async (req, res) => {
   try {
     await syncAsaasCustomer({
       name: c.name, cpf: c.cpf, email: c.email, phone: c.phone,
+      birth_date: profile.birth_date,
       address_cep: profile.address_cep, address_street: profile.address_street, address_number: profile.address_number,
       address_neighborhood: profile.address_neighborhood, address_city: profile.address_city, address_state: profile.address_state,
       pix_key: profile.pix_key,
@@ -3086,6 +3176,7 @@ route('POST', '/api/sync-asaas-customer', async (req, res) => {
     || (c.id && await profileRow(c.id));
   const r = await syncAsaasCustomer({
     name: c.name, cpf, email: c.email, phone: c.phone,
+    birth_date: p && p.birth_date,
     address_cep: p && (p.address_cep || p.addressCep), address_street: p && (p.address_street || p.addressStreet),
     address_number: p && (p.address_number || p.addressNumber),
     address_neighborhood: p && (p.address_neighborhood || p.addressNeighborhood),

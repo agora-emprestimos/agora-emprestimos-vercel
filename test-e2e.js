@@ -5,6 +5,7 @@ const { spawn } = require('node:child_process');
 const fs = require('node:fs');
 const http = require('node:http');
 const path = require('node:path');
+const { createClient: createLibsqlClient } = require('@libsql/client');
 
 const PORT = 3457;
 const DB_DIR = '/tmp/ae-test-vercel';
@@ -91,7 +92,7 @@ function startServer(extraEnv) {
   check('auth-status hasAdmin=true', r.data.hasAdmin === true, r.data);
 
   console.log('== 3. cliente + comprovante ==');
-  r = await api('/api/client-register', { method: 'POST', body: JSON.stringify({ name: 'Maria Teste', cpf: '11144477735', email: 'maria@teste.com', phone: '81991000001', password: 'Teste1234' }) });
+  r = await api('/api/client-register', { method: 'POST', body: JSON.stringify({ name: 'Maria Teste', cpf: '11144477735', email: 'maria@teste.com', phone: '81991000001', password: 'Teste1234', birthDate: '1990-05-15' }) });
   check('client-register ok', r.status === 200 && r.data.ok && r.data.token, r.data);
   const clientToken = r.data.token;
   const clientId = r.data.client.id;
@@ -113,7 +114,7 @@ function startServer(extraEnv) {
   console.log('== 4. pedido R$ 100 em 5x ==');
   // Validação do cadastro: sem chave Pix e sem documento de identificação
   // o pedido é recusado (segundo cliente, sem perfil salvo).
-  r = await api('/api/client-register', { method: 'POST', body: JSON.stringify({ name: 'Joao Teste', cpf: '52998224725', email: 'joao@teste.com', phone: '81991000002', password: 'Teste1234' }) });
+  r = await api('/api/client-register', { method: 'POST', body: JSON.stringify({ name: 'Joao Teste', cpf: '52998224725', email: 'joao@teste.com', phone: '81991000002', password: 'Teste1234', birthDate: '1990-05-15' }) });
   check('client-register segundo cliente ok', r.status === 200 && r.data.ok && r.data.token, r.data);
   const client2Token = r.data.token;
   const appBody2 = {
@@ -431,7 +432,7 @@ function startServer(extraEnv) {
   check('comprovante por CPF inexistente é 404', prCp404.status === 404, { status: prCp404.status });
   // Sem chave do Asaas: a sincronização é aguardada — a linha 'pending' já
   // existe imediatamente após a resposta do cadastro (sem espera).
-  r = await api('/api/client-register', { method: 'POST', body: JSON.stringify({ name: 'João Sem Chave', cpf: '39042618515', email: 'joao.semchave@teste.com', phone: '81991000012', password: 'Teste1234' }) });
+  r = await api('/api/client-register', { method: 'POST', body: JSON.stringify({ name: 'João Sem Chave', cpf: '39042618515', email: 'joao.semchave@teste.com', phone: '81991000012', password: 'Teste1234', birthDate: '1990-05-15' }) });
   check('cadastro sem chave retorna 200', r.status === 200 && r.data.ok, r.data);
   r = await api('/api/asaas-customers', { method: 'GET' }, adminToken);
   const joao = (r.data.customers || []).find((c) => c.cpf === '39042618515');
@@ -445,7 +446,7 @@ function startServer(extraEnv) {
   const { createClient } = require('./node_modules/@libsql/client');
   const dbc = createClient({ url: DB_URL });
   await dbc.execute({ sql: `INSERT INTO asaas_settings (id, account_cpf, environment, api_key, account_name, last_checked_at, created_at) VALUES (1, '12345678909', 'sandbox', '$aact_hmlg_chave_falsa_para_teste_123456', 'Conta Teste', ?, ?)`, args: [new Date().toISOString(), new Date().toISOString()] });
-  r = await api('/api/client-register', { method: 'POST', body: JSON.stringify({ name: 'Ana Chave Falsa', cpf: '12345678062', email: 'ana@teste.com', phone: '81991000003', password: 'Teste1234' }) });
+  r = await api('/api/client-register', { method: 'POST', body: JSON.stringify({ name: 'Ana Chave Falsa', cpf: '12345678062', email: 'ana@teste.com', phone: '81991000003', password: 'Teste1234', birthDate: '1990-05-15' }) });
   check('cadastro com chave falsa retorna 200 (não trava o cadastro)', r.status === 200 && r.data.ok, r.data);
   r = await api('/api/asaas-customers', { method: 'GET' }, adminToken);
   const ana = (r.data.customers || []).find((c) => c.cpf === '12345678062');
@@ -611,30 +612,30 @@ function startServer(extraEnv) {
 
   console.log('== 17. excluir cliente + limpar histórico ==');
   // Cliente com empréstimo ativo, cobrança Pix e conversa de atendimento.
-  r = await api('/api/client-register', { method: 'POST', body: JSON.stringify({ name: 'Ana Teste', cpf: '98765432100', email: 'ana.teste@teste.com', phone: '81991000021', password: 'Teste1234' }) });
+  r = await api('/api/client-register', { method: 'POST', body: JSON.stringify({ name: 'Ana Teste', cpf: '98765432100', email: 'ana.teste@teste.com', phone: '81991000021', password: 'Teste1234', birthDate: '1990-05-15' }) });
   check('client-register Ana ok', r.status === 200 && r.data.ok && r.data.token, r.data);
-  const anaToken = r.data.token;
+  const anaNascToken = r.data.token;
   r = await api('/api/update-client-profile', { method: 'POST', body: JSON.stringify({
     addressCep: '55700000', addressStreet: 'Rua Teste', addressNumber: '10', addressNeighborhood: 'Centro',
     addressCity: 'Surubim', addressState: 'PE', pixKey: 'ana.teste@teste.com',
     proof: { dataBase64: PNG_1X1, mimeType: 'image/png', fileName: 'comprovante.png' },
     idDocument: { dataBase64: PNG_1X1, mimeType: 'image/png', fileName: 'rg.png' },
-  }) }, anaToken);
+  }) }, anaNascToken);
   check('perfil da Ana salvo', r.status === 200 && r.data.ok, r.data);
   r = await api('/api/submit-application', { method: 'POST', body: JSON.stringify({
     fullName: 'Ana Teste', cpf: '98765432100', email: 'ana.teste@teste.com', phone: '81991000021',
     amount: 100, installments: 5,
     addressCep: '55700000', addressStreet: 'Rua Teste', addressNumber: '10', addressNeighborhood: 'Centro',
     addressCity: 'Surubim', addressState: 'PE', pixKey: 'ana.teste@teste.com',
-  }) }, anaToken);
+  }) }, anaNascToken);
   check('pedido da Ana ok', r.status === 200 && r.data.ok, r.data);
   const anaAppId = r.data.id;
   r = await api('/api/review-application', { method: 'POST', body: JSON.stringify({ id: anaAppId, approve: true, approvedAmount: 100, approvedInstallments: 5 }) }, adminToken);
   check('aprovação da Ana cria empréstimo ativo', r.status === 200 && r.data.status === 'approved' && r.data.loanId, r.data);
   const anaLoanId = r.data.loanId;
-  r = await api('/api/generate-charge', { method: 'POST', body: JSON.stringify({ loanId: anaLoanId, installment: 1, method: 'pix' }) }, anaToken);
+  r = await api('/api/generate-charge', { method: 'POST', body: JSON.stringify({ loanId: anaLoanId, installment: 1, method: 'pix' }) }, anaNascToken);
   check('cobrança Pix da Ana gerada', r.status === 200 && r.data.ok, r.data);
-  r = await api('/api/support/message', { method: 'POST', body: JSON.stringify({ message: 'quanto custa os juros da parcela?' }) }, anaToken);
+  r = await api('/api/support/message', { method: 'POST', body: JSON.stringify({ message: 'quanto custa os juros da parcela?' }) }, anaNascToken);
   check('conversa de atendimento da Ana criada', r.status === 200 && r.data.ok, r.data);
 
   // Guardas da exclusão de cliente.
@@ -648,7 +649,7 @@ function startServer(extraEnv) {
   check('excluir cliente inexistente é 404', r.status === 404, r.data);
 
   // O administrador não pode excluir a própria conta.
-  r = await api('/api/client-register', { method: 'POST', body: JSON.stringify({ name: 'Admin Como Cliente', cpf: '12345678909', email: 'admincliente@teste.com', phone: '81991000014', password: 'Teste1234' }) });
+  r = await api('/api/client-register', { method: 'POST', body: JSON.stringify({ name: 'Admin Como Cliente', cpf: '12345678909', email: 'admincliente@teste.com', phone: '81991000014', password: 'Teste1234', birthDate: '1990-05-15' }) });
   check('cadastro de cliente com CPF do admin ok', r.status === 200 && r.data.ok, r.data);
   r = await api('/api/delete-client', { method: 'POST', body: JSON.stringify({ cpf: '12345678909', confirmation: 'EXCLUIR' }) }, adminToken);
   check('excluir a própria conta de administrador é recusado', r.status === 400, r.data);
@@ -666,7 +667,7 @@ function startServer(extraEnv) {
   check('ficha da Ana não existe mais (404)', r.status === 404, r.data);
   r = await api('/api/admin/support-chats', { method: 'GET' }, adminToken);
   check('conversa da Ana some do atendimento', !(r.data.chats || []).some((c) => c.clientCpf === '98765432100'), (r.data.chats || []).map((c) => c.clientCpf));
-  r = await api('/api/my-account', { method: 'GET' }, anaToken);
+  r = await api('/api/my-account', { method: 'GET' }, anaNascToken);
   check('sessão da Ana morre com a exclusão', r.status === 401, r.data);
   r = await api('/api/login', { method: 'POST', body: JSON.stringify({ email: 'ana.teste@teste.com', cpf: '98765432100', password: 'Teste1234' }) });
   check('login da Ana não funciona mais', r.status !== 200, r.data);
@@ -674,7 +675,7 @@ function startServer(extraEnv) {
   check('auditoria registra delete_client', (r.data.audit || []).some((a) => a.action === 'delete_client'), (r.data.audit || []).map((a) => a.action));
 
   // Cliente sem empréstimos nem pedidos.
-  r = await api('/api/client-register', { method: 'POST', body: JSON.stringify({ name: 'Bruno Teste', cpf: '12312312387', email: 'bruno@teste.com', phone: '81991000022', password: 'Teste1234' }) });
+  r = await api('/api/client-register', { method: 'POST', body: JSON.stringify({ name: 'Bruno Teste', cpf: '12312312387', email: 'bruno@teste.com', phone: '81991000022', password: 'Teste1234', birthDate: '1990-05-15' }) });
   check('client-register Bruno ok', r.status === 200 && r.data.ok, r.data);
   r = await api('/api/delete-client', { method: 'POST', body: JSON.stringify({ cpf: '12312312387', confirmation: 'EXCLUIR' }) }, adminToken);
   check('excluir cliente sem empréstimos ok', r.status === 200 && r.data.ok && r.data.loans === 0 && r.data.applications === 0, r.data);
@@ -682,7 +683,7 @@ function startServer(extraEnv) {
   check('Bruno some da lista de clientes', !(r.data.customers || []).some((c) => c.cpf === '12312312387'), (r.data.customers || []).map((c) => c.cpf));
 
   // Limpar histórico: só os cancelados vão embora.
-  r = await api('/api/client-register', { method: 'POST', body: JSON.stringify({ name: 'Carla Teste', cpf: '45645645600', email: 'carla@teste.com', phone: '81991000013', password: 'Teste1234' }) });
+  r = await api('/api/client-register', { method: 'POST', body: JSON.stringify({ name: 'Carla Teste', cpf: '45645645600', email: 'carla@teste.com', phone: '81991000013', password: 'Teste1234', birthDate: '1990-05-15' }) });
   check('client-register Carla ok', r.status === 200 && r.data.ok, r.data);
   const carlaToken = r.data.token;
   r = await api('/api/update-client-profile', { method: 'POST', body: JSON.stringify({
@@ -981,7 +982,7 @@ function startServer(extraEnv) {
 
   console.log('== 20. correções da auditoria (exclusão, caixa e Pix local) ==');
   // Novo cliente + empréstimo para os testes de caixa e pagamento.
-  r = await api('/api/client-register', { method: 'POST', body: JSON.stringify({ name: 'Joao Auditoria', cpf: '11122233396', email: 'joao@auditoria.test', phone: '81992000002', password: 'Teste1234' }) });
+  r = await api('/api/client-register', { method: 'POST', body: JSON.stringify({ name: 'Joao Auditoria', cpf: '11122233396', email: 'joao@auditoria.test', phone: '81992000002', password: 'Teste1234', birthDate: '1990-05-15' }) });
   check('cliente da auditoria criado', r.status === 200 && r.data.token, r.data);
   const joaoToken = r.data.token;
   r = await api('/api/update-client-profile', { method: 'POST', body: JSON.stringify({
@@ -1133,7 +1134,7 @@ function startServer(extraEnv) {
 
   // Cliente com chave Pix = telefone (11 dígitos): o envio precisa ir
   // como pixKeyType PHONE, não CPF.
-  r = await api('/api/client-register', { method: 'POST', body: JSON.stringify({ name: 'Paulo Fone', cpf: pauloCpf, email: 'paulo@teste.com', phone: '81992207503', password: 'Teste1234' }) });
+  r = await api('/api/client-register', { method: 'POST', body: JSON.stringify({ name: 'Paulo Fone', cpf: pauloCpf, email: 'paulo@teste.com', phone: '81992207503', password: 'Teste1234', birthDate: '1990-05-15' }) });
   check('cliente Paulo (chave Pix telefone) criado', r.status === 200 && r.data.token, r.data);
   const pauloToken = r.data.token;
   r = await api('/api/update-client-profile', { method: 'POST', body: JSON.stringify({
@@ -1203,7 +1204,7 @@ function startServer(extraEnv) {
 
   // Cliente com chave Pix = CPF: o envio vai como CPF. E o cancelamento
   // apaga a cobrança pendente no Asaas (DELETE /payments/:id).
-  r = await api('/api/client-register', { method: 'POST', body: JSON.stringify({ name: 'Rita Cpf', cpf: ritaCpf, email: 'rita@teste.com', phone: '81992000003', password: 'Teste1234' }) });
+  r = await api('/api/client-register', { method: 'POST', body: JSON.stringify({ name: 'Rita Cpf', cpf: ritaCpf, email: 'rita@teste.com', phone: '81992000003', password: 'Teste1234', birthDate: '1990-05-15' }) });
   check('cliente Rita (chave Pix CPF) criada', r.status === 200 && r.data.token, r.data);
   const ritaToken = r.data.token;
   r = await api('/api/update-client-profile', { method: 'POST', body: JSON.stringify({
@@ -1236,6 +1237,110 @@ function startServer(extraEnv) {
 
   // Frontend: a aba Asaas tem os botões de sincronizar envios e recebimentos.
   check('frontend tem sincronizar envios e recebimentos', html2.includes('Sincronizar envios') && html2.includes('Sincronizar recebimentos') && html2.includes('/api/sync-asaas-payments') && html2.includes('/api/sync-asaas-transfers') && html2.includes('/api/send-transfer'), null);
+
+  console.log('== 22. CPF válido + data de nascimento ==');
+  // Asaas simulado que grava os cadastros de clientes recebidos, para
+  // conferir se a data de nascimento chega como birthDate.
+  const MOCK_BD_PORT = 3461;
+  const bdCustomers = [];
+  const mockBd = http.createServer(async (req, res) => {
+    const u = new URL(req.url, 'http://127.0.0.1');
+    const send = (status, obj) => { res.writeHead(status, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(obj)); };
+    if (req.method === 'GET' && u.pathname === '/myAccount') return send(200, { name: 'Conta Mock Asaas', email: 'mock@asaas.test' });
+    if (req.method === 'GET' && u.pathname === '/customers') return send(200, { data: [] });
+    if (req.method === 'POST' && u.pathname === '/customers') { const body = await readJsonBody(req); bdCustomers.push({ method: 'POST', ...body }); return send(200, { id: 'cus_bd_1' }); }
+    if (req.method === 'PUT' && u.pathname.startsWith('/customers/')) { const body = await readJsonBody(req); bdCustomers.push({ method: 'PUT', ...body }); return send(200, { id: u.pathname.split('/')[2] }); }
+    if (req.method === 'GET' && u.pathname === '/payments') return send(200, { data: [] });
+    send(404, { errors: [{ code: 'not_found', description: 'Rota não encontrada no Asaas simulado' }] });
+  });
+  await new Promise((resolve) => mockBd.listen(MOCK_BD_PORT, '127.0.0.1', resolve));
+  server.kill('SIGTERM');
+  await new Promise((rr) => setTimeout(rr, 800));
+  server = await startServer({ ASAAS_BASE_URL: `http://127.0.0.1:${MOCK_BD_PORT}` });
+  console.log('  servidor reiniciado contra o Asaas simulado (nascimento)');
+
+  const bdCpf = makeCpf('246801357');
+  const legacyCpf = makeCpf('975318642');
+  const fmtLocal = (d) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+  const yearsAgo = (n) => { const d = new Date(); d.setFullYear(d.getFullYear() - n); return fmtLocal(d); };
+  const ageOf = (iso) => { const [y, m, dd] = iso.split('-').map(Number); const t = new Date(); let a = t.getFullYear() - y; if (t.getMonth() + 1 < m || (t.getMonth() + 1 === m && t.getDate() < dd)) a--; return a; };
+
+  // CPF inválido (dígitos verificadores não conferem) é recusado no cadastro.
+  r = await api('/api/client-register', { method: 'POST', body: JSON.stringify({ name: 'Cpf Errado', cpf: '11144477736', email: 'cpferrado@teste.com', phone: '81993000001', password: 'Teste1234', birthDate: '1990-05-15' }) });
+  check('cadastro com CPF inválido é 400 com mensagem clara', r.status === 400 && /CPF inválido/.test(r.data.error || ''), r.data);
+  // Data de nascimento obrigatória no cadastro.
+  r = await api('/api/client-register', { method: 'POST', body: JSON.stringify({ name: 'Sem Data', cpf: bdCpf, email: 'semdata@teste.com', phone: '81993000002', password: 'Teste1234' }) });
+  check('cadastro sem data de nascimento é 400', r.status === 400 && /data de nascimento/i.test(r.data.error || ''), r.data);
+  // Data no futuro é recusada.
+  r = await api('/api/client-register', { method: 'POST', body: JSON.stringify({ name: 'Futuro', cpf: bdCpf, email: 'futuro@teste.com', phone: '81993000003', password: 'Teste1234', birthDate: '2999-01-01' }) });
+  check('cadastro com data futura é 400', r.status === 400 && /futuro/i.test(r.data.error || ''), r.data);
+  // Data que não existe no calendário é recusada.
+  r = await api('/api/client-register', { method: 'POST', body: JSON.stringify({ name: 'Data Ruim', cpf: bdCpf, email: 'dataruim@teste.com', phone: '81993000004', password: 'Teste1234', birthDate: '1990-02-30' }) });
+  check('cadastro com data inexistente (30/02) é 400', r.status === 400, r.data);
+  // Menor de 18 anos é recusado.
+  r = await api('/api/client-register', { method: 'POST', body: JSON.stringify({ name: 'Menor', cpf: bdCpf, email: 'menor@teste.com', phone: '81993000005', password: 'Teste1234', birthDate: yearsAgo(17) }) });
+  check('cadastro de menor de 18 anos é 400', r.status === 400 && /18 anos/.test(r.data.error || ''), r.data);
+  // Quem faz 18 anos hoje é aceito.
+  r = await api('/api/client-register', { method: 'POST', body: JSON.stringify({ name: 'Ana Nascimento', cpf: bdCpf, email: 'ana.nasc@teste.com', phone: '81993000006', password: 'Teste1234', birthDate: yearsAgo(18) }) });
+  check('cadastro de quem faz 18 anos hoje ok', r.status === 200 && r.data.ok && r.data.client.birthDate === yearsAgo(18), r.data);
+  const nascToken = r.data.token;
+  check('cadastro envia birthDate ao Asaas', bdCustomers.some((c) => c.cpfCnpj === bdCpf && c.birthDate === yearsAgo(18)), bdCustomers);
+  // A data salva aparece no perfil do cliente.
+  r = await api('/api/my-account', { method: 'GET' }, nascToken);
+  check('Meus dados traz a data de nascimento', r.status === 200 && r.data.profile && r.data.profile.birthDate === yearsAgo(18), r.data.profile);
+  // Corrigir a data em "Meus dados" e ver a correção chegar ao Asaas.
+  r = await api('/api/update-client-profile', { method: 'POST', body: JSON.stringify({ pixKey: 'ana.nasc@teste.com', birthDate: '1985-03-20' }) }, nascToken);
+  check('corrigir a data em Meus dados ok', r.status === 200 && r.data.ok, r.data);
+  r = await api('/api/my-account', { method: 'GET' }, nascToken);
+  check('Meus dados traz a data corrigida', r.status === 200 && r.data.profile && r.data.profile.birthDate === '1985-03-20', r.data.profile);
+  check('correção da data chega ao Asaas como birthDate', bdCustomers.some((c) => c.cpfCnpj === bdCpf && c.birthDate === '1985-03-20'), bdCustomers);
+  // Corrigir para menor de 18 anos é recusado.
+  r = await api('/api/update-client-profile', { method: 'POST', body: JSON.stringify({ pixKey: 'ana.nasc@teste.com', birthDate: yearsAgo(10) }) }, nascToken);
+  check('corrigir para menor de 18 anos é 400', r.status === 400, r.data);
+  // A ficha do administrador mostra a data e a idade.
+  r = await api('/api/admin/customers/' + bdCpf + '/overview', { method: 'GET' }, adminToken);
+  check('ficha do administrador traz data de nascimento e idade', r.status === 200 && r.data.profile.birthDate === '1985-03-20' && r.data.profile.age === ageOf('1985-03-20'), r.data.profile);
+
+  // Cliente antigo, sem data de nascimento no perfil: o próximo pedido
+  // pede a data (sem travar sem orientação) e a salva quando informada.
+  // (Estado antigo simulado direto no banco, como era antes desta mudança.)
+  r = await api('/api/client-register', { method: 'POST', body: JSON.stringify({ name: 'Seu Antigo', cpf: legacyCpf, email: 'antigo@teste.com', phone: '81993000007', password: 'Teste1234', birthDate: '1992-08-10' }) });
+  check('cliente antigo criado', r.status === 200 && r.data.token, r.data);
+  const legacyToken = r.data.token;
+  r = await api('/api/update-client-profile', { method: 'POST', body: JSON.stringify({
+    addressCep: '55700000', addressStreet: 'Rua D', addressNumber: '40', addressNeighborhood: 'Centro', addressCity: 'Surubim', addressState: 'PE',
+    pixKey: 'antigo@teste.com', proof: { dataBase64: PNG_1X1, mimeType: 'image/png', fileName: 'comp.png' },
+    idDocument: { dataBase64: PNG_1X1, mimeType: 'image/png', fileName: 'rg.png' },
+  }) }, legacyToken);
+  check('perfil do cliente antigo completo', r.status === 200 && r.data.ok, r.data);
+  {
+    const dbTest = createLibsqlClient({ url: DB_URL });
+    const acc = await dbTest.execute({ sql: 'SELECT id FROM client_accounts WHERE cpf = ?', args: [legacyCpf] });
+    await dbTest.execute({ sql: 'UPDATE client_profiles SET birth_date = NULL WHERE client_account_id = ?', args: [Number(acc.rows[0].id)] });
+  }
+  r = await api('/api/submit-application', { method: 'POST', body: JSON.stringify({
+    fullName: 'Seu Antigo', cpf: legacyCpf, email: 'antigo@teste.com', phone: '81993000007',
+    addressCep: '55700000', addressStreet: 'Rua D', addressNumber: '40', addressNeighborhood: 'Centro',
+    addressCity: 'Surubim', addressState: 'PE', pixKey: 'antigo@teste.com', amount: 100, installments: 5,
+  }) }, legacyToken);
+  check('pedido sem data de nascimento (cliente antigo) é 400 com orientação', r.status === 400 && /data de nascimento/i.test(r.data.error || '') && /Meus dados/.test(r.data.error || ''), r.data);
+  r = await api('/api/submit-application', { method: 'POST', body: JSON.stringify({
+    fullName: 'Seu Antigo', cpf: legacyCpf, email: 'antigo@teste.com', phone: '81993000007',
+    addressCep: '55700000', addressStreet: 'Rua D', addressNumber: '40', addressNeighborhood: 'Centro',
+    addressCity: 'Surubim', addressState: 'PE', pixKey: 'antigo@teste.com', amount: 100, installments: 5, birthDate: '1988-07-07',
+  }) }, legacyToken);
+  check('pedido com a data de nascimento ok', r.status === 200 && r.data.ok, r.data);
+  r = await api('/api/my-account', { method: 'GET' }, legacyToken);
+  check('pedido salva a data no perfil do cliente antigo', r.status === 200 && r.data.profile && r.data.profile.birthDate === '1988-07-07', r.data.profile);
+
+  // Frontend: campo de data de nascimento, validação de CPF na hora e
+  // data/idade na ficha do administrador.
+  check('frontend tem campo de data de nascimento no cadastro', html2.includes('name="birthDate"') && html2.includes('Data de nascimento'), null);
+  check('frontend valida CPF na hora (válido/inválido)', html2.includes('CPF válido') && html2.includes('CPF inválido, confira os números'), null);
+  check('frontend mostra data de nascimento e idade na ficha', html2.includes('Data de nascimento:') && html2.includes('anos)'), null);
+  check('frontend pede a data no pedido quando falta', html2.includes('Complete sua data de nascimento'), null);
+
+  await new Promise((resolve) => mockBd.close(resolve));
 
   await new Promise((resolve) => mockMoney.close(resolve));
   server.kill('SIGTERM');

@@ -944,6 +944,8 @@ async function openApplicationDetail(id) {
   <div class="row" style="margin:10px 0"><button class="btn ghost sm" id="btn-view-asaas">Ver cadastro no Asaas</button></div>
   ${a.hasProof ? `<h3>Comprovante (${esc(a.proof_filename || '')})</h3><div id="doc-proof"></div>` : '<p class="small">Sem comprovante.</p>'}
   ${a.hasIdDocument ? `<h3>Documento de identificação</h3><div id="doc-id"></div>` : '<p class="small">Sem documento de identificação.</p>'}
+  <h3>Consulta de crédito (Serasa)</h3>
+  <div id="app-credit"><p class="small">Carregando consulta Serasa…</p></div>
   ${(r.transfers || []).length ? `<h3>Envios do valor</h3>${r.transfers.map((t) => `<p class="small">${BRL(t.amount)} · ${esc(t.destination)} · ${esc(t.status)}${t.provider_transfer_id ? ' · Asaas ' + esc(t.provider_transfer_id) : ''}${t.error_message ? ' · ' + esc(t.error_message) : ''}</p>`).join('')}` : ''}
   <div id="review-msg"></div>
   ${a.status === 'pending' ? `
@@ -964,6 +966,17 @@ async function openApplicationDetail(id) {
   // URL crua da API não enviam o Authorization e voltavam 401.
   if (a.hasProof) viewDocument('/api/application/' + a.id + '/proof', 'doc-proof', 'Comprovante');
   if (a.hasIdDocument) viewDocument('/api/application/' + a.id + '/id-document', 'doc-id', 'Documento de identificação');
+  // Consulta de crédito (Serasa via Asaas) deste CPF — só informa; a decisão
+  // do pedido continua sendo do administrador.
+  (async () => {
+    const box = $('#app-credit');
+    if (!box) return;
+    try {
+      const cc = await api('/api/admin/credit-check/' + encodeURIComponent(a.cpf));
+      box.innerHTML = creditCheckBlockHTML(cc.check, a.cpf);
+      bindCreditCheck(box, a.cpf, () => openApplicationDetail(id));
+    } catch (err) { box.innerHTML = `<p class="err">${esc(err.message)}</p>`; }
+  })();
   $('#btn-view-asaas').onclick = () => {
     closeModal();
     state.asaasCustomerCpf = a.cpf;
@@ -1024,7 +1037,7 @@ async function renderAdminLoans(body) {
     </div>`).join('')}
   </div>
   <div class="card"><h3>Histórico de cancelamentos e exclusões</h3>
-  ${(audit.audit || []).length === 0 ? '<p class="small">Nenhum cancelamento ou exclusão registrado.</p>' : audit.audit.map((x) => `<p class="small">${new Date(x.created_at).toLocaleString('pt-BR')} · ${esc(x.adminName || 'Cliente')} · ${{ cancel_loan: 'Cancelou', delete_loan: 'Excluiu', delete_client: 'Excluiu cliente', approval_awaiting_acceptance: 'Aprovou aguardando aceite do cliente', client_acceptance: 'Cliente aceitou o valor', client_declined_counteroffer: 'Cliente recusou a contraproposta', refund_requested: 'Cliente pediu devolução', refund_approved: 'Aprovou e estornou', refund_failed: 'Estorno falhou', refund_rejected: 'Recusou devolução' }[x.action] || x.action} ${x.target_loan_id ? 'o empréstimo #' + x.target_loan_id : ''} (${BRL(x.amount || 0)})${x.details ? ' · ' + esc(x.details) : ''}</p>`).join('')}
+  ${(audit.audit || []).length === 0 ? '<p class="small">Nenhum cancelamento ou exclusão registrado.</p>' : audit.audit.map((x) => `<p class="small">${new Date(x.created_at).toLocaleString('pt-BR')} · ${esc(x.adminName || 'Cliente')} · ${{ cancel_loan: 'Cancelou', delete_loan: 'Excluiu', delete_client: 'Excluiu cliente', approval_awaiting_acceptance: 'Aprovou aguardando aceite do cliente', client_acceptance: 'Cliente aceitou o valor', client_declined_counteroffer: 'Cliente recusou a contraproposta', refund_requested: 'Cliente pediu devolução', refund_approved: 'Aprovou e estornou', refund_failed: 'Estorno falhou', refund_rejected: 'Recusou devolução', credit_check: 'Consultou Serasa', credit_check_result: 'Registrou resultado da consulta Serasa' }[x.action] || x.action} ${x.target_loan_id ? 'o empréstimo #' + x.target_loan_id : ''} (${BRL(x.amount || 0)})${x.details ? ' · ' + esc(x.details) : ''}</p>`).join('')}
   </div>`;
   $$('[data-loan]', body).forEach((b) => b.onclick = () => openLoanDetail(Number(b.dataset.loan)));
   $$('[data-cancel-loan]', body).forEach((b) => b.onclick = async () => {
@@ -1336,6 +1349,83 @@ async function renderAdminClients(body) {
   });
 }
 
+// ------------------------------------------------- consulta de crédito (Serasa via Asaas)
+// O relatório do Serasa vem em PDF do Asaas; o aplicativo guarda a consulta
+// e o administrador registra o resultado depois de ler o PDF. A consulta
+// nunca aprova nem recusa o pedido sozinha — só informa o administrador.
+// O bloco é o mesmo na ficha do cliente e na análise do pedido.
+function creditBadge(check) {
+  if (!check) return '<span class="badge">Não consultado</span>';
+  if (check.status === 'erro') return '<span class="badge failed">Consulta falhou</span>';
+  if (check.negativado === true) return '<span class="badge failed">Negativado</span>';
+  if (check.negativado === false) return '<span class="badge synced">Sem dívidas encontradas</span>';
+  return '<span class="badge pending">Consultado — aguardando leitura</span>';
+}
+function creditCheckBlockHTML(check, cpf) {
+  const fmtD = (iso) => iso ? new Date(iso).toLocaleString('pt-BR') : '—';
+  let inner = '';
+  if (!check) {
+    inner = `<p class="small">Ainda não foi feita nenhuma consulta ao Serasa para este CPF. A consulta usa a chave do Asaas e custa R$ 16,99 (preço padrão do Asaas por consulta).</p>`;
+  } else if (check.status === 'erro') {
+    inner = `<p class="small">Última tentativa em ${fmtD(check.checkedAt)}: ${esc(check.errorMessage || 'erro na consulta')}. Se a conta ainda não tem a função "Consultas Serasa" liberada, solicite a liberação ao gerente de contas Asaas.</p>`;
+  } else {
+    inner = `<p class="small">Consultado em ${fmtD(check.checkedAt)}${check.reportId ? ' · relatório ' + esc(check.reportId) : ''}.</p>`;
+    if (check.negativado === true) inner += `<p><strong>Negativado: ${check.debtsCount ?? 0} dívida(s) · total ${BRL(check.totalAmount || 0)}</strong>${check.resultRecordedAt ? ' · resultado registrado em ' + fmtD(check.resultRecordedAt) : ''}.</p>`;
+    else if (check.negativado === false) inner += `<p><strong>Sem dívidas encontradas</strong>${check.resultRecordedAt ? ' · resultado registrado em ' + fmtD(check.resultRecordedAt) : ''}.</p>`;
+    else inner += `<p class="small">O relatório do Serasa vem em PDF: baixe e leia as dívidas e o score, depois registre o resultado abaixo.</p>`;
+  }
+  return `<div class="credit-check">
+    <p>${creditBadge(check)}</p>
+    ${inner}
+    <div class="row" style="margin:8px 0">
+      <button class="btn sm" data-credit-consult>${check ? 'Consultar novamente (R$ 16,99)' : 'Consultar Serasa (R$ 16,99)'}</button>
+      ${check && check.status === 'consultado' ? `<button class="btn ghost sm" data-credit-download="${check.id}">Baixar relatório (PDF)</button>` : ''}
+    </div>
+    ${check && check.status === 'consultado' ? `
+    <div class="row" style="flex-wrap:wrap;gap:8px">
+      <select data-credit-negativado style="width:170px">
+        <option value="">Resultado: —</option>
+        <option value="1" ${check.negativado === true ? 'selected' : ''}>Negativado</option>
+        <option value="0" ${check.negativado === false ? 'selected' : ''}>Sem dívidas</option>
+      </select>
+      <input type="number" min="0" step="1" placeholder="Nº de dívidas" data-credit-count value="${check.debtsCount ?? ''}" style="width:130px">
+      <input type="number" min="0" step="0.01" placeholder="Valor total (R$)" data-credit-total value="${check.totalAmount ?? ''}" style="width:160px">
+      <button class="btn sm" data-credit-save="${check.id}">Registrar resultado</button>
+    </div>
+    <p class="small">O resultado registrado aqui é só informativo: ele não aprova nem recusa o pedido sozinho.</p>` : ''}
+    <div class="credit-msg"></div>
+  </div>`;
+}
+async function bindCreditCheck(container, cpf, reload) {
+  const q = (sel) => container.querySelector(sel);
+  const btnC = q('[data-credit-consult]');
+  if (btnC) btnC.onclick = async () => {
+    const msg = q('.credit-msg');
+    try {
+      btnC.disabled = true; btnC.textContent = 'Consultando o Serasa…';
+      await api('/api/admin/credit-check', { method: 'POST', body: JSON.stringify({ cpf }) });
+      showOk('Consulta ao Serasa concluída. Baixe o relatório em PDF e registre o resultado.');
+      if (reload) reload();
+    } catch (err) { if (msg) msg.innerHTML = `<div class="err">${esc(err.message)}</div>`; btnC.disabled = false; btnC.textContent = 'Consultar Serasa (R$ 16,99)'; }
+  };
+  const btnD = q('[data-credit-download]');
+  if (btnD) btnD.onclick = async () => {
+    try { const f = await authFileURL('/api/admin/credit-check/' + btnD.dataset.creditDownload + '/download'); window.open(f.url, '_blank'); }
+    catch (err) { const msg = q('.credit-msg'); if (msg) msg.innerHTML = `<div class="err">${esc(err.message)}</div>`; }
+  };
+  const btnS = q('[data-credit-save]');
+  if (btnS) btnS.onclick = async () => {
+    const sel = q('[data-credit-negativado]');
+    const msg = q('.credit-msg');
+    if (!sel || sel.value === '') { if (msg) msg.innerHTML = '<div class="err">Escolha o resultado: Negativado ou Sem dívidas.</div>'; return; }
+    try {
+      await api('/api/admin/credit-check/' + btnS.dataset.creditSave + '/result', { method: 'POST', body: JSON.stringify({ negativado: sel.value === '1', debtsCount: q('[data-credit-count]').value, totalAmount: q('[data-credit-total]').value }) });
+      showOk('Resultado da consulta registrado.');
+      if (reload) reload();
+    } catch (err) { if (msg) msg.innerHTML = `<div class="err">${esc(err.message)}</div>`; }
+  };
+}
+
 // Cadastro consolidado do cliente: perfil do Agora, registro no Asaas,
 // inadimplência (app + Asaas), pedidos, empréstimos, totais e limite.
 async function openCustomerOverview(cpf) {
@@ -1368,6 +1458,8 @@ async function openCustomerOverview(cpf) {
   ${d.asaasOverduePayments.length ? `<h3>Cobranças em atraso (Asaas)</h3>${d.asaasOverduePayments.map((x) => `<p class="small">${esc(x.asaasPaymentId)} · venc. ${fmtDate(x.dueDate)} · ${BRL(x.amount)} · ${esc(x.status)}${x.description ? ' · ' + esc(x.description) : ''}</p>`).join('')}` : ''}
   ${d.asaasOverdueError ? `<p class="small">Não foi possível conferir as cobranças do Asaas: ${esc(d.asaasOverdueError)}</p>` : ''}
   ${!d.asaasChecked && as.connected ? '<p class="small">Cobranças do Asaas não conferidas: este cliente ainda não tem cadastro sincronizado no Asaas.</p>' : ''}
+  <h3>Consulta de crédito (Serasa)</h3>
+  <div id="ov-credit">${creditCheckBlockHTML(ov.creditCheck, ov.cpf)}</div>
   <h3>Pedidos</h3>
   ${ov.applications.length === 0 ? '<p class="small">Nenhum pedido.</p>' : ov.applications.map((a) => `<p class="small">Pedido #${a.id} · ${BRL(a.amount)} em ${a.installments}x${a.approvedAmount ? ' · aprovado ' + BRL(a.approvedAmount) + ' em ' + (a.approvedInstallments || a.installments) + 'x' : ''} · ${a.status === 'approved' ? 'Aprovado' : a.status === 'rejected' ? 'Recusado' : 'Aguardando análise'} · ${new Date(a.createdAt).toLocaleDateString('pt-BR')}</p>`).join('')}
   <h3>Empréstimos</h3>
@@ -1397,6 +1489,8 @@ async function openCustomerOverview(cpf) {
     try { await api('/api/sync-asaas-customer', { method: 'POST', body: JSON.stringify({ cpf: ov.cpf }) }); showOk('Cliente sincronizado.'); openCustomerOverview(ov.cpf); }
     catch (err) { const m = $('#ov-msg'); if (m) m.innerHTML = `<div class="err">${esc(err.message)}</div>`; }
   };
+  const oc = $('#ov-credit');
+  if (oc) bindCreditCheck(oc, ov.cpf, () => openCustomerOverview(ov.cpf));
   $('#btn-ov-limit').onclick = async () => {
     const v = Number($('#ov-limit').value);
     const st = $('#ov-approved').value;
@@ -1440,6 +1534,10 @@ async function renderAdminAsaas(body) {
         ${st.configured ? '<button class="btn danger" type="button" id="btn-disc-asaas">Desconectar</button>' : ''}
       </div>
     </form>
+  </div>
+  <div class="card"><h3>Consulta de crédito (Serasa)</h3>
+    <p class="small">A consulta ao Serasa usa a mesma chave de API do Asaas acima — não precisa de outra chave. Cada consulta custa R$ 16,99 (preço padrão do Asaas por consulta Serasa) e o relatório vem em PDF, com as dívidas e o score. A conta do Asaas precisa estar habilitada para "Consultas Serasa" via API: se a consulta falhar, solicite a liberação ao gerente de contas Asaas. O aplicativo guarda a data da consulta e o link do PDF; o administrador lê o relatório e registra o resultado (negativado ou sem dívidas) na ficha do cliente ou na análise do pedido. A consulta nunca aprova nem recusa o pedido sozinha — só informa o administrador, que decide.</p>
+    <p class="small">${st.configured ? 'Chave configurada — as consultas podem ser feitas na ficha do cliente ou na análise do pedido.' : 'Sem chave do Asaas — configure a chave acima para consultar.'}</p>
   </div>
   <div class="card"><h3>Envios aos clientes (após aprovação)</h3>
     <div class="row" style="margin-bottom:8px"><button class="btn sm" id="btn-sync-tr">Sincronizar envios</button></div>

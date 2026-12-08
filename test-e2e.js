@@ -32,6 +32,29 @@ async function api(p, opts, token) {
   try { data = JSON.parse(text); } catch { data = text; }
   return { status: res.status, data, raw: text };
 }
+// Validador EMV do Pix copia e cola (BR Code): percorre os campos e
+// confere os comprimentos; CRC16-CCITT (polinômio 0x1021, início 0xFFFF).
+function crc16(str) {
+  let crc = 0xffff;
+  for (let i = 0; i < str.length; i++) {
+    crc ^= str.charCodeAt(i) << 8;
+    for (let j = 0; j < 8; j++) crc = (crc & 0x8000) ? ((crc << 1) ^ 0x1021) & 0xffff : (crc << 1) & 0xffff;
+  }
+  return crc.toString(16).toUpperCase().padStart(4, '0');
+}
+function parseEmv(payload) {
+  const fields = [];
+  let i = 0;
+  while (i + 4 <= payload.length) {
+    const id = payload.slice(i, i + 2);
+    const len = parseInt(payload.slice(i + 2, i + 4), 10);
+    if (Number.isNaN(len) || i + 4 + len > payload.length) return { ok: false, error: `campo ${id} com comprimento inválido na posição ${i}`, fields };
+    fields.push({ id, len, value: payload.slice(i + 4, i + 4 + len) });
+    i += 4 + len;
+  }
+  if (i !== payload.length) return { ok: false, error: `sobra de ${payload.length - i} caracteres no fim`, fields };
+  return { ok: true, fields };
+}
 function startServer(extraEnv) {
   return new Promise((resolve, reject) => {
     const child = spawn('node', ['server.js'], {
@@ -150,8 +173,26 @@ function startServer(extraEnv) {
   check('total do empréstimo R$ 202,50', loan && loan.total_to_pay === 202.5, loan);
 
   console.log('== 8. cobrança Pix + pagamentos ==');
+  // Sem a chave Pix de recebimento, o código local não pode ser gerado:
+  // o erro é claro em vez de um código que nenhum banco aceita.
+  r = await api('/api/app-settings', { method: 'GET' }, adminToken);
+  check('app-settings começa sem chave Pix', r.status === 200 && r.data.settings && r.data.settings.configured === false, r.data);
+  r = await api('/api/generate-charge', { method: 'POST', body: JSON.stringify({ loanId, installment: 1, method: 'pix' }) }, clientToken);
+  check('generate-charge pix local sem chave é 400', r.status === 400, r.data);
+  r = await api('/api/app-settings', { method: 'POST', body: JSON.stringify({ receivePixKey: 'maria@teste.com', receivePixName: 'Agora Emprestimos', receivePixCity: 'Surubim', adminPassword: 'errada' }) }, adminToken);
+  check('salvar chave Pix com senha errada é 401', r.status === 401, r.data);
+  r = await api('/api/app-settings', { method: 'POST', body: JSON.stringify({ receivePixKey: 'x', receivePixName: 'Agora', receivePixCity: 'Surubim', adminPassword: 'Admin123' }) }, adminToken);
+  check('salvar chave Pix inválida é 400', r.status === 400, r.data);
+  r = await api('/api/app-settings', { method: 'POST', body: JSON.stringify({ receivePixKey: 'maria@teste.com', receivePixName: 'Agora Emprestimos', receivePixCity: 'Surubim', adminPassword: 'Admin123' }) }, adminToken);
+  check('salvar chave Pix ok', r.status === 200 && r.data.ok && r.data.settings.configured === true, r.data);
   r = await api('/api/generate-charge', { method: 'POST', body: JSON.stringify({ loanId, installment: 1, method: 'pix' }) }, clientToken);
   check('generate-charge pix local', r.status === 200 && r.data.ok && r.data.provider === 'local' && !!r.data.code, r.data);
+  const emv = parseEmv(r.data.code || '');
+  check('código Pix local é um EMV válido', emv.ok, emv);
+  const f26b = emv.fields && emv.fields.find((f) => f.id === '26');
+  check('código Pix local traz a chave de quem recebe', !!(f26b && f26b.value.includes('maria@teste.com')), f26b);
+  const crcF = emv.fields && emv.fields.find((f) => f.id === '63');
+  check('código Pix local tem CRC16 válido', !!(crcF && crcF.value === crc16((r.data.code || '').slice(0, (r.data.code || '').indexOf('6304') + 4))), crcF);
   for (let i = 1; i <= 5; i++) {
     r = await api('/api/record-payment', { method: 'POST', body: JSON.stringify({ loanId, installment: i, amount: 40.5, method: 'Pix' }) }, adminToken);
     check(`pagamento parcela ${i} (R$ 40,50)`, r.status === 200 && r.data.ok, r.data);
@@ -937,6 +978,85 @@ function startServer(extraEnv) {
   // Frontend: o botão do Serasa direto e o cartão de credenciais existem.
   check('frontend tem botão do Serasa direto', html2.includes('Consultar Serasa direto') && html2.includes('/api/admin/credit-check/serasa-direct'), null);
   check('frontend tem cartão do Serasa direto na aba Asaas', html2.includes('Serasa direto (API)') && html2.includes('/api/admin/serasa-direct-settings'), null);
+
+  console.log('== 20. correções da auditoria (exclusão, caixa e Pix local) ==');
+  // Novo cliente + empréstimo para os testes de caixa e pagamento.
+  r = await api('/api/client-register', { method: 'POST', body: JSON.stringify({ name: 'Joao Auditoria', cpf: '11122233396', email: 'joao@auditoria.test', phone: '81992000002', password: 'Teste1234' }) });
+  check('cliente da auditoria criado', r.status === 200 && r.data.token, r.data);
+  const joaoToken = r.data.token;
+  r = await api('/api/update-client-profile', { method: 'POST', body: JSON.stringify({
+    addressCep: '55700000', addressStreet: 'Rua A', addressNumber: '10', addressNeighborhood: 'Centro', addressCity: 'Surubim', addressState: 'PE',
+    pixKey: 'joao@auditoria.test', proof: { dataBase64: PNG_1X1, mimeType: 'image/png', fileName: 'comp.png' },
+    idDocument: { dataBase64: PNG_1X1, mimeType: 'image/png', fileName: 'rg.png' },
+  }) }, joaoToken);
+  check('perfil do Joao com comprovante e documento', r.status === 200 && r.data.ok, r.data);
+  r = await api('/api/submit-application', { method: 'POST', body: JSON.stringify({
+    fullName: 'Joao Auditoria', cpf: '11122233396', email: 'joao@auditoria.test', phone: '81992000002',
+    addressCep: '55700000', addressStreet: 'Rua A', addressNumber: '10', addressNeighborhood: 'Centro',
+    addressCity: 'Surubim', addressState: 'PE', pixKey: 'joao@auditoria.test', amount: 100, installments: 5,
+  }) }, joaoToken);
+  check('pedido do Joao ok', r.status === 200 && r.data.ok, r.data);
+  const joaoApp = r.data.id;
+  r = await api('/api/review-application', { method: 'POST', body: JSON.stringify({ id: joaoApp, approve: true, approvedAmount: 100, approvedInstallments: 5 }) }, adminToken);
+  check('pedido do Joao aprovado', r.status === 200 && r.data.status === 'approved', r.data);
+  const joaoLoan = r.data.loanId;
+
+  // Pagamento + exclusão de pagamento: o caixa volta junto.
+  r = await api('/api/record-payment', { method: 'POST', body: JSON.stringify({ loanId: joaoLoan, installment: 1, amount: 27, method: 'Pix' }) }, adminToken);
+  check('pagamento da parcela 1 do Joao', r.status === 200 && r.data.ok, r.data);
+  r = await api(`/api/loan/${joaoLoan}`, { method: 'GET' }, adminToken);
+  const joaoPayId = (r.data.payments || [])[0] && r.data.payments[0].id;
+  check('pagamento registrado no empréstimo', !!joaoPayId, r.data.payments);
+  r = await api('/api/cashflow', { method: 'GET' }, adminToken);
+  const joaoEntry = (r.data.entries || []).find((e) => e.loan_id === joaoLoan && e.type === 'in' && e.amount === 27);
+  check('caixa tem a entrada do pagamento do Joao', !!joaoEntry, (r.data.entries || []).map((e) => e.id + ':' + e.loan_id + ':' + e.amount));
+  r = await api(`/api/cash-entry/${joaoEntry.id}`, { method: 'DELETE' }, adminToken);
+  check('excluir lançamento ligado a empréstimo é 400', r.status === 400, r.data);
+  r = await api('/api/cashflow', { method: 'GET' }, adminToken);
+  check('lançamento do pagamento continua no caixa', (r.data.entries || []).some((e) => e.id === joaoEntry.id), null);
+  r = await api(`/api/payment/${joaoPayId}`, { method: 'DELETE' }, adminToken);
+  check('excluir pagamento ok', r.status === 200 && r.data.ok, r.data);
+  r = await api('/api/cashflow', { method: 'GET' }, adminToken);
+  check('excluir pagamento remove a entrada do caixa', !(r.data.entries || []).some((e) => e.id === joaoEntry.id), null);
+  r = await api(`/api/loan/${joaoLoan}`, { method: 'GET' }, adminToken);
+  check('empréstimo volta ao total após excluir o pagamento', r.data.loan.remaining === 135 && r.data.loan.status === 'active', r.data.loan);
+  r = await api(`/api/payment/${joaoPayId}`, { method: 'DELETE' }, adminToken);
+  check('excluir pagamento inexistente é 404', r.status === 404, r.data);
+  r = await api('/api/cash-entry/999999', { method: 'DELETE' }, adminToken);
+  check('excluir lançamento inexistente é 404', r.status === 404, r.data);
+
+  // Lançamento manual pode ser excluído (com o caixa coerente).
+  r = await api('/api/cash-entry', { method: 'POST', body: JSON.stringify({ type: 'in', amount: 10, method: 'Dinheiro', description: 'teste auditoria' }) }, adminToken);
+  check('lançamento manual criado', r.status === 200 && r.data.id, r.data);
+  const manualId = r.data.id;
+  r = await api(`/api/cash-entry/${manualId}`, { method: 'DELETE' }, adminToken);
+  check('lançamento manual pode ser excluído', r.status === 200 && r.data.ok, r.data);
+  r = await api('/api/cashflow', { method: 'GET' }, adminToken);
+  check('lançamento manual sumiu do caixa', !(r.data.entries || []).some((e) => e.id === manualId), null);
+
+  // Exclusão de cliente pela rota simples agora é completa: a conta de
+  // acesso não loga mais e os empréstimos somem junto.
+  r = await api('/api/clients', { method: 'GET' }, adminToken);
+  const joaoClient = (r.data.clients || []).find((c) => c.cpf === '11122233396');
+  check('Joao está na lista de clientes', !!joaoClient, (r.data.clients || []).map((c) => c.cpf));
+  r = await api(`/api/client/${joaoClient.id}`, { method: 'DELETE' }, adminToken);
+  check('DELETE /api/client/:id exclui tudo', r.status === 200 && r.data.ok, r.data);
+  r = await api('/api/login', { method: 'POST', body: JSON.stringify({ email: 'joao@auditoria.test', cpf: '11122233396', password: 'Teste1234' }) });
+  check('conta do cliente excluído não loga mais', r.status === 401, r.data);
+  r = await api('/api/loans', { method: 'GET' }, adminToken);
+  check('empréstimo do cliente excluído sumiu', !(r.data.loans || []).some((l) => l.id === joaoLoan), (r.data.loans || []).map((l) => l.id));
+  r = await api('/api/clients', { method: 'GET' }, adminToken);
+  check('cliente excluído sumiu da lista', !(r.data.clients || []).some((c) => c.cpf === '11122233396'), null);
+
+  // Frontend: os textos e fluxos corrigidos existem na tela.
+  check('frontend tem cartão da chave Pix no Caixa', html2.includes('Chave Pix para receber pagamentos') && html2.includes('/api/app-settings'), null);
+  check('frontend não mostra mais "enviado em" no pedido', !html2.includes('enviado em'), null);
+  check('frontend não oferece mais "manter o valor pedido"', !html2.includes('manter o valor pedido'), null);
+  check('frontend tem mensagem de sucesso que sobrevive ao redesenho', html2.includes('showFlash') && html2.includes('flashMsg'), null);
+  check('frontend exclui cliente da aba Clientes pelo fluxo completo', html2.includes('openDeleteClientModal'), null);
+  check('frontend protege lançamento ligado a empréstimo', html2.includes('não pode ser excluído sozinho'), null);
+  check('frontend desabilita consulta Serasa sem Asaas', html2.includes('Asaas não conectado — cole a chave na aba Asaas'), null);
+  check('frontend tem botão para Meus dados no pedido pelo chat', html2.includes('btn-go-profile') && html2.includes('Ir para Meus dados'), null);
 
   server.kill('SIGTERM');
 })().catch((e) => { console.error('ERRO NO TESTE:', e); process.exit(1); });

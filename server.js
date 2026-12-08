@@ -242,6 +242,13 @@ async function initDb() {
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
   );
+  CREATE TABLE IF NOT EXISTS app_settings (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    receive_pix_key TEXT,
+    receive_pix_name TEXT,
+    receive_pix_city TEXT,
+    updated_at TEXT NOT NULL
+  );
   CREATE TABLE IF NOT EXISTS asaas_customer_syncs (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     cpf TEXT NOT NULL UNIQUE,
@@ -511,6 +518,43 @@ function fmtCPF(cpf) {
 }
 function fmtBRL(n) {
   return Number(n || 0).toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' });
+}
+
+// BR Code (Pix copia e cola) válido: campos com o comprimento certo e
+// CRC16-CCITT no fim. O código local antigo montava o payload à mão com
+// os comprimentos errados, sem a chave de quem recebe e sem CRC — nenhum
+// aplicativo de banco aceitava. O payload só é gerado quando o
+// administrador cadastrou a chave Pix de recebimento (aba Caixa).
+function emvField(id, value) {
+  const v = String(value);
+  return id + String(v.length).padStart(2, '0') + v;
+}
+function crc16ccitt(str) {
+  let crc = 0xffff;
+  for (let i = 0; i < str.length; i++) {
+    crc ^= str.charCodeAt(i) << 8;
+    for (let j = 0; j < 8; j++) crc = (crc & 0x8000) ? ((crc << 1) ^ 0x1021) & 0xffff : (crc << 1) & 0xffff;
+  }
+  return crc.toString(16).toUpperCase().padStart(4, '0');
+}
+function asciiOnly(s) {
+  return String(s || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/[^\x20-\x7E]/g, '');
+}
+function buildPixPayload({ key, name, city, amount, description }) {
+  const gui = emvField('00', 'br.gov.bcb.pix') + emvField('01', key) + (description ? emvField('02', asciiOnly(description).slice(0, 99)) : '');
+  let payload = '';
+  payload += emvField('00', '01');
+  payload += emvField('26', gui);
+  payload += emvField('52', '0000');
+  payload += emvField('53', '986');
+  payload += emvField('54', Number(amount).toFixed(2));
+  payload += emvField('58', 'BR');
+  payload += emvField('59', asciiOnly(name || 'AGORA EMPRESTIMOS').slice(0, 25));
+  payload += emvField('60', asciiOnly(city || 'SURUBIM').slice(0, 15));
+  payload += emvField('62', emvField('05', '***'));
+  payload += '6304';
+  payload += crc16ccitt(payload);
+  return payload;
 }
 function clientInstallment(amount, installments) {
   // Regra confirmada: parcela = (total / nº parcelas) + 7% do valor total
@@ -2034,10 +2078,17 @@ route('POST', '/api/generate-charge', async (req, res) => {
   if (installment < 1 || installment > loan.installments) return sendError(res, 400, 'Parcela inválida.');
   const existing = await db.prepare('SELECT * FROM installment_charges WHERE loan_id = ? AND installment = ? AND method = ?')
     .get(loanId, installment, method);
-  if (existing) return sendJSON(res, 200, { ok: true, ...existing });
+  if (existing && existing.provider === 'asaas') return sendJSON(res, 200, { ok: true, ...existing });
+  if (existing) {
+    // Cobrança local antiga: apaga e gera de novo. O código local antigo
+    // era inválido (EMV com comprimentos errados, sem chave e sem CRC) e
+    // a chave de recebimento pode ter mudado desde então.
+    await db.prepare('DELETE FROM installment_charges WHERE id = ?').run(existing.id);
+  }
   const dueDate = addDays(loan.start_date, installment - 1);
   const amount = loan.installment_amount;
   const settings = await getAsaasSettings();
+  let asaasFailed = false;
   if (method === 'pix' && settings && settings.api_key) {
     try {
       // Cria/atualiza o cliente no Asaas e gera a cobrança Pix real.
@@ -2070,14 +2121,28 @@ route('POST', '/api/generate-charge', async (req, res) => {
     } catch (e) {
       // Cai para o código gerado pelo app se o Asaas falhar.
       console.error('Asaas Pix falhou, usando código do app:', e.message);
+      asaasFailed = true;
     }
   }
-  // Código gerado pelo próprio app (formato Pix copia e cola / boleto).
+  // Código gerado pelo próprio app (BR Code Pix válido, com a chave de
+  // recebimento cadastrada pelo administrador na aba Caixa). Sem a chave
+  // não há como gerar um código que pague alguém — o erro é claro em vez
+  // de mostrar um código que nenhum banco aceita.
   let code = null; let barcode = null;
   if (method === 'pix') {
-    const gui = 'br.gov.bcb.pix';
-    const payload = `00020126580014${gui}52040000530398654${amount.toFixed(2).replace('.', '')}5802BR5913AGORA EMPRESTIMOS6008SURUBIM62070503***6304`;
-    code = payload;
+    const appSettings = await getAppSettings();
+    if (!appSettings || !appSettings.receive_pix_key) {
+      return sendError(res, 400, asaasFailed
+        ? 'O Asaas não gerou a cobrança Pix agora e a chave Pix para receber pagamentos não está configurada. Cadastre a chave na aba Caixa para gerar o código pelo app.'
+        : 'Chave Pix para receber pagamentos não configurada. O administrador precisa cadastrá-la na aba Caixa — sem ela, o código Pix não pode ser gerado.');
+    }
+    code = buildPixPayload({
+      key: appSettings.receive_pix_key,
+      name: appSettings.receive_pix_name,
+      city: appSettings.receive_pix_city,
+      amount,
+      description: `Parcela ${installment} - Agora Emprestimos`,
+    });
   } else {
     barcode = `34191.79001 01043.510047 91020.150004 8 ${String(Math.round(amount * 100)).padStart(14, '0')}`;
     code = barcode;
@@ -2255,6 +2320,7 @@ async function createLoanFromApproval(app, chosenAmount, chosenInstallments) {
 route('POST', '/api/review-application', async (req, res) => {
   const a = await adminFromSession(req, res); if (!a) return;
   const b = await readBody(req);
+  if (!b.id) return sendError(res, 400, 'Informe o pedido.');
   const app = await db.prepare('SELECT * FROM loan_applications WHERE id = ?').get(b.id);
   if (!app) return sendError(res, 404, 'Pedido não encontrado.');
   if (app.status !== 'pending') return sendError(res, 400, 'Este pedido já foi analisado.');
@@ -2365,8 +2431,15 @@ route('POST', '/api/update-client', async (req, res) => {
 
 route('DELETE', '/api/client/:id', async (req, res, params) => {
   const a = await adminFromSession(req, res); if (!a) return;
-  await db.prepare('DELETE FROM clients WHERE id = ?').run(params.id);
-  sendJSON(res, 200, { ok: true });
+  const c = await db.prepare('SELECT * FROM clients WHERE id = ?').get(params.id);
+  if (!c) return sendError(res, 404, 'Cliente não encontrado.');
+  // Exclusão completa, igual à da ficha do cliente: cancela os
+  // empréstimos ativos (com as cobranças Pix do Asaas) e apaga perfil,
+  // conta de acesso, pedidos, empréstimos e conversas. Apagar só a linha
+  // da tabela deixava a conta de acesso ativa e os empréstimos órfãos.
+  const result = await deleteClientFully(c.cpf, a.admin.id);
+  if (!result) return sendError(res, 404, 'Cliente não encontrado.');
+  sendJSON(res, 200, { ok: true, ...result });
 });
 
 route('POST', '/api/set-client-limit', async (req, res) => {
@@ -2632,7 +2705,20 @@ route('POST', '/api/record-payment', async (req, res) => {
 
 route('DELETE', '/api/payment/:id', async (req, res, params) => {
   const a = await adminFromSession(req, res); if (!a) return;
+  const pay = await db.prepare('SELECT * FROM payments WHERE id = ?').get(params.id);
+  if (!pay) return sendError(res, 404, 'Pagamento não encontrado.');
   await db.prepare('DELETE FROM payments WHERE id = ?').run(params.id);
+  // Reverte o lançamento de caixa gerado por este pagamento (a entrada
+  // mais recente com o mesmo empréstimo, valor e forma): sem isso, o
+  // caixa ficava com uma entrada que o empréstimo não registra mais.
+  const entry = await db.prepare("SELECT * FROM cash_entries WHERE loan_id = ? AND type = 'in' AND amount = ? AND method = ? ORDER BY id DESC LIMIT 1").get(pay.loan_id, pay.amount, pay.method);
+  if (entry) await db.prepare('DELETE FROM cash_entries WHERE id = ?').run(entry.id);
+  // Se o empréstimo estava quitado e voltou a ter saldo, volta a ativo.
+  const loan = await db.prepare('SELECT * FROM loans WHERE id = ?').get(pay.loan_id);
+  if (loan && loan.status === 'paid') {
+    const after = await loanSummary(loan);
+    if (after.remaining > 0) await db.prepare("UPDATE loans SET status = 'active' WHERE id = ?").run(loan.id);
+  }
   sendJSON(res, 200, { ok: true });
 });
 
@@ -2676,8 +2762,47 @@ route('POST', '/api/cash-entry', async (req, res) => {
 
 route('DELETE', '/api/cash-entry/:id', async (req, res, params) => {
   const a = await adminFromSession(req, res); if (!a) return;
+  const entry = await db.prepare('SELECT * FROM cash_entries WHERE id = ?').get(params.id);
+  if (!entry) return sendError(res, 404, 'Lançamento não encontrado.');
+  // Lançamento ligado a um empréstimo (pagamento recebido ou valor
+  // liberado) não pode ser excluído sozinho: o caixa ficaria diferente
+  // do que o empréstimo registra como pago. Para remover, cancele ou
+  // exclua o empréstimo — os lançamentos dele vão junto.
+  if (entry.loan_id) {
+    return sendError(res, 400, 'Este lançamento está ligado a um empréstimo e não pode ser excluído sozinho.');
+  }
   await db.prepare('DELETE FROM cash_entries WHERE id = ?').run(params.id);
   sendJSON(res, 200, { ok: true });
+});
+
+// Chave Pix que recebe os pagamentos das parcelas quando o Asaas não
+// está conectado (o código Pix local é gerado com ela). Salvar exige a
+// senha do administrador, como a chave do Asaas.
+async function getAppSettings() {
+  return await db.prepare('SELECT * FROM app_settings WHERE id = 1').get();
+}
+route('GET', '/api/app-settings', async (req, res) => {
+  const a = await adminFromSession(req, res); if (!a) return;
+  const s = await getAppSettings();
+  sendJSON(res, 200, { ok: true, settings: s ? { configured: !!s.receive_pix_key, receivePixKey: s.receive_pix_key || '', receivePixName: s.receive_pix_name || '', receivePixCity: s.receive_pix_city || '' } : { configured: false, receivePixKey: '', receivePixName: '', receivePixCity: '' } });
+});
+route('POST', '/api/app-settings', async (req, res) => {
+  const a = await adminFromSession(req, res); if (!a) return;
+  const b = await readBody(req);
+  if (hashPassword(b.adminPassword || '', a.admin.salt) !== a.admin.password_hash) {
+    return sendError(res, 401, 'Senha do administrador não confere.');
+  }
+  const key = String(b.receivePixKey || '').trim();
+  if (!key || key.length < 3 || key.length > 77) return sendError(res, 400, 'Informe uma chave Pix válida (CPF, CNPJ, e-mail, telefone ou chave aleatória).');
+  const name = asciiOnly(b.receivePixName || 'AGORA EMPRESTIMOS').slice(0, 25) || 'AGORA EMPRESTIMOS';
+  const city = asciiOnly(b.receivePixCity || 'SURUBIM').slice(0, 15) || 'SURUBIM';
+  await db.prepare(`INSERT INTO app_settings (id, receive_pix_key, receive_pix_name, receive_pix_city, updated_at)
+    VALUES (1, ?, ?, ?, ?)
+    ON CONFLICT(id) DO UPDATE SET receive_pix_key = excluded.receive_pix_key,
+    receive_pix_name = excluded.receive_pix_name, receive_pix_city = excluded.receive_pix_city,
+    updated_at = excluded.updated_at`)
+    .run(key, name, city, nowISO());
+  sendJSON(res, 200, { ok: true, settings: { configured: true, receivePixKey: key, receivePixName: name, receivePixCity: city } });
 });
 
 route('POST', '/api/update-admin-account', async (req, res) => {

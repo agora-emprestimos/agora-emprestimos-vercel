@@ -1707,10 +1707,12 @@ async function renderAdminPedidos(body) {
         ${a.status === 'approved' && a.loan_id ? `<button class="btn ghost sm" data-loan-link="${a.loan_id}">Ver empréstimo #${a.loan_id}</button>` : ''}
         ${a.status === 'approved' && a.loan_id && a.transfer && a.transfer.status !== 'done' && !(a.transfer.provider === 'asaas' && ['PENDING','PROCESSING'].includes(String(a.transfer.providerStatus || '').toUpperCase())) ? `<button class="btn sm" data-retry-transfer="${a.loan_id}">Tentar enviar novamente</button>` : ''}
         ${a.status === 'approved' ? `<span class="small">${a.approvalEmailSentAt ? 'E-mail de aprovação já enviado.' : 'E-mail de aprovação ainda não enviado.'}</span>` : ''}
+        <button class="btn danger sm" data-delete-app="${a.id}" data-delete-app-name="${esc(a.full_name)}">Excluir pedido</button>
       </div>
     </div>`;
     }).join('');
     $$('[data-detail]', body).forEach((b) => b.onclick = () => openApplicationDetail(Number(b.dataset.detail)));
+    $$('[data-delete-app]', body).forEach((b) => b.onclick = () => openDeleteApplicationModal(Number(b.dataset.deleteApp), b.dataset.deleteAppName));
     $$('[data-loan-link]', body).forEach((b) => b.onclick = () => openLoanDetail(Number(b.dataset.loanLink)));
     $$('[data-retry-transfer]', body).forEach((b) => b.onclick = (e) => withBusy(e.currentTarget, async () => {
       try { await api('/api/send-transfer', { method: 'POST', body: JSON.stringify({ loanId: Number(b.dataset.retryTransfer) }) }); showOk('Envio tentado novamente. Confira a situação do envio.'); await loadApps(); draw(); }
@@ -2005,6 +2007,27 @@ async function openLoanDetail(id) {
     <p>Saldo restante do empréstimo: ${BRL(p.remaining)} · Situação: ${esc(p.status)}</p>
     <div class="row"><button class="btn" onclick="navigator.clipboard.writeText('Recibo Agora Empréstimos — ${esc(p.clientName)} — parcela ${p.payment.installment} — ${BRL(p.payment.amount)} — ${esc(p.payment.method)}');this.textContent='Copiado!'">Copiar recibo</button><button class="btn ghost" onclick="document.querySelector('#modal').classList.remove('open')">Fechar</button></div>`);
   });
+}
+
+function openDeleteApplicationModal(appId, name) {
+  openModal(`
+  <h2>Excluir pedido #${appId}${name ? ' — ' + esc(name) : ''}</h2>
+  <p><strong>Atenção: esta ação é permanente e não pode ser desfeita.</strong></p>
+  <p class="small">Só o pedido é apagado. A conta e o cadastro da cliente continuam, e o registro no Asaas também. Se o pedido tiver um empréstimo vinculado, a exclusão é recusada — exclua primeiro o empréstimo (isso apaga o pedido junto). O registro fica na auditoria.</p>
+  <label>Digite <strong>EXCLUIR</strong> para confirmar</label>
+  <input id="del-app-confirm" placeholder="EXCLUIR">
+  <div id="del-app-msg"></div>
+  <div class="row" style="margin-top:12px">
+    <button class="btn danger" id="btn-confirm-del-app">Excluir pedido definitivamente</button>
+    <button class="btn ghost" onclick="document.querySelector('#modal').classList.remove('open')">Voltar</button>
+  </div>`);
+  $('#btn-confirm-del-app').onclick = async () => {
+    const conf = $('#del-app-confirm').value.trim();
+    try {
+      await api('/api/admin/application/' + appId, { method: 'DELETE', body: JSON.stringify({ confirmation: conf }) });
+      closeModal(); showOk(`Pedido #${appId} excluído.`); renderAdmin($('#app'));
+    } catch (err) { $('#del-app-msg').innerHTML = `<div class="err">${esc(err.message)}</div>`; }
+  };
 }
 
 function openDeleteLoanModal(loanId) {

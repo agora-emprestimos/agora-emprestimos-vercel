@@ -1672,6 +1672,90 @@ function startServer(extraEnv) {
   check('polling leve do painel com aviso de novidades', html2.includes('/api/admin/badges') && html2.includes('25000') && html2.includes('Há novidades'), null);
   check('buscas rápidas em pedidos e clientes', html2.includes('apps-search') && html2.includes('clients-search'), null);
 
+
+  console.log('== 25. pedidos por situação (sub-abas do administrador) ==');
+  // Contadores por status batem com a classificação da lista e a soma
+  // fecha com o total, tanto em /api/applications quanto nos selos leves.
+  r = await api('/api/applications', { method: 'GET' }, adminToken);
+  const countsAntes = r.data.counts;
+  const classificar = (apps) => ({
+    pending: apps.filter((a) => a.status === 'pending').length,
+    awaitingAcceptance: apps.filter((a) => a.status === 'awaiting_acceptance').length,
+    approved: apps.filter((a) => a.status === 'approved').length,
+    rejected: apps.filter((a) => a.status === 'rejected').length,
+    total: apps.length,
+  });
+  check('contadores de pedidos presentes e batem com a lista', r.status === 200 && countsAntes
+    && JSON.stringify(countsAntes) === JSON.stringify(classificar(r.data.applications)), countsAntes);
+  check('soma das situações fecha com o total de pedidos', countsAntes.pending + countsAntes.awaitingAcceptance
+    + countsAntes.approved + countsAntes.rejected === countsAntes.total, countsAntes);
+  r = await api('/api/admin/badges', { method: 'GET' }, adminToken);
+  check('selos leves trazem os mesmos contadores por situação', r.status === 200
+    && JSON.stringify(r.data.counts) === JSON.stringify(countsAntes), r.data.counts);
+  check('selos leves não expõem dados do cliente', !JSON.stringify(r.data).includes('full_name')
+    && !JSON.stringify(r.data).includes('cpf'), r.data);
+
+  // Um pedido novo em cada situação: pendente, aprovado direto (enviado
+  // para pagamento), contraproposta aguardando aceite, recusado pelo
+  // administrador e cancelado pelo cliente ao recusar a contraproposta.
+  r = await legacyApplication(50, 5);
+  const appPendenteId = r.data.id;
+  r = await legacyApplication(100, 5);
+  const appAprovadoId = r.data.id;
+  r = await api('/api/review-application', { method: 'POST', body: JSON.stringify({ id: appAprovadoId, approve: true, approvedAmount: 100, approvedInstallments: 5 }) }, adminToken);
+  check('aprovação direta para a sub-aba de enviados ok', r.status === 200 && r.data.status === 'approved' && r.data.loanId, r.data);
+  r = await legacyApplication(100, 5);
+  const appAceiteId = r.data.id;
+  r = await api('/api/review-application', { method: 'POST', body: JSON.stringify({ id: appAceiteId, approve: true, approvedAmount: 80, approvedInstallments: 5 }) }, adminToken);
+  check('contraproposta para a sub-aba de aceite ok', r.status === 200 && r.data.status === 'awaiting_acceptance', r.data);
+  r = await legacyApplication(60, 5);
+  const appRecusadoId = r.data.id;
+  r = await api('/api/review-application', { method: 'POST', body: JSON.stringify({ id: appRecusadoId, approve: false }) }, adminToken);
+  check('recusa do administrador ok', r.status === 200 && r.data.status === 'rejected', r.data);
+  r = await legacyApplication(100, 5);
+  const appCanceladoId = r.data.id;
+  await api('/api/review-application', { method: 'POST', body: JSON.stringify({ id: appCanceladoId, approve: true, approvedAmount: 70, approvedInstallments: 5 }) }, adminToken);
+  r = await api(`/api/client/applications/${appCanceladoId}/respond-acceptance`, { method: 'POST', body: JSON.stringify({ choice: 'declined' }) }, legacyToken);
+  check('cliente recusa contraproposta (pedido cancelado) ok', r.status === 200 && r.data.choice === 'declined', r.data);
+
+  r = await api('/api/applications', { method: 'GET' }, adminToken);
+  const appsPorId = new Map(r.data.applications.map((a) => [a.id, a]));
+  const countsDepois = r.data.counts;
+  check('contadores sobem certo em cada situação', countsDepois.pending === countsAntes.pending + 1
+    && countsDepois.awaitingAcceptance === countsAntes.awaitingAcceptance + 1
+    && countsDepois.approved === countsAntes.approved + 1
+    && countsDepois.rejected === countsAntes.rejected + 2
+    && countsDepois.total === countsAntes.total + 5, { countsAntes, countsDepois });
+  check('pedido pendente classificado como pending', appsPorId.get(appPendenteId).status === 'pending', appsPorId.get(appPendenteId));
+  const appAprovado = appsPorId.get(appAprovadoId);
+  check('pedido aprovado com empréstimo, parcela aprovada e envio Pix registrado',
+    appAprovado.status === 'approved' && appAprovado.loan_id > 0 && appAprovado.approvedAmount === 100
+    && appAprovado.approvedInstallments === 5 && appAprovado.approvedInstallmentAmount === 27
+    && appAprovado.approvedTotalToPay === 135 && appAprovado.transfer
+    && ['pending', 'failed', 'done'].includes(appAprovado.transfer.status), appAprovado);
+  const appAceite = appsPorId.get(appAceiteId);
+  check('contraproposta mostra pedido x aprovado aguardando aceite', appAceite.status === 'awaiting_acceptance'
+    && appAceite.amount === 100 && appAceite.approvedAmount === 80 && appAceite.approvedInstallmentAmount === 21.6, appAceite);
+  check('recusado pelo administrador classificado como rejected', appsPorId.get(appRecusadoId).status === 'rejected'
+    && appsPorId.get(appRecusadoId).acceptance_choice !== 'declined', appsPorId.get(appRecusadoId));
+  check('cancelado pelo cliente é rejected com acceptance_choice declined',
+    appsPorId.get(appCanceladoId).status === 'rejected'
+    && appsPorId.get(appCanceladoId).acceptance_choice === 'declined', appsPorId.get(appCanceladoId));
+  r = await api('/api/admin/badges', { method: 'GET' }, adminToken);
+  check('selos leves acompanham os novos contadores', JSON.stringify(r.data.counts) === JSON.stringify(countsDepois), r.data.counts);
+
+  // Frontend: sub-abas com contadores, selos de situação em pt-BR, busca
+  // combinada e atalhos de analisar/empréstimo.
+  check('frontend tem as sub-abas de pedidos por situação', html2.includes('data-apps-tab')
+    && html2.includes('Pendentes') && html2.includes('Aguardando aceite do cliente')
+    && html2.includes('Enviados para pagamento') && html2.includes('Recusados e cancelados'), null);
+  check('frontend tem contadores nas sub-abas', html2.includes('data-apps-count') && html2.includes('appsCounts'), null);
+  check('frontend tem selos de situação em pt-BR', html2.includes('Pendente de análise')
+    && html2.includes('Aprovado — enviado para pagamento') && html2.includes('Cancelado'), null);
+  check('frontend mantém busca e ações por situação', html2.includes('apps-search')
+    && html2.includes('Analisar pedido') && html2.includes('Ver empréstimo')
+    && html2.includes('transferStatusText'), null);
+
   await new Promise((resolve) => mockPush.close(resolve));
   console.log(`\n== RESULTADO: ${pass} PASS, ${fail} FAIL ==`);
   if (fail > 0) process.exitCode = 1;

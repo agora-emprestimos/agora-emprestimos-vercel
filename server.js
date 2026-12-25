@@ -200,6 +200,7 @@ async function initDb() {
     provider_status TEXT,
     installments_json TEXT,
     pix_qr_image TEXT,
+    pix_expires_at TEXT,
     created_at TEXT NOT NULL,
     UNIQUE (loan_id, installment, method)
   );
@@ -377,6 +378,11 @@ async function initDb() {
   // cobrança pendente. Cobranças antigas ficam NULL e a tela gera o QR
   // a partir do código copia-e-cola.
   try { await db.exec('ALTER TABLE installment_charges ADD COLUMN pix_qr_image TEXT'); } catch {}
+  // Expiração do QR Pix dinâmico do Asaas (expirationDate): cobrança
+  // vencida/expirada não pode ser reaproveitada, porque o app do banco
+  // recusa o código. Cobranças antigas ficam NULL e são conferidas
+  // pelo vencimento/status e, quando possível, direto no Asaas.
+  try { await db.exec('ALTER TABLE installment_charges ADD COLUMN pix_expires_at TEXT'); } catch {}
   // Data de nascimento do cliente (cadastro). Perfis antigos ficam sem a
   // data (NULL) até o cliente completar em "Meus dados" ou no próximo pedido.
   try { await db.exec('ALTER TABLE client_profiles ADD COLUMN birth_date TEXT'); } catch {}
@@ -500,16 +506,16 @@ function defaultApprovalInstallments(requested) {
 const DEFAULT_SUPPORT_ANSWERS = [
   { key: 'pedir', topic: 'Como pedir um empréstimo',
     keywords: 'pedir,solicitar,como pego,como faco,quero um emprestimo,pedido,como pedir',
-    answer: 'Para pedir um empréstimo, entre na área do cliente e toque em “Solicitar”: são 3 passos — 1) seus dados e o valor (de R$ 10,00 a R$ 500,00, de 1 a 30 parcelas diárias), 2) os documentos guiados um por vez (documento de identificação com foto — RG ou CNH, comprovante de endereço e selfie segurando o documento) e 3) a revisão antes de enviar. Informe também a chave Pix para o depósito. O pedido vai para a análise do administrador e você acompanha o resultado na aba “Acompanhar”.' },
+    answer: 'Para pedir um empréstimo, entre na área do cliente e toque em “Solicitar”: são 3 passos — 1) seus dados e o valor (de R$ 10,00 a R$ 500,00, de 1 a 30 parcelas diárias), 2) os documentos guiados um por vez (documento de identificação com foto — RG ou CNH, comprovante de endereço e selfie segurando o documento) e 3) a revisão antes de enviar. Informe também a chave Pix para o depósito. O pedido vai para a análise do administrador e você acompanha o resultado na aba “Minhas parcelas”.' },
   { key: 'juros', topic: 'Valores e parcelas',
     keywords: 'juros,parcela,taxa,quanto custa,simular,simulacao,valor da parcela,valores,quantas parcelas',
-    answer: 'Os valores liberados vão de R$ 10,00 a R$ 500,00, sempre sob análise de crédito, e você escolhe de 1 a 30 parcelas diárias ao fazer o pedido. O valor liberado depende da análise do administrador. Depois que o empréstimo é aprovado, suas parcelas aparecem na aba “Acompanhar”, com valor e vencimento de cada uma para você pagar.' },
+    answer: 'Os valores liberados vão de R$ 10,00 a R$ 500,00, sempre sob análise de crédito, e você escolhe de 1 a 30 parcelas diárias ao fazer o pedido. O valor liberado depende da análise do administrador. Depois que o empréstimo é aprovado, suas parcelas aparecem na aba “Minhas parcelas”, com valor e vencimento de cada uma para você pagar.' },
   { key: 'pagar', topic: 'Como pagar a parcela por Pix',
     keywords: 'pagar,pix,boleto,pagamento,como pago,codigo,copia e cola,qr code',
-    answer: 'Para pagar uma parcela, abra a aba “Acompanhar”, toque em “Pagar via Pix” na parcela e copie o código Pix ou use o QR Code. Você também pode pagar por boleto. Depois do pagamento, a baixa aparece na sua área do cliente.' },
+    answer: 'Para pagar uma parcela, abra a aba “Minhas parcelas”, toque em “Pagar via Pix” na parcela e copie o código Pix ou use o QR Code. Você também pode pagar por boleto. Depois do pagamento, a baixa aparece na sua área do cliente.' },
   { key: 'prazo', topic: 'Prazo de análise e aprovação',
     keywords: 'aprova,analise,prazo,demora,quando,aprovacao,analisado',
-    answer: 'A análise é feita pelo administrador: ele confere seus dados, o comprovante de endereço, o documento de identificação e a selfie com o documento e aprova ou recusa o pedido. Assim que a análise termina, o resultado aparece na aba “Acompanhar”. Se aprovado, o valor é enviado para a sua chave Pix.' },
+    answer: 'A análise é feita pelo administrador: ele confere seus dados, o comprovante de endereço, o documento de identificação e a selfie com o documento e aprova ou recusa o pedido. Assim que a análise termina, o resultado aparece na aba “Minhas parcelas”. Se aprovado, o valor é enviado para a sua chave Pix.' },
   { key: 'limite', topic: 'Limite de crédito',
     keywords: 'limite,credito,aprovado,quanto posso pedir',
     answer: 'O limite de crédito é definido pelo administrador na análise de cada cliente, de R$ 10,00 a R$ 500,00. Você só consegue pedir até o seu limite aprovado, que aparece na sua área do cliente. Se ainda não tiver limite, sua análise está em andamento.' },
@@ -518,7 +524,7 @@ const DEFAULT_SUPPORT_ANSWERS = [
     answer: 'Para pedir um empréstimo você precisa de: CPF válido, e-mail, telefone com DDD, endereço completo e 3 documentos — documento de identificação com foto (RG ou CNH, foto legível), comprovante de endereço recente no seu nome (foto ou PDF) e uma selfie segurando o documento, com o rosto visível — além da chave Pix para o depósito. Os documentos são pedidos um por vez, com as regras de cada um na tela. Seus dados e documentos ficam salvos e já vêm preenchidos na próxima solicitação.' },
   { key: 'aprovado', topic: 'Falar sobre um empréstimo aprovado',
     keywords: 'aprovado,recebi,deposito,recebi o valor,emprestimo aprovado,caiu,liberado',
-    answer: 'Quando seu empréstimo é aprovado, o valor é enviado para a sua chave Pix informada no pedido. O administrador pode aprovar um valor maior ou menor que o pedido, dentro de R$ 10,00 a R$ 500,00 — nesse caso, você vê o valor solicitado e o valor aprovado na aba “Acompanhar” e escolhe aceitar o valor aprovado ou recusar a contraproposta. Se recusar, o pedido é cancelado e nenhum valor é enviado; se aceitar, o empréstimo é criado com o valor aprovado e as parcelas escolhidas.' },
+    answer: 'Quando seu empréstimo é aprovado, o valor é enviado para a sua chave Pix informada no pedido. O administrador pode aprovar um valor maior ou menor que o pedido, dentro de R$ 10,00 a R$ 500,00 — nesse caso, você vê o valor solicitado e o valor aprovado na aba “Minhas parcelas” e escolhe aceitar o valor aprovado ou recusar a contraproposta. Se recusar, o pedido é cancelado e nenhum valor é enviado; se aceitar, o empréstimo é criado com o valor aprovado e as parcelas escolhidas.' },
   { key: 'senha', topic: 'Senha e conta',
     keywords: 'senha,esqueci,trocar senha,minha conta,cadastro,telefone,troquei de numero',
     answer: 'Se esqueceu a senha, toque em “Esqueci minha senha” na tela de entrada e informe CPF, e-mail e telefone do mesmo cadastro para criar uma nova senha. Se trocou de número, use “Troquei meu número” com e-mail, CPF e senha. Na aba “Minha conta” você também pode trocar nome, telefone e senha.' },
@@ -527,7 +533,7 @@ const DEFAULT_SUPPORT_ANSWERS = [
     answer: 'Para cancelar um empréstimo, toque no assunto “Cancelar empréstimo” aqui no chat, escolha o empréstimo ativo e confirme. O cancelamento para as cobranças futuras — inclusive as cobranças Pix e boleto pendentes no Asaas — e o empréstimo fica registrado no histórico como cancelado. O administrador é avisado na hora. Se já pagou alguma parcela e quer o valor de volta, use o assunto “Devolução de valores / estorno”: o pedido vai para a análise do administrador e só é estornado depois que ele aprovar.' },
   { key: 'devolucao', topic: 'Devolução de valores / estorno',
     keywords: 'devolucao,estorno,devolver,reembolso,quero meu dinheiro de volta,valor pago',
-    answer: 'Para pedir a devolução de um valor pago, toque no assunto “Devolução de valores / estorno” aqui no chat, escolha a parcela paga e informe o motivo. O pedido fica pendente para o administrador analisar: ele aprova ou recusa. Se aprovar, o estorno é feito no Asaas para o mesmo Pix usado no pagamento e o valor sai do caixa; se o estorno falhar (por exemplo, sem chave do Asaas configurada), o administrador é avisado e o pedido fica como erro para ele resolver. Você acompanha o estado do pedido aqui no chat e na aba “Acompanhar”.' },
+    answer: 'Para pedir a devolução de um valor pago, toque no assunto “Devolução de valores / estorno” aqui no chat, escolha a parcela paga e informe o motivo. O pedido fica pendente para o administrador analisar: ele aprova ou recusa. Se aprovar, o estorno é feito no Asaas para o mesmo Pix usado no pagamento e o valor sai do caixa; se o estorno falhar (por exemplo, sem chave do Asaas configurada), o administrador é avisado e o pedido fica como erro para ele resolver. Você acompanha o estado do pedido aqui no chat e na aba “Minhas parcelas”.' },
   { key: 'pedido-chat', topic: 'Fazer um pedido',
     keywords: 'fazer pedido,pedir pelo chat,pedido no chat,novo pedido,quero pedir',
     answer: 'Você pode pedir um empréstimo direto aqui no chat: toque no assunto “Fazer um pedido”, informe o valor de R$ 10,00 a R$ 500,00, sob análise de crédito, e a quantidade de parcelas (de 1 a 30) antes de enviar. O pedido usa os dados, os documentos (comprovante, documento de identificação e selfie) e a chave Pix já salvos no seu cadastro e aparece para o administrador, que é avisado e faz a análise.' },
@@ -557,21 +563,21 @@ async function migrateSupportAnswers() {
       'Você pode pedir um empréstimo direto aqui no chat: toque no assunto “Fazer um pedido”, informe o valor de R$ 10,00 a R$ 500,00 e a quantidade de parcelas (5, 10, 13, 15, 20, 25 ou 30) e veja a prévia da parcela e do total antes de enviar. Os juros são os mesmos: 7% sobre o valor total em cada parcela (exemplo: R$ 100,00 em 5 parcelas = R$ 27,00 por parcela). O pedido usa os dados, os documentos (comprovante, documento de identificação e selfie) e a chave Pix já salvos no seu cadastro e aparece para o administrador, que é avisado e faz a análise.',
     ],
     pedir: [
-      'Para pedir um empréstimo, entre na área do cliente e toque em “Solicitar”: são 3 passos — 1) seus dados e o valor (de R$ 10,00 a R$ 500,00, parcelas diárias de 5 a 60), 2) os documentos guiados um por vez (documento de identificação com foto — RG ou CNH, comprovante de endereço e selfie segurando o documento) e 3) a revisão com a simulação antes de enviar. Informe também a chave Pix para o depósito. O pedido vai para a análise do administrador e você acompanha o resultado na aba “Acompanhar”.',
-      'Para pedir um empréstimo, entre na área do cliente, toque em “Solicitar” e informe o valor de R$ 10,00 a R$ 500,00, o número de parcelas diárias (de 5 a 60), seu endereço completo com comprovante e a conta ou chave Pix para o depósito. O pedido vai para a análise do administrador e você acompanha o resultado na aba “Acompanhar”.',
-      'Para pedir um empréstimo, entre na área do cliente, toque em “Solicitar” e informe o valor de R$ 10,00 a R$ 500,00, o número de parcelas diárias (de 5 a 60), seu endereço completo com comprovante, o documento de identificação com foto (RG ou CNH) e a chave Pix para o depósito. O pedido vai para a análise do administrador e você acompanha o resultado na aba “Acompanhar”.',
+      'Para pedir um empréstimo, entre na área do cliente e toque em “Solicitar”: são 3 passos — 1) seus dados e o valor (de R$ 10,00 a R$ 500,00, parcelas diárias de 5 a 60), 2) os documentos guiados um por vez (documento de identificação com foto — RG ou CNH, comprovante de endereço e selfie segurando o documento) e 3) a revisão com a simulação antes de enviar. Informe também a chave Pix para o depósito. O pedido vai para a análise do administrador e você acompanha o resultado na aba “Minhas parcelas”.',
+      'Para pedir um empréstimo, entre na área do cliente, toque em “Solicitar” e informe o valor de R$ 10,00 a R$ 500,00, o número de parcelas diárias (de 5 a 60), seu endereço completo com comprovante e a conta ou chave Pix para o depósito. O pedido vai para a análise do administrador e você acompanha o resultado na aba “Minhas parcelas”.',
+      'Para pedir um empréstimo, entre na área do cliente, toque em “Solicitar” e informe o valor de R$ 10,00 a R$ 500,00, o número de parcelas diárias (de 5 a 60), seu endereço completo com comprovante, o documento de identificação com foto (RG ou CNH) e a chave Pix para o depósito. O pedido vai para a análise do administrador e você acompanha o resultado na aba “Minhas parcelas”.',
     ],
     prazo: [
-      'A análise é feita pelo administrador: ele confere seus dados, o comprovante de endereço e a conta para depósito e aprova ou recusa o pedido. Assim que a análise termina, o resultado aparece na aba “Acompanhar”. Se aprovado, o valor é enviado para a sua conta ou chave Pix.',
-      'A análise é feita pelo administrador: ele confere seus dados, o comprovante de endereço e o documento de identificação e aprova ou recusa o pedido. Assim que a análise termina, o resultado aparece na aba “Acompanhar”. Se aprovado, o valor é enviado para a sua chave Pix.',
+      'A análise é feita pelo administrador: ele confere seus dados, o comprovante de endereço e a conta para depósito e aprova ou recusa o pedido. Assim que a análise termina, o resultado aparece na aba “Minhas parcelas”. Se aprovado, o valor é enviado para a sua conta ou chave Pix.',
+      'A análise é feita pelo administrador: ele confere seus dados, o comprovante de endereço e o documento de identificação e aprova ou recusa o pedido. Assim que a análise termina, o resultado aparece na aba “Minhas parcelas”. Se aprovado, o valor é enviado para a sua chave Pix.',
     ],
     documentos: [
       'Para pedir um empréstimo você precisa de: CPF válido, e-mail, telefone com DDD, endereço completo com comprovante de endereço (foto ou PDF) e conta bancária com chave Pix para o depósito. Seus dados ficam salvos e já vêm preenchidos na próxima solicitação.',
       'Para pedir um empréstimo você precisa de: CPF válido, e-mail, telefone com DDD, endereço completo com comprovante de endereço (foto ou PDF), documento de identificação com foto (RG ou CNH) e chave Pix para o depósito. Seus dados ficam salvos e já vêm preenchidos na próxima solicitação.',
     ],
     aprovado: [
-      'Quando seu empréstimo é aprovado, o valor é enviado para a sua conta ou chave Pix informada no pedido. O administrador pode aprovar um valor maior ou menor que o pedido, dentro de R$ 10,00 a R$ 500,00 — nesse caso, você vê o valor solicitado e o valor aprovado na aba “Acompanhar”, e as parcelas já são calculadas com o valor aprovado.',
-      'Quando seu empréstimo é aprovado, o valor é enviado para a sua chave Pix informada no pedido. O administrador pode aprovar um valor maior ou menor que o pedido, dentro de R$ 10,00 a R$ 500,00 — nesse caso, você vê o valor solicitado e o valor aprovado na aba “Acompanhar”, escolhe o valor que quer receber e as parcelas são calculadas com o valor escolhido.',
+      'Quando seu empréstimo é aprovado, o valor é enviado para a sua conta ou chave Pix informada no pedido. O administrador pode aprovar um valor maior ou menor que o pedido, dentro de R$ 10,00 a R$ 500,00 — nesse caso, você vê o valor solicitado e o valor aprovado na aba “Minhas parcelas”, e as parcelas já são calculadas com o valor aprovado.',
+      'Quando seu empréstimo é aprovado, o valor é enviado para a sua chave Pix informada no pedido. O administrador pode aprovar um valor maior ou menor que o pedido, dentro de R$ 10,00 a R$ 500,00 — nesse caso, você vê o valor solicitado e o valor aprovado na aba “Minhas parcelas”, escolhe o valor que quer receber e as parcelas são calculadas com o valor escolhido.',
     ],
     cancelar: ['Para cancelar um empréstimo, fale com o administrador: só ele pode cancelar. O empréstimo cancelado para de gerar cobranças, mas fica registrado no histórico. Se já pagou alguma parcela, o valor pago não é devolvido automaticamente — combine com o administrador.'],
   };
@@ -594,8 +600,13 @@ async function migrateSupportAnswers() {
 // ------------------------------------------------------------------ helpers
 const nowISO = () => new Date().toISOString();
 const todayStr = () => {
-  const d = new Date();
-  return d.toISOString().slice(0, 10);
+  // Data do negócio em America/Sao_Paulo. Usar UTC fazia o site virar
+  // o dia às 21h no Brasil e gerar vencimento/cobrança com data errada.
+  const parts = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'America/Sao_Paulo', year: 'numeric', month: '2-digit', day: '2-digit',
+  }).formatToParts(new Date());
+  const byType = Object.fromEntries(parts.map((p) => [p.type, p.value]));
+  return `${byType.year}-${byType.month}-${byType.day}`;
 };
 const addDays = (dateStr, days) => {
   const d = new Date(dateStr + 'T12:00:00Z');
@@ -704,6 +715,10 @@ function installmentsLabel(list) {
 // administrador cadastrou a chave Pix de recebimento (aba Caixa).
 function emvField(id, value) {
   const v = String(value);
+  // No EMV/BR Code o tamanho tem exatamente 2 dígitos. Antes, uma
+  // descrição/chave longa podia gerar tamanho com 3 dígitos (ex.:
+  // "26161...") e o app do banco recusava o Pix sem explicar.
+  if (v.length > 99) throw new Error(`Campo Pix ${id} maior que o limite do BR Code.`);
   return id + String(v.length).padStart(2, '0') + v;
 }
 function crc16ccitt(str) {
@@ -717,20 +732,123 @@ function crc16ccitt(str) {
 function asciiOnly(s) {
   return String(s || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/[^\x20-\x7E]/g, '');
 }
-function buildPixPayload({ key, name, city, amount, description }) {
-  const gui = emvField('00', 'br.gov.bcb.pix') + emvField('01', key) + (description ? emvField('02', asciiOnly(description).slice(0, 99)) : '');
+// Normaliza a chave exatamente como ela deve ir no payload e na tela:
+// sem espaços, UUID/e-mail em minúsculas e CPF/CNPJ/telefone só com os
+// dígitos (telefone internacional mantém o +55).
+function normalizePixKey(raw) {
+  const compact = String(raw || '').trim().replace(/\s+/g, '');
+  if (/^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/.test(compact)) {
+    return compact.toLowerCase();
+  }
+  if (compact.includes('@')) return compact.toLowerCase();
+  if (/^\+[0-9().-]+$/.test(compact)) return '+' + digits(compact);
+  if (/^[0-9()./-]+$/.test(compact) && [11, 12, 13, 14].includes(digits(compact).length)) {
+    const d = digits(compact);
+    // Telefone brasileiro colado com DDI (55 + DDD + número) vira +55...
+    if ((d.length === 12 || d.length === 13) && d.startsWith('55')) return '+' + d;
+    return d;
+  }
+  return compact;
+}
+function receivePixKeyType(raw) {
+  const key = normalizePixKey(raw);
+  if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(key)) return 'random';
+  if (validEmail(key) && key.length <= 77) return 'email';
+  if (/^\+55[1-9][0-9](?:9[0-9]{8}|[2-5][0-9]{7})$/.test(key)) return 'phone';
+  if (/^\d{11}$/.test(key) && validCPF(key)) return 'cpf';
+  if (/^\d{14}$/.test(key)) return 'cnpj';
+  return 'unknown';
+}
+function normalizePixText(value, fallback, max) {
+  const text = asciiOnly(value || fallback).toUpperCase()
+    .replace(/[^A-Z0-9 ]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, max).trim();
+  return text || fallback;
+}
+function parseEmvFields(payload) {
+  const text = String(payload || '');
+  const fields = [];
+  let i = 0;
+  while (i + 4 <= text.length) {
+    const id = text.slice(i, i + 2);
+    const lenText = text.slice(i + 2, i + 4);
+    if (!/^\d{2}$/.test(id) || !/^\d{2}$/.test(lenText)) return null;
+    const len = Number(lenText);
+    if (i + 4 + len > text.length) return null;
+    fields.push({ id, value: text.slice(i + 4, i + 4 + len) });
+    i += 4 + len;
+  }
+  return i === text.length && fields.length ? fields : null;
+}
+// Confere o BR Code inteiro antes de mostrar ao cliente: estrutura EMV,
+// GUI do Pix, chave (estático) ou URL (dinâmico do Asaas), moeda, valor,
+// recebedor/cidade, txid e CRC16. Payload fora do padrão não é exibido.
+function validatePixPayload(payload, expected = {}) {
+  const text = String(payload || '').trim();
+  const fail = (error) => ({ ok: false, error });
+  if (!text || /[^\x20-\x7E]/.test(text)) return fail('código Pix vazio ou com caracteres inválidos');
+  const fields = parseEmvFields(text);
+  if (!fields) return fail('estrutura EMV inválida');
+  const byId = new Map();
+  for (const f of fields) {
+    if (byId.has(f.id)) return fail(`campo ${f.id} duplicado`);
+    byId.set(f.id, f.value);
+  }
+  if (byId.get('00') !== '01') return fail('Payload Format Indicator inválido');
+  if (byId.get('53') !== '986') return fail('moeda diferente de BRL');
+  if (byId.get('58') !== 'BR') return fail('país diferente de BR');
+  const amount = Number(byId.get('54'));
+  if (!Number.isFinite(amount) || amount <= 0 || !/^\d+\.\d{2}$/.test(byId.get('54') || '')) return fail('valor Pix inválido');
+  if (expected.amount !== undefined && Math.abs(amount - Number(expected.amount)) > 0.005) return fail('valor do Pix diferente da cobrança');
+  const merchant = parseEmvFields(byId.get('26') || '');
+  if (!merchant) return fail('Merchant Account Information inválida');
+  const merchantById = new Map(merchant.map((f) => [f.id, f.value]));
+  if (String(merchantById.get('00') || '').toLowerCase() !== 'br.gov.bcb.pix') return fail('GUI do Pix inválida');
+  const key = merchantById.get('01') || null;
+  const url = merchantById.get('25') || null;
+  if (!key && !url) return fail('Pix sem chave nem URL de cobrança');
+  if (key && receivePixKeyType(key) === 'unknown') return fail('chave Pix do código inválida');
+  if (expected.key && normalizePixKey(key || '') !== normalizePixKey(expected.key)) return fail('chave Pix do código diferente da configurada');
+  if (url && !/^[A-Za-z0-9.-]+(?::\d+)?(?:\/[^\s]*)?$/.test(url)) return fail('URL da cobrança Pix inválida');
+  const name = byId.get('59') || '';
+  const city = byId.get('60') || '';
+  if (!name || name.length > 25 || !city || city.length > 15) return fail('recebedor/cidade fora do padrão Pix');
+  const additional = parseEmvFields(byId.get('62') || '');
+  const txid = additional && additional.find((f) => f.id === '05') ? additional.find((f) => f.id === '05').value : null;
+  if (!txid || (txid !== '***' && !/^[A-Za-z0-9]{1,25}$/.test(txid))) return fail('txid Pix inválido');
+  const crc = byId.get('63');
+  if (!crc || fields[fields.length - 1].id !== '63' || crc !== crc16ccitt(text.slice(0, -4))) {
+    return fail('CRC16 do Pix inválido');
+  }
+  return { ok: true, fields, key, url, txid, amount, name, city };
+}
+function buildPixPayload({ key, name, city, amount, description, txid }) {
+  const normalizedKey = normalizePixKey(key);
+  if (receivePixKeyType(normalizedKey) === 'unknown') throw new Error('Chave Pix de recebimento inválida.');
+  const value = Number(amount);
+  if (!Number.isFinite(value) || value <= 0) throw new Error('Valor Pix inválido.');
+  const cleanTxid = txid ? String(txid).replace(/[^A-Za-z0-9]/g, '').slice(0, 25) : '***';
+  if (!cleanTxid) throw new Error('Identificador Pix inválido.');
+  // A descrição cabe só até o Merchant Account Information atingir 99
+  // caracteres; o restante é cortado em vez de quebrar o BR Code.
+  const guiBase = emvField('00', 'br.gov.bcb.pix') + emvField('01', normalizedKey);
+  const maxDescription = Math.max(0, 99 - guiBase.length - 4);
+  const cleanDescription = normalizePixText(description || '', '', Math.min(99, maxDescription));
+  const gui = guiBase + (cleanDescription ? emvField('02', cleanDescription) : '');
   let payload = '';
   payload += emvField('00', '01');
+  payload += emvField('01', cleanTxid === '***' ? '11' : '12');
   payload += emvField('26', gui);
   payload += emvField('52', '0000');
   payload += emvField('53', '986');
-  payload += emvField('54', Number(amount).toFixed(2));
+  payload += emvField('54', value.toFixed(2));
   payload += emvField('58', 'BR');
-  payload += emvField('59', asciiOnly(name || 'AGORA EMPRESTIMOS').slice(0, 25));
-  payload += emvField('60', asciiOnly(city || 'SURUBIM').slice(0, 15));
-  payload += emvField('62', emvField('05', '***'));
+  payload += emvField('59', normalizePixText(name, 'AGORA EMPRESTIMOS', 25));
+  payload += emvField('60', normalizePixText(city, 'SURUBIM', 15));
+  payload += emvField('62', emvField('05', cleanTxid));
   payload += '6304';
   payload += crc16ccitt(payload);
+  const validation = validatePixPayload(payload, { key: normalizedKey, amount: value });
+  if (!validation.ok) throw new Error(`Não foi possível gerar um Pix válido (${validation.error}).`);
   return payload;
 }
 
@@ -2429,9 +2547,21 @@ route('GET', '/api/my-account', async (req, res) => {
   const loans = await Promise.all((await db.prepare('SELECT * FROM loans WHERE client_account_id = ? ORDER BY id DESC').all(c.id)).map(loanSummary));
   const limit = await getClientLimit(c.cpf);
   const sync = await db.prepare('SELECT * FROM asaas_customer_syncs WHERE cpf = ?').get(c.cpf);
+  const appSettings = await getAppSettings();
+  const receivePixKey = appSettings && appSettings.receive_pix_key
+    ? normalizePixKey(appSettings.receive_pix_key) : null;
   sendJSON(res, 200, {
     ok: true,
     account: { id: c.id, name: c.name, cpf: c.cpf, email: c.email, phone: c.phone },
+    // Chave de recebimento exibida na aba Minhas parcelas e na tela de
+    // pagamento, para o cliente pagar direto pela chave se precisar.
+    paymentPix: {
+      configured: !!receivePixKey,
+      key: receivePixKey,
+      keyType: receivePixKey ? receivePixKeyType(receivePixKey) : null,
+      name: appSettings ? appSettings.receive_pix_name : null,
+      city: appSettings ? appSettings.receive_pix_city : null,
+    },
     profile: profile ? {
       addressCep: profile.address_cep, addressStreet: profile.address_street,
       addressNumber: profile.address_number, addressComplement: profile.address_complement,
@@ -3115,7 +3245,7 @@ route('POST', '/api/support/refund-request', async (req, res) => {
       charge ? charge.provider_payment_id : null, nowISO(), nowISO(), nowISO());
   const requestId = Number(info.lastInsertRowid);
   await appendChatMessage(c.id, 'user', `Quero a devolução da parcela ${installment} do empréstimo #${loan.id} (${fmtBRL(inst.paid)})${reason ? ` — motivo: ${reason}` : ''}.`);
-  await appendChatMessage(c.id, 'bot', `Pedido de devolução registrado: parcela ${installment} do empréstimo #${loan.id}, ${fmtBRL(inst.paid)}. Ele fica pendente para o administrador analisar — nada é estornado sozinho. Você acompanha o estado aqui e na aba “Acompanhar”.`);
+  await appendChatMessage(c.id, 'bot', `Pedido de devolução registrado: parcela ${installment} do empréstimo #${loan.id}, ${fmtBRL(inst.paid)}. Ele fica pendente para o administrador analisar — nada é estornado sozinho. Você acompanha o estado aqui e na aba “Minhas parcelas”.`);
   await db.prepare('INSERT INTO admin_audit (action, admin_id, target_loan_id, amount, details, created_at) VALUES (?, ?, ?, ?, ?, ?)')
     .run('refund_requested', null, loan.id, inst.paid, `Cliente ${c.name} pediu a devolução da parcela ${installment} do empréstimo #${loan.id} (${fmtBRL(inst.paid)})${reason ? ` — motivo: ${reason}` : ''}. Aguardando análise do administrador.`, nowISO());
   await Promise.all([
@@ -3194,7 +3324,7 @@ route('POST', '/api/support/order', async (req, res) => {
   } catch {}
   const installmentAmount = clientInstallment(amount, installments);
   await appendChatMessage(c.id, 'user', `Quero pedir um empréstimo de ${fmtBRL(amount)} em ${installments}x.`);
-  await appendChatMessage(c.id, 'bot', `Pedido #${appId} criado pelo chat: ${fmtBRL(amount)} em ${installments} parcela(s), sob análise de crédito. O administrador foi avisado e vai analisar. Você acompanha o resultado na aba “Acompanhar”.`);
+  await appendChatMessage(c.id, 'bot', `Pedido #${appId} criado pelo chat: ${fmtBRL(amount)} em ${installments} parcela(s), sob análise de crédito. O administrador foi avisado e vai analisar. Você acompanha o resultado na aba “Minhas parcelas”.`);
   await Promise.all([
     notifyAdminByEmail(`Novo pedido pelo chat #${appId} — ${c.name}`, [
       'Olá!',
@@ -3378,6 +3508,17 @@ function chargeResponse(row, extra = {}) {
     providerStatus: row.provider_status || row.providerStatus || null,
     asaasEnvironment: extra.asaasEnvironment || null,
     reused: !!extra.reused,
+    // Chave aleatória (ou outra chave configurada) sempre explícita na
+    // tela de pagamento: se QR/copia-e-cola falhar no banco, o cliente
+    // paga direto pela chave no valor exato da cobrança.
+    receivePixKey: extra.receivePixKey ? normalizePixKey(extra.receivePixKey) : null,
+    receivePixKeyType: extra.receivePixKey ? receivePixKeyType(extra.receivePixKey) : null,
+    receivePixName: extra.receivePixName || null,
+    receivePixCity: extra.receivePixCity || null,
+    pixExpiresAt: row.pix_expires_at || extra.pixExpiresAt || null,
+    pixPayloadValid: row.method === 'pix' && row.code
+      ? validatePixPayload(row.code, { amount: row.amount }).ok : null,
+    regeneratedExpiredCharge: !!extra.regeneratedExpiredCharge,
     warning: extra.warning || null,
     asaasError: extra.asaasError || null,
   };
@@ -3414,6 +3555,14 @@ route('POST', '/api/generate-charge', async (req, res) => {
   const dueDateAdjusted = dueDate !== originalDueDate;
   const settings = await getAsaasSettings();
   const asaasConnected = !!(settings && settings.api_key);
+  const appSettings = await getAppSettings();
+  const receivePixKey = appSettings && appSettings.receive_pix_key
+    ? normalizePixKey(appSettings.receive_pix_key) : null;
+  const receivePixExtra = {
+    receivePixKey,
+    receivePixName: appSettings ? appSettings.receive_pix_name : null,
+    receivePixCity: appSettings ? appSettings.receive_pix_city : null,
+  };
   // Agrupamento até o mínimo do Asaas: parcelas consecutivas ainda não
   // pagas a partir da escolhida. Sem Asaas conectado não há mínimo
   // (Pix local de uma parcela só; boleto nem é gerado).
@@ -3433,39 +3582,110 @@ route('POST', '/api/generate-charge', async (req, res) => {
   // (inclusive agrupada começando antes dela): reaproveita sem duplicar.
   const sameMethod = await db.prepare('SELECT * FROM installment_charges WHERE loan_id = ? AND method = ? ORDER BY id DESC').all(loanId, method);
   const existing = sameMethod.find((c) => chargeInstallments(c).includes(installment)) || null;
+  let regeneratedExpiredCharge = false;
+  const coveredRemaining = (row) => round2(chargeInstallments(row)
+    .reduce((sum, i) => sum + Math.max(0, remainingOf(i)), 0));
+  const sameChargeAmount = (row) => {
+    const covered = coveredRemaining(row);
+    return covered > 0.005 && Math.abs(Number(row.amount || 0) - covered) <= 0.005;
+  };
+  const cancelProviderCharge = async (row) => {
+    if (!asaasConnected || !row || row.provider !== 'asaas' || !row.provider_payment_id) return;
+    try { await asaasRequest(settings, 'DELETE', `/payments/${row.provider_payment_id}`); } catch { /* cobrança vencida/inválida: gerar a nova não pode travar */ }
+  };
+  const deleteCharge = async (row, cancelProvider = false) => {
+    if (!row) return;
+    if (cancelProvider) await cancelProviderCharge(row);
+    await db.prepare('DELETE FROM installment_charges WHERE id = ?').run(row.id);
+  };
   if (existing && existing.provider === 'asaas') {
-    const status = String(existing.provider_status || 'PENDING').toUpperCase();
-    const usable = ['PENDING', 'OVERDUE'].includes(status)
-      && (method === 'pix' ? !!existing.code : !!(existing.identification_field || existing.bank_slip_url || existing.invoice_url));
+    let current = existing;
+    // Pix dinâmico tem expiração própria. Antes de reaproveitar, confere
+    // status, payload, imagem e expirationDate direto no Asaas; assim um
+    // código vencido não volta para a tela só porque o registro local
+    // ainda estava como PENDING.
+    if (method === 'pix' && asaasConnected && current.provider_payment_id) {
+      try {
+        const [payment, qr] = await Promise.all([
+          asaasRequest(settings, 'GET', `/payments/${current.provider_payment_id}`),
+          asaasRequest(settings, 'GET', `/payments/${current.provider_payment_id}/pixQrCode`),
+        ]);
+        current = {
+          ...current,
+          amount: payment.value !== undefined ? Number(payment.value) : current.amount,
+          due_date: payment.dueDate || current.due_date,
+          code: qr.payload || current.code,
+          pix_qr_image: qr.encodedImage || current.pix_qr_image,
+          pix_expires_at: qr.expirationDate || current.pix_expires_at,
+          provider_status: payment.status || current.provider_status,
+        };
+        await db.prepare(`UPDATE installment_charges
+          SET amount = ?, due_date = ?, code = ?, pix_qr_image = ?, pix_expires_at = ?, provider_status = ?
+          WHERE id = ?`).run(current.amount, current.due_date, current.code, current.pix_qr_image,
+          current.pix_expires_at, current.provider_status, current.id);
+      } catch (e) {
+        // Se a conferência falhar, a decisão abaixo usa vencimento,
+        // expiração guardada, status e validade do payload local.
+        console.error('Conferência da cobrança Pix no Asaas falhou:', e.message);
+      }
+    }
+    const status = String(current.provider_status || 'PENDING').toUpperCase();
+    const expiresAt = current.pix_expires_at ? Date.parse(current.pix_expires_at) : null;
+    const pixExpired = method === 'pix' && (
+      status === 'OVERDUE'
+      || String(current.due_date || '') < today
+      || (Number.isFinite(expiresAt) && expiresAt <= Date.now())
+    );
+    const pixInvalid = method === 'pix' && !validatePixPayload(current.code, { amount: current.amount }).ok;
+    const chargeMatches = chargeInstallments(current).includes(installment) && sameChargeAmount(current);
+    const usable = chargeMatches && !pixExpired && !pixInvalid
+      && (method === 'pix'
+        ? status === 'PENDING' && !!current.code
+        : ['PENDING', 'OVERDUE'].includes(status)
+          && !!(current.identification_field || current.bank_slip_url || current.invoice_url));
     if (usable) {
       return sendJSON(res, 200, {
         ok: true,
-        ...chargeResponse(existing, {
-          originalDueDate, dueDateAdjusted: existing.due_date !== originalDueDate,
+        ...chargeResponse(current, {
+          ...receivePixExtra,
+          originalDueDate, dueDateAdjusted: current.due_date !== originalDueDate,
           asaasEnvironment: asaasConnected ? settings.environment : null, reused: true,
         }),
       });
     }
-    // Cobrança antiga cancelada/excluída/incompleta: apaga o registro
-    // local e gera outra, sem reaproveitar código inválido.
-    await db.prepare('DELETE FROM installment_charges WHERE id = ?').run(existing.id);
+    if (['RECEIVED', 'CONFIRMED', 'RECEIVED_IN_CASH'].includes(status)) {
+      return sendError(res, 409, 'Este pagamento já foi confirmado e está sendo baixado. Aguarde alguns instantes e atualize a tela.');
+    }
+    // Cobrança vencida/expirada, inválida, cancelada ou divergente:
+    // cancela a antiga no Asaas (quando possível), apaga o registro e
+    // gera outra automaticamente, sem mostrar código vencido ao cliente.
+    regeneratedExpiredCharge = method === 'pix' && (pixExpired || pixInvalid || !chargeMatches);
+    await deleteCharge(current, ['PENDING', 'OVERDUE'].includes(status));
   } else if (existing && method === 'boleto') {
     // Boleto local antigo era só um número inventado pelo app: apaga e
     // exige cobrança real do Asaas.
-    await db.prepare('DELETE FROM installment_charges WHERE id = ?').run(existing.id);
+    await deleteCharge(existing);
   } else if (existing && method === 'pix' && asaasConnected) {
     // Com o Asaas conectado, troca o código local pela cobrança real.
-    await db.prepare('DELETE FROM installment_charges WHERE id = ?').run(existing.id);
+    await deleteCharge(existing);
   } else if (existing && method === 'pix') {
-    return sendJSON(res, 200, { ok: true, ...chargeResponse(existing, { originalDueDate, reused: true }) });
+    const validation = validatePixPayload(existing.code, { amount: existing.amount, key: receivePixKey || undefined });
+    if (validation.ok && chargeInstallments(existing).includes(installment) && sameChargeAmount(existing)) {
+      return sendJSON(res, 200, {
+        ok: true,
+        ...chargeResponse(existing, { ...receivePixExtra, originalDueDate, reused: true }),
+      });
+    }
+    regeneratedExpiredCharge = true;
+    await deleteCharge(existing);
   }
   // Cobranças do mesmo método sobrepostas ao novo grupo (ex.: boleto
-  // das parcelas 2 a 5 e agora um das 1 a 4): apaga os registros locais
-  // substituídos para não cobrar a mesma parcela em duas cobranças.
+  // das parcelas 2 a 5 e agora um das 1 a 4): cancela/apaga as
+  // substituídas para não cobrar a mesma parcela em duas cobranças.
   for (const c of sameMethod) {
     if (existing && c.id === existing.id) continue;
     if (chargeInstallments(c).some((i) => group.includes(i))) {
-      await db.prepare('DELETE FROM installment_charges WHERE id = ?').run(c.id);
+      await deleteCharge(c, ['PENDING', 'OVERDUE'].includes(String(c.provider_status || '').toUpperCase()));
     }
   }
 
@@ -3498,6 +3718,7 @@ route('POST', '/api/generate-charge', async (req, res) => {
       });
       let code = null;
       let pixQrImage = null;
+      let pixExpiresAt = null;
       let identificationField = pay.identificationField || null;
       const bankSlipUrl = pay.bankSlipUrl || null;
       const invoiceUrl = pay.invoiceUrl || null;
@@ -3505,7 +3726,15 @@ route('POST', '/api/generate-charge', async (req, res) => {
         const qr = await asaasRequest(settings, 'GET', `/payments/${pay.id}/pixQrCode`);
         code = qr.payload || null;
         pixQrImage = qr.encodedImage || null;
-        if (!code) throw new Error('O Asaas não retornou o código Pix.');
+        pixExpiresAt = qr.expirationDate || null;
+        const validation = validatePixPayload(code, { amount });
+        const expiresAtMs = pixExpiresAt ? Date.parse(pixExpiresAt) : null;
+        if (!validation.ok || (Number.isFinite(expiresAtMs) && expiresAtMs <= Date.now())) {
+          try { await asaasRequest(settings, 'DELETE', `/payments/${pay.id}`); } catch { /* não mostrar código inválido/expirado */ }
+          throw new Error(!validation.ok
+            ? `O Asaas retornou um código Pix inválido (${validation.error}).`
+            : 'O Asaas retornou um código Pix já expirado.');
+        }
       } else if (!identificationField) {
         try {
           const slip = await asaasRequest(settings, 'GET', `/payments/${pay.id}/identificationField`);
@@ -3516,15 +3745,23 @@ route('POST', '/api/generate-charge', async (req, res) => {
         }
       }
       const row = await db.prepare(`INSERT INTO installment_charges
-        (loan_id, installment, amount, due_date, method, code, barcode, identification_field, bank_slip_url, invoice_url, provider, provider_payment_id, provider_status, installments_json, pix_qr_image, created_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'asaas', ?, ?, ?, ?, ?)`)
+        (loan_id, installment, amount, due_date, method, code, barcode, identification_field, bank_slip_url, invoice_url, provider, provider_payment_id, provider_status, installments_json, pix_qr_image, pix_expires_at, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'asaas', ?, ?, ?, ?, ?, ?)`)
         .run(loanId, group[0], amount, dueDate, method, code, identificationField,
           identificationField, bankSlipUrl, invoiceUrl, pay.id, pay.status || 'PENDING',
-          JSON.stringify(group), pixQrImage, nowISO());
+          JSON.stringify(group), pixQrImage, pixExpiresAt, nowISO());
       const saved = await db.prepare('SELECT * FROM installment_charges WHERE id = ?').get(Number(row.lastInsertRowid));
       return sendJSON(res, 200, {
         ok: true,
-        ...chargeResponse(saved, { originalDueDate, dueDateAdjusted, pixQrImage, asaasEnvironment: settings.environment }),
+        ...chargeResponse(saved, {
+          ...receivePixExtra,
+          originalDueDate, dueDateAdjusted, pixQrImage, pixExpiresAt,
+          asaasEnvironment: settings.environment,
+          regeneratedExpiredCharge,
+          warning: regeneratedExpiredCharge
+            ? 'O código anterior estava vencido ou inválido. Geramos um novo código Pix para você pagar.'
+            : null,
+        }),
       });
     } catch (e) {
       console.error(`Asaas ${method} falhou:`, e.message);
@@ -3550,8 +3787,7 @@ route('POST', '/api/generate-charge', async (req, res) => {
   // recebimento cadastrada pelo administrador na aba Caixa), quando o
   // Asaas não está conectado ou falhou. Com agrupamento, o código local
   // é do total do grupo.
-  const appSettings = await getAppSettings();
-  if (!appSettings || !appSettings.receive_pix_key) {
+  if (!appSettings || !receivePixKey) {
     return sendError(res, 400, s.role === 'admin'
       ? (asaasError
         ? `O Asaas não gerou a cobrança Pix agora (${asaasError}) e a chave Pix para receber pagamentos não está configurada. Cadastre a chave na aba Caixa para gerar o código pelo app.`
@@ -3559,13 +3795,14 @@ route('POST', '/api/generate-charge', async (req, res) => {
       : 'Não foi possível gerar o código Pix agora. Fale com o administrador.');
   }
   const code = buildPixPayload({
-    key: appSettings.receive_pix_key,
+    key: receivePixKey,
     name: appSettings.receive_pix_name,
     city: appSettings.receive_pix_city,
     amount,
     description: group.length > 1
       ? `Parcelas ${group[0]} a ${group[group.length - 1]} - Agora Emprestimos`
       : `Parcela ${installment} - Agora Emprestimos`,
+    txid: `AGORA${loanId}P${group[0]}X${group[group.length - 1]}V${Math.round(amount * 100)}`,
   });
   const row = await db.prepare(`INSERT INTO installment_charges
     (loan_id, installment, amount, due_date, method, code, barcode, provider, provider_payment_id, provider_status, installments_json, created_at)
@@ -3575,14 +3812,18 @@ route('POST', '/api/generate-charge', async (req, res) => {
   sendJSON(res, 200, {
     ok: true,
     ...chargeResponse(saved, {
-      originalDueDate, dueDateAdjusted,
+      ...receivePixExtra,
+      originalDueDate, dueDateAdjusted, regeneratedExpiredCharge,
       // Asaas falhou e caiu para o código local: o administrador vê o
       // motivo; o cliente, uma mensagem simples.
-      warning: asaasError
-        ? (s.role === 'admin'
-          ? `O Asaas não gerou a cobrança Pix (${asaasError}); foi gerado o código Pix do app, sem baixa automática.`
-          : 'Código Pix gerado pelo app. Depois do pagamento, a baixa pode levar um tempo — se demorar, fale com o administrador.')
-        : null,
+      warning: [
+        regeneratedExpiredCharge ? 'O código anterior estava vencido ou inválido. Geramos um novo código Pix para você pagar.' : '',
+        asaasError
+          ? (s.role === 'admin'
+            ? `O Asaas não gerou a cobrança Pix (${asaasError}); foi gerado o código Pix do app, sem baixa automática.`
+            : 'Código Pix gerado pelo app. Depois do pagamento, a baixa pode levar um tempo — se demorar, fale com o administrador.')
+          : '',
+      ].filter(Boolean).join(' ') || null,
       asaasError: asaasError && s.role === 'admin' ? asaasError : null,
     }),
   });
@@ -4551,10 +4792,10 @@ route('POST', '/api/app-settings', async (req, res) => {
   if (hashPassword(b.adminPassword || '', a.admin.salt) !== a.admin.password_hash) {
     return sendError(res, 401, 'Senha do administrador não confere.');
   }
-  const key = String(b.receivePixKey || '').trim();
-  if (!key || key.length < 3 || key.length > 77) return sendError(res, 400, 'Informe uma chave Pix válida (CPF, CNPJ, e-mail, telefone ou chave aleatória).');
-  const name = asciiOnly(b.receivePixName || 'AGORA EMPRESTIMOS').slice(0, 25) || 'AGORA EMPRESTIMOS';
-  const city = asciiOnly(b.receivePixCity || 'SURUBIM').slice(0, 15) || 'SURUBIM';
+  const key = normalizePixKey(b.receivePixKey || '');
+  if (!key || key.length > 77 || receivePixKeyType(key) === 'unknown') return sendError(res, 400, 'Informe uma chave Pix válida (CPF, CNPJ, e-mail, telefone ou chave aleatória).');
+  const name = normalizePixText(b.receivePixName, 'AGORA EMPRESTIMOS', 25);
+  const city = normalizePixText(b.receivePixCity, 'SURUBIM', 15);
   await db.prepare(`INSERT INTO app_settings (id, receive_pix_key, receive_pix_name, receive_pix_city, updated_at)
     VALUES (1, ?, ?, ?, ?)
     ON CONFLICT(id) DO UPDATE SET receive_pix_key = excluded.receive_pix_key,

@@ -420,6 +420,29 @@ async function initDb() {
     updated_at TEXT NOT NULL
   );
   `);
+  // Contrato de empréstimo gerado automaticamente na aprovação e assinado
+  // digitalmente pelo cliente por um link com token imprevisível enviado
+  // por e-mail. Guarda o texto completo (snapshot), o hash SHA-256 do
+  // texto e os dados da assinatura (nome, CPF, data/hora, IP e navegador).
+  await db.exec(`
+  CREATE TABLE IF NOT EXISTS loan_contracts (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    loan_id INTEGER NOT NULL UNIQUE,
+    application_id INTEGER,
+    client_cpf TEXT NOT NULL,
+    token TEXT NOT NULL UNIQUE,
+    contract_text TEXT NOT NULL,
+    contract_hash TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending',
+    signed_name TEXT,
+    signed_cpf TEXT,
+    signed_at TEXT,
+    signed_ip TEXT,
+    signed_user_agent TEXT,
+    email_sent_at TEXT,
+    created_at TEXT NOT NULL
+  );
+  `);
   await seedSupportAnswers();
   await migrateSupportAnswers();
 }
@@ -1204,6 +1227,207 @@ async function getClientLimit(cpf) {
   return row || null;
 }
 
+// ------------------------------------------------ um pedido/empréstimo por vez
+// Regra pedida pelo Diego: o cliente só pode ter um pedido ou empréstimo
+// por vez. Novo pedido (formulário ou chat) é bloqueado enquanto houver
+// pedido em análise ('pending'), aguardando o aceite do cliente
+// ('awaiting_acceptance') ou empréstimo ativo ainda não quitado. Libera
+// quando o pedido é recusado pelo administrador, recusado/cancelado pelo
+// cliente (contraproposta recusada) ou o empréstimo é quitado/cancelado.
+async function requestBlockForCpf(cpfRaw) {
+  const cpf = digits(cpfRaw);
+  const open = await db.prepare(
+    "SELECT * FROM loan_applications WHERE cpf = ? AND status IN ('pending', 'awaiting_acceptance') ORDER BY id DESC LIMIT 1"
+  ).get(cpf);
+  if (open) {
+    const awaiting = open.status === 'awaiting_acceptance';
+    return {
+      blocked: true,
+      type: awaiting ? 'awaiting_acceptance' : 'pending',
+      applicationId: open.id,
+      createdAt: open.created_at,
+      reason: awaiting
+        ? 'Você já tem um pedido aguardando a sua confirmação. Aceite ou recuse a proposta para pedir outro.'
+        : 'Você já tem um pedido em análise. Aguarde a resposta para pedir outro.',
+    };
+  }
+  const loans = await db.prepare("SELECT * FROM loans WHERE client_cpf = ? AND status = 'active' ORDER BY id DESC").all(cpf);
+  for (const loan of loans) {
+    const paid = (await db.prepare('SELECT COALESCE(SUM(amount), 0) AS t FROM payments WHERE loan_id = ?').get(loan.id)).t;
+    const remaining = round2(loan.total_to_pay - paid);
+    if (remaining > 0.005) {
+      const inst = await loanInstallments(loan);
+      return {
+        blocked: true,
+        type: 'active_loan',
+        loanId: loan.id,
+        remaining,
+        installmentsRemaining: inst.filter((x) => x.remaining > 0.005).length,
+        overdueInstallments: inst.filter((x) => x.status === 'overdue').length,
+        reason: 'Você já tem um empréstimo em andamento. Quite todas as parcelas para pedir outro.',
+      };
+    }
+  }
+  return { blocked: false, type: null, reason: null };
+}
+function requestStatePublic(block) {
+  return {
+    canRequestLoan: !block.blocked,
+    requestBlockReason: block.blocked ? block.reason : null,
+    requestBlock: block.blocked ? block : null,
+  };
+}
+
+// ------------------------------------------------ contrato de empréstimo
+function fmtDateBR(isoDate) {
+  const s = String(isoDate || '').slice(0, 10);
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(s);
+  return m ? `${m[3]}/${m[2]}/${m[1]}` : s;
+}
+function fmtDateTimeBR(iso) {
+  if (!iso) return '';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return String(iso);
+  return d.toLocaleString('pt-BR', { timeZone: 'America/Sao_Paulo' });
+}
+function siteOrigin(req) {
+  try {
+    const origin = req && req.headers && req.headers.origin;
+    if (origin && /^https?:\/\/[^/]+$/.test(origin)) return origin;
+    const host = req && req.headers && (req.headers['x-forwarded-host'] || req.headers.host);
+    if (host) {
+      const proto = (req.headers['x-forwarded-proto'] || 'https').split(',')[0].trim();
+      return `${proto}://${host}`;
+    }
+  } catch {}
+  return SITE_URL.replace(/\/$/, '');
+}
+function contractPublic(row, { withText = false } = {}) {
+  if (!row) return null;
+  const out = {
+    id: row.id,
+    loanId: row.loan_id,
+    applicationId: row.application_id,
+    status: row.status,
+    contractHash: row.contract_hash,
+    signPath: `/contrato/${row.token}`,
+    emailSentAt: row.email_sent_at || null,
+    signedName: row.signed_name || null,
+    signedCpf: row.signed_cpf || null,
+    signedAt: row.signed_at || null,
+    createdAt: row.created_at,
+  };
+  if (withText) out.contractText = row.contract_text;
+  return out;
+}
+async function latestContractForCpf(cpfRaw) {
+  return await db.prepare('SELECT * FROM loan_contracts WHERE client_cpf = ? ORDER BY id DESC LIMIT 1').get(digits(cpfRaw)) || null;
+}
+// Texto completo do contrato (documento formal: mostra parcela e total).
+// Só usa os dados do pedido/empréstimo e "Agora Empréstimos, Surubim/PE".
+async function buildContractText(app, loan) {
+  const settings = await getAppSettings().catch(() => null);
+  const receivePixKey = settings && settings.receive_pix_key ? settings.receive_pix_key : null;
+  const address = [
+    app.address_street ? `${app.address_street}, ${app.address_number || ''}` : '',
+    app.address_complement || '',
+    app.address_neighborhood || '',
+    app.address_city && app.address_state ? `${app.address_city}/${app.address_state}` : '',
+    app.address_cep ? `CEP ${app.address_cep}` : '',
+  ].filter(Boolean).join(' — ');
+  const dueLines = [];
+  for (let i = 1; i <= loan.installments; i++) {
+    dueLines.push(`  Parcela ${i} de ${loan.installments} — vencimento em ${fmtDateBR(addDays(loan.start_date, i - 1))} — ${fmtBRL(loan.installment_amount)}`);
+  }
+  const lines = [
+    'CONTRATO DE EMPRÉSTIMO — AGORA EMPRÉSTIMOS',
+    '',
+    `Contrato nº ${loan.id} (empréstimo nº ${loan.id}${app.id ? `, pedido nº ${app.id}` : ''})`,
+    '',
+    'CREDOR: Agora Empréstimos, Surubim/PE.',
+    '',
+    `DEVEDOR: ${app.full_name}, CPF ${fmtCPF(app.cpf)}, e-mail ${app.email}, telefone ${app.phone}${address ? `, endereço: ${address}` : ''}.`,
+    '',
+    '1. OBJETO E VALORES',
+    `1.1. O CREDOR concede ao DEVEDOR um empréstimo no valor liberado de ${fmtBRL(loan.amount)}, enviado para a chave Pix informada pelo DEVEDOR no pedido${app.pix_key ? ` (${app.pix_key})` : ''}.`,
+    `1.2. O DEVEDOR pagará o total de ${fmtBRL(loan.total_to_pay)}, em ${loan.installments} parcela(s) diária(s) de ${fmtBRL(loan.installment_amount)} cada.`,
+    `1.3. Data de início: ${fmtDateBR(loan.start_date)}. Vencimentos das parcelas:`,
+    ...dueLines,
+    '',
+    '2. FORMA DE PAGAMENTO',
+    '2.1. As parcelas são pagas pelo aplicativo/site do Agora Empréstimos, por Pix ou boleto gerados na área do cliente, até a data de vencimento de cada parcela.',
+    ...(receivePixKey ? [`2.2. Chave Pix de recebimento das parcelas: ${receivePixKey}.`] : []),
+    '2.3. O pagamento só é considerado feito quando confirmado pelo sistema; guarde o comprovante de cada pagamento.',
+    '',
+    '3. ATRASO E INADIMPLÊNCIA',
+    '3.1. Parcela vencida e não paga caracteriza inadimplência. Em caso de atraso, o CREDOR poderá cobrar o valor vencido, suspender novos empréstimos ao DEVEDOR e adotar as medidas de cobrança cabíveis, inclusive o registro da dívida nos órgãos de proteção ao crédito, na forma da lei.',
+    '3.2. O DEVEDOR deve manter seus dados de contato atualizados para receber avisos de vencimento e de cobrança.',
+    '',
+    '4. QUITAÇÃO ANTECIPADA',
+    '4.1. O DEVEDOR pode quitar antecipadamente, a qualquer tempo, o saldo restante do empréstimo, pagando as parcelas em aberto pelo aplicativo/site ou combinando a quitação com o CREDOR.',
+    '4.2. Com a quitação total, o empréstimo é encerrado e o DEVEDOR volta a poder solicitar um novo empréstimo, sempre sob análise de crédito.',
+    '',
+    '5. DISPOSIÇÕES GERAIS',
+    '5.1. Este contrato é gerado automaticamente a partir do pedido aprovado no site do Agora Empréstimos e vale a partir da aprovação do empréstimo.',
+    '5.2. Um novo empréstimo só pode ser solicitado depois da quitação total deste contrato ou do cancelamento/recusa do pedido, conforme as regras do site.',
+    '',
+    '6. ASSINATURA ELETRÔNICA',
+    '6.1. As partes aceitam a assinatura eletrônica deste contrato, feita pelo link enviado ao e-mail do DEVEDOR, com o registro do nome, do CPF, da data e hora, do endereço IP e do navegador utilizados, bem como do código de verificação (hash SHA-256) do texto deste documento, nos termos do art. 10, § 2º, da Medida Provisória nº 2.200-2/2001.',
+    '6.2. Ao assinar digitalmente, o DEVEDOR declara que leu e concorda com todas as cláusulas deste contrato.',
+    '',
+    `Surubim/PE, ${fmtDateBR(loan.start_date)}.`,
+    '',
+    'Agora Empréstimos (CREDOR)',
+    `${app.full_name} (DEVEDOR) — assinatura eletrônica pelo link enviado por e-mail.`,
+  ];
+  return lines.join('\n');
+}
+// Envia (ou reenvia) o e-mail com o link de assinatura. Falha de e-mail
+// nunca quebra a aprovação: só registra e devolve o resultado.
+async function sendContractEmail(contract, app, req) {
+  try {
+    const to = (app && app.email) || null;
+    if (!contract || !to) return { ok: false, skipped: true };
+    const link = `${siteOrigin(req)}/contrato/${contract.token}`;
+    const r = await notificationEmail(to, 'Seu contrato de empréstimo — assine digitalmente', [
+      `Olá, ${app.full_name}!`,
+      `Seu empréstimo foi aprovado e o contrato nº ${contract.loan_id} foi gerado automaticamente. Para assinar digitalmente, abra o link abaixo, confira o contrato completo, informe seu nome completo e CPF e confirme o aceite:`,
+      link,
+      'A assinatura é eletrônica e fica registrada com data, hora e o código de verificação do documento. Se você já assinou, desconsidere este e-mail.',
+    ]);
+    if (r && r.ok) {
+      await db.prepare('UPDATE loan_contracts SET email_sent_at = ? WHERE id = ?').run(nowISO(), contract.id);
+      contract.email_sent_at = nowISO();
+    }
+    return r;
+  } catch (e) {
+    console.error('E-mail do contrato falhou:', (e && e.message) || 'erro desconhecido');
+    return { ok: false };
+  }
+}
+// Gera o contrato do empréstimo aprovado (uma única vez por empréstimo) e
+// envia o link de assinatura ao cliente. Qualquer falha aqui é registrada
+// e não desfaz a aprovação nem o envio do valor.
+async function ensureContractForLoan(app, loan, req) {
+  try {
+    let contract = await db.prepare('SELECT * FROM loan_contracts WHERE loan_id = ?').get(loan.id);
+    if (!contract) {
+      const text = await buildContractText(app, loan);
+      const hash = crypto.createHash('sha256').update(text, 'utf8').digest('hex');
+      const info = await db.prepare(`INSERT INTO loan_contracts
+        (loan_id, application_id, client_cpf, token, contract_text, contract_hash, status, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, 'pending', ?)`)
+        .run(loan.id, app.id || null, digits(app.cpf), newToken(), text, hash, nowISO());
+      contract = await db.prepare('SELECT * FROM loan_contracts WHERE id = ?').get(Number(info.lastInsertRowid));
+      await sendContractEmail(contract, app, req);
+    }
+    return contract;
+  } catch (e) {
+    console.error('Geração do contrato falhou:', (e && e.message) || 'erro desconhecido');
+    return null;
+  }
+}
+
 // ------------------------------------------------- cadastro consolidado do cliente
 // Inadimplência: (a) parcelas do app com vencimento passado e não pagas e
 // (b) cobranças do Asaas com status OVERDUE para esse cliente (quando conectado).
@@ -1319,6 +1543,9 @@ async function buildCustomerOverview(cpfRaw) {
     serasaDirectConfigured: !!((await getSerasaDirectSettings()) || {}).client_id,
     applications,
     loans,
+    // Contrato mais recente do cliente (status e assinatura), para a ficha
+    // do administrador mostrar e permitir ver/reenviar o e-mail.
+    contract: contractPublic(await latestContractForCpf(cpf)),
     totals: {
       totalBorrowed: round2(loans.reduce((s, l) => s + l.amount, 0)),
       totalPaid: round2(loans.reduce((s, l) => s + l.paid, 0)),
@@ -1486,6 +1713,69 @@ route('POST', '/api/recover-phone', async (req, res) => {
   sendJSON(res, 200, { ok: true, token });
 });
 
+// ---- mudança e recuperação de e-mail do cliente
+// Valida o novo e-mail (formato e unicidade entre clientes e
+// administrador) e aplica a troca na conta e no cadastro de clientes do
+// mesmo CPF. Devolve { error } ou { oldEmail, newEmail }.
+async function changeClientEmail(account, newEmailRaw) {
+  const newEmail = String(newEmailRaw || '').trim().toLowerCase();
+  if (!validEmail(newEmail)) return { error: 'Informe um e-mail válido.' };
+  if (newEmail === String(account.email || '').toLowerCase()) {
+    return { error: 'Este já é o e-mail da sua conta. Informe um e-mail diferente.' };
+  }
+  const dupClient = await db.prepare('SELECT id FROM client_accounts WHERE email = ? AND id != ?').get(newEmail, account.id);
+  if (dupClient) return { error: 'Este e-mail já pertence a outro cadastro.' };
+  const dupAdmin = await db.prepare('SELECT id FROM admin_accounts WHERE email = ?').get(newEmail);
+  if (dupAdmin) return { error: 'Este e-mail já pertence a outro cadastro.' };
+  const oldEmail = account.email;
+  await db.prepare('UPDATE client_accounts SET email = ? WHERE id = ?').run(newEmail, account.id);
+  await db.prepare('UPDATE clients SET email = ? WHERE cpf = ?').run(newEmail, account.cpf);
+  return { oldEmail, newEmail };
+}
+// Avisos da troca de e-mail (endereço antigo, novo e administrador).
+// Falha de envio nunca desfaz a troca.
+async function notifyEmailChanged(account, oldEmail, newEmail, viaRecovery) {
+  try {
+    await Promise.all([
+      notificationEmail(oldEmail, 'O e-mail da sua conta foi alterado — Agora Empréstimos', [
+        `Olá, ${account.name}!`,
+        `O e-mail de acesso da sua conta no Agora Empréstimos foi alterado para ${newEmail}. A partir de agora, entre no site com o novo e-mail.`,
+        'Se você não fez essa alteração, fale com o administrador imediatamente.',
+      ]),
+      notificationEmail(newEmail, 'Novo e-mail da sua conta — Agora Empréstimos', [
+        `Olá, ${account.name}!`,
+        'Este passa a ser o e-mail de acesso da sua conta no Agora Empréstimos. Use este endereço, seu CPF e sua senha para entrar no site.',
+      ]),
+      notifyAdminByEmail(`E-mail de cliente alterado — ${account.name}`, [
+        'Olá!',
+        `${account.name} (CPF ${fmtCPF(account.cpf)}) alterou o e-mail da conta de ${oldEmail} para ${newEmail}${viaRecovery ? ' pela recuperação de e-mail (sem estar logado)' : ' na área do cliente'}.`,
+      ]),
+      notifyAdminPush('E-mail de cliente alterado', `${account.name} trocou o e-mail da conta para ${newEmail}.`),
+    ]);
+  } catch {}
+}
+
+// Recuperação de e-mail (cliente deslogado, perdeu o e-mail cadastrado):
+// identificação por CPF + telefone cadastrado + senha atual. Sem conferir
+// tudo, a resposta é genérica (não revela se CPF/telefone existem).
+route('POST', '/api/recover-email', async (req, res) => {
+  const b = await readBody(req);
+  const cpf = digits(b.cpf);
+  const phone = digits(b.phone);
+  const c = await db.prepare('SELECT * FROM client_accounts WHERE cpf = ? AND phone = ?').get(cpf, phone);
+  if (!c || hashPassword(b.password || '', c.salt) !== c.password_hash) {
+    return sendError(res, 401, 'Os dados não conferem. Confira o CPF, o telefone cadastrado e a senha da conta.');
+  }
+  const result = await changeClientEmail(c, b.newEmail);
+  if (result.error) return sendError(res, 400, result.error);
+  await db.prepare('INSERT INTO admin_audit (action, admin_id, target_loan_id, amount, details, created_at) VALUES (?, ?, NULL, NULL, ?, ?)')
+    .run('client_email_recovered', null,
+      `Cliente ${c.name} (CPF ${fmtCPF(c.cpf)}) recuperou/trocou o e-mail da conta de ${result.oldEmail} para ${result.newEmail} pela tela de recuperação (CPF + telefone + senha).`, nowISO());
+  await notifyEmailChanged(c, result.oldEmail, result.newEmail, true);
+  const token = await createSession('client', c.id);
+  sendJSON(res, 200, { ok: true, token, email: result.newEmail });
+});
+
 // ---- cliente logado
 async function clientFromSession(req, res) {
   const s = await requireRole(req, res, 'client');
@@ -1539,6 +1829,9 @@ route('GET', '/api/my-account', async (req, res) => {
     loans,
     limit: limit ? { amount: limit.limit_amount, approved: limit.approved_status } : null,
     asaasSync: sync ? { status: sync.status, errorMessage: sync.error_message, syncedAt: sync.synced_at } : null,
+    // Um pedido/empréstimo por vez + contrato do empréstimo atual.
+    ...requestStatePublic(await requestBlockForCpf(c.cpf)),
+    contract: contractPublic(await latestContractForCpf(c.cpf)),
   });
 });
 
@@ -1550,7 +1843,16 @@ route('GET', '/api/my-applications', async (req, res) => {
     ok: true,
     applications: apps,
     asaasSync: sync ? { status: sync.status, errorMessage: sync.error_message } : null,
+    ...requestStatePublic(await requestBlockForCpf(c.cpf)),
+    contract: contractPublic(await latestContractForCpf(c.cpf)),
   });
+});
+
+// Contrato do empréstimo atual do cliente logado (status + link de
+// assinatura quando pendente).
+route('GET', '/api/my-contract', async (req, res) => {
+  const c = await clientFromSession(req, res); if (!c) return;
+  sendJSON(res, 200, { ok: true, contract: contractPublic(await latestContractForCpf(c.cpf)) });
 });
 
 // Notificações do cliente: pedidos aprovados por valor diferente do pedido,
@@ -1627,7 +1929,7 @@ route('POST', '/api/client/applications/:id/respond-acceptance', async (req, res
     chosenInstallments = app.approved_installments || app.installments;
   }
   const chosenAmount = proposed;
-  const result = await createLoanFromApproval(app, chosenAmount, chosenInstallments);
+  const result = await createLoanFromApproval(app, chosenAmount, chosenInstallments, req);
   await db.prepare('UPDATE loan_applications SET acceptance_choice = ?, acceptance_responded_at = ? WHERE id = ?')
     .run('approved', nowISO(), app.id);
   await db.prepare('INSERT INTO admin_audit (action, admin_id, target_loan_id, amount, details, created_at) VALUES (?, ?, ?, ?, ?, ?)')
@@ -1772,6 +2074,22 @@ route('POST', '/api/update-client-account', async (req, res) => {
   sendJSON(res, 200, { ok: true });
 });
 
+// Troca de e-mail do cliente logado: novo e-mail + senha atual.
+route('POST', '/api/change-client-email', async (req, res) => {
+  const c = await clientFromSession(req, res); if (!c) return;
+  const b = await readBody(req);
+  if (hashPassword(b.currentPassword || '', c.salt) !== c.password_hash) {
+    return sendError(res, 401, 'Senha atual não confere.');
+  }
+  const result = await changeClientEmail(c, b.newEmail);
+  if (result.error) return sendError(res, 400, result.error);
+  await db.prepare('INSERT INTO admin_audit (action, admin_id, target_loan_id, amount, details, created_at) VALUES (?, ?, NULL, NULL, ?, ?)')
+    .run('client_email_changed', null,
+      `Cliente ${c.name} (CPF ${fmtCPF(c.cpf)}) trocou o e-mail da conta de ${result.oldEmail} para ${result.newEmail} na área do cliente.`, nowISO());
+  await notifyEmailChanged(c, result.oldEmail, result.newEmail, false);
+  sendJSON(res, 200, { ok: true, email: result.newEmail, message: `E-mail alterado para ${result.newEmail}. Use o novo e-mail para entrar no site.` });
+});
+
 route('POST', '/api/sync-my-asaas', async (req, res) => {
   const c = await clientFromSession(req, res); if (!c) return;
   const p = await profileRow(c.id);
@@ -1874,6 +2192,10 @@ route('POST', '/api/submit-application', async (req, res) => {
   } else {
     return sendError(res, 400, 'Falta anexar a selfie segurando o documento, com o rosto visível. A solicitação não avança sem esse documento. Você pode enviar aqui no pedido ou completar em “Meus dados”.');
   }
+  // Um pedido/empréstimo por vez: bloqueia se já houver pedido em
+  // análise, aguardando aceite ou empréstimo ativo não quitado.
+  const block = await requestBlockForCpf(cpf);
+  if (block.blocked) return sendError(res, 400, block.reason);
   const info = await db.prepare(`INSERT INTO loan_applications
     (client_account_id, full_name, cpf, email, phone, address_cep, address_street, address_number,
      address_complement, address_neighborhood, address_city, address_state, proof_path, proof_data, proof_filename,
@@ -2043,7 +2365,8 @@ async function supportActionFor(client, topicKey) {
   if (topicKey === 'pedido-chat') {
     const profile = await profileRow(client.id);
     const missing = profileMissingItems(profile);
-    return { type: 'order', profileComplete: missing.length === 0, missing };
+    const block = await requestBlockForCpf(client.cpf);
+    return { type: 'order', profileComplete: missing.length === 0, missing, ...requestStatePublic(block) };
   }
   return null;
 }
@@ -2188,6 +2511,9 @@ route('POST', '/api/support/order', async (req, res) => {
   if (limit && limit.limit_amount && amount > limit.limit_amount) {
     return sendError(res, 400, `Seu limite aprovado é de ${fmtBRL(limit.limit_amount)}. Peça até esse valor.`);
   }
+  // Um pedido/empréstimo por vez (vale também para o pedido pelo chat).
+  const block = await requestBlockForCpf(c.cpf);
+  if (block.blocked) return sendError(res, 400, block.reason);
   const info = await db.prepare(`INSERT INTO loan_applications
     (client_account_id, full_name, cpf, email, phone, address_cep, address_street, address_number,
      address_complement, address_neighborhood, address_city, address_state, proof_path, proof_data, proof_filename,
@@ -2709,7 +3035,7 @@ route('GET', '/api/admin/selfie/:cpf', async (req, res, params) => {
 // pela aprovação direta (valor igual ao solicitado) quanto pela
 // resposta de aceite do cliente (que só cria o empréstimo quando o cliente
 // aceita o valor aprovado; recusar a contraproposta cancela o pedido).
-async function createLoanFromApproval(app, chosenAmount, chosenInstallments) {
+async function createLoanFromApproval(app, chosenAmount, chosenInstallments, req) {
   // Cadastra o cliente no registro do operador, se ainda não existir.
   let client = await db.prepare('SELECT * FROM clients WHERE cpf = ?').get(app.cpf);
   if (!client) {
@@ -2745,7 +3071,10 @@ async function createLoanFromApproval(app, chosenAmount, chosenInstallments) {
       pix_key: app.pix_key,
     });
   } catch {}
-  return { loanId, loan, disbursement: disb };
+  // Contrato automático + e-mail com o link de assinatura digital.
+  // Falha aqui não desfaz a aprovação (ensureContractForLoan captura).
+  const contract = await ensureContractForLoan(app, loan, req);
+  return { loanId, loan, disbursement: disb, contract: contractPublic(contract) };
 }
 
 route('POST', '/api/review-application', async (req, res) => {
@@ -2800,7 +3129,7 @@ route('POST', '/api/review-application', async (req, res) => {
     ]);
     return sendJSON(res, 200, { ok: true, status: 'awaiting_acceptance', approvedAmount, approvedInstallments, requestedAmount: app.amount, requestedInstallments: app.installments });
   }
-  const result = await createLoanFromApproval(app, approvedAmount, approvedInstallments);
+  const result = await createLoanFromApproval(app, approvedAmount, approvedInstallments, req);
   await Promise.all([
     sendApprovalEmail(app, approvedAmount, approvedInstallments),
     notifyClientPushFor(app, 'Pedido aprovado', `Seu empréstimo de ${fmtBRL(approvedAmount)} em ${approvedInstallments}x foi aprovado. Acompanhe pelo site.`),
@@ -2858,15 +3187,175 @@ route('POST', '/api/create-client', async (req, res) => {
   sendJSON(res, 200, { ok: true, clientId: Number(info.lastInsertRowid) });
 });
 
+// Sinalizações do cliente para a aba Clientes do administrador: pedido
+// pendente/aguardando aceite, empréstimo ativo (parcelas pagas, restantes
+// e vencidas), inadimplência e contrato (pendente/assinado).
+async function clientSignals(cpf) {
+  const pending = await db.prepare("SELECT id, amount, installments, created_at FROM loan_applications WHERE cpf = ? AND status = 'pending' ORDER BY id DESC LIMIT 1").get(cpf);
+  const awaiting = await db.prepare("SELECT id, amount, approved_amount, proposed_amount, installments, approved_installments, created_at FROM loan_applications WHERE cpf = ? AND status = 'awaiting_acceptance' ORDER BY id DESC LIMIT 1").get(cpf);
+  const activeRows = await db.prepare("SELECT * FROM loans WHERE client_cpf = ? AND status = 'active' ORDER BY id DESC").all(cpf);
+  const activeSummaries = await Promise.all(activeRows.map(loanSummary));
+  const openLoans = activeSummaries.filter((l) => l.remaining > 0.005);
+  const first = openLoans[0] || null;
+  const overdueInstallments = openLoans.reduce((s, l) => s + l.installmentsDetail.filter((x) => x.status === 'overdue').length, 0);
+  const contract = await latestContractForCpf(cpf);
+  return {
+    pendingApplication: pending ? { id: pending.id, amount: pending.amount, installments: pending.installments, createdAt: pending.created_at } : null,
+    awaitingAcceptance: awaiting ? {
+      id: awaiting.id, amount: awaiting.amount,
+      approvedAmount: awaiting.proposed_amount || awaiting.approved_amount || null,
+      installments: awaiting.approved_installments || awaiting.installments,
+      createdAt: awaiting.created_at,
+    } : null,
+    activeLoan: first ? {
+      id: first.id, amount: first.amount, installments: first.installments,
+      paidInstallments: first.installmentsDetail.filter((x) => x.remaining <= 0.005).length,
+      remainingInstallments: first.installmentsDetail.filter((x) => x.remaining > 0.005).length,
+      overdueInstallments: first.installmentsDetail.filter((x) => x.status === 'overdue').length,
+      paid: first.paid, remaining: first.remaining, totalToPay: first.total_to_pay,
+    } : null,
+    delinquent: overdueInstallments > 0,
+    overdueInstallments,
+    contract: contractPublic(contract),
+    _activeSummaries: activeSummaries,
+  };
+}
+
 route('GET', '/api/clients', async (req, res) => {
   const a = await adminFromSession(req, res); if (!a) return;
-  const clients = await Promise.all((await db.prepare('SELECT * FROM clients ORDER BY name').all()).map(async (c) => {
-    const loans = await Promise.all((await db.prepare('SELECT * FROM loans WHERE client_id = ? AND status = ?').all(c.id, 'active')).map(loanSummary));
+  const rows = await db.prepare('SELECT * FROM clients ORDER BY name').all();
+  const known = new Set(rows.map((c) => c.cpf));
+  // Quem só tem conta/pedido (ainda sem registro em clients, ex.: pedido
+  // pendente de cliente novo) também aparece, para a sinalização de
+  // pedidos funcionar na aba Clientes. Sem id de clients: limite/excluir
+  // pela ficha (que usa o CPF).
+  const accounts = await db.prepare('SELECT * FROM client_accounts ORDER BY name').all();
+  for (const acc of accounts) {
+    if (known.has(acc.cpf)) continue;
+    known.add(acc.cpf);
+    rows.push({ id: null, name: acc.name, cpf: acc.cpf, email: acc.email, phone: acc.phone, notes: null, limit_amount: null, approved_status: 'pending', created_at: acc.created_at, registered: false });
+  }
+  const appCpfs = await db.prepare('SELECT cpf, full_name, email, phone, created_at FROM loan_applications ORDER BY id DESC').all();
+  for (const app of appCpfs) {
+    if (known.has(app.cpf)) continue;
+    known.add(app.cpf);
+    rows.push({ id: null, name: app.full_name, cpf: app.cpf, email: app.email, phone: app.phone, notes: null, limit_amount: null, approved_status: 'pending', created_at: app.created_at, registered: false });
+  }
+  const clients = await Promise.all(rows.map(async (c) => {
+    const signals = await clientSignals(c.cpf);
+    const loans = signals._activeSummaries;
+    delete signals._activeSummaries;
     const remaining = round2(loans.reduce((s, l) => s + l.remaining, 0));
     const sync = await db.prepare('SELECT * FROM asaas_customer_syncs WHERE cpf = ?').get(c.cpf);
-    return { ...c, activeLoans: loans.length, remaining, asaasSync: sync ? { status: sync.status, asaasCustomerId: sync.asaas_customer_id, errorMessage: sync.error_message } : null };
+    return {
+      ...c,
+      registered: c.id !== null && c.id !== undefined,
+      activeLoans: loans.filter((l) => l.remaining > 0.005).length,
+      remaining,
+      asaasSync: sync ? { status: sync.status, asaasCustomerId: sync.asaas_customer_id, errorMessage: sync.error_message } : null,
+      signals,
+      // Atalhos no nível do cliente (mesmos dados de signals).
+      pendingApplication: signals.pendingApplication,
+      awaitingAcceptance: signals.awaitingAcceptance,
+      activeLoan: signals.activeLoan,
+      delinquent: signals.delinquent,
+      contract: signals.contract,
+    };
   }));
+  // Destaque: quem tem pedido pendente primeiro, depois aguardando
+  // aceite, parcela vencida, empréstimo ativo e contrato pendente.
+  const rank = (c) => c.pendingApplication ? 0
+    : c.awaitingAcceptance ? 1
+    : c.delinquent ? 2
+    : c.activeLoan ? 3
+    : c.contract && c.contract.status === 'pending' ? 4 : 5;
+  clients.sort((x, y) => rank(x) - rank(y) || String(x.name).localeCompare(String(y.name), 'pt-BR'));
   sendJSON(res, 200, { ok: true, clients });
+});
+
+// Contrato de um empréstimo para o administrador (texto, status e dados
+// da assinatura) e reenvio do e-mail com o link de assinatura.
+route('GET', '/api/admin/contract/:loanId', async (req, res, params) => {
+  const a = await adminFromSession(req, res); if (!a) return;
+  const contract = await db.prepare('SELECT * FROM loan_contracts WHERE loan_id = ?').get(params.loanId);
+  if (!contract) return sendError(res, 404, 'Contrato não encontrado para este empréstimo.');
+  sendJSON(res, 200, { ok: true, contract: contractPublic(contract, { withText: true }) });
+});
+route('POST', '/api/admin/contract/:loanId/resend-email', async (req, res, params) => {
+  const a = await adminFromSession(req, res); if (!a) return;
+  const contract = await db.prepare('SELECT * FROM loan_contracts WHERE loan_id = ?').get(params.loanId);
+  if (!contract) return sendError(res, 404, 'Contrato não encontrado para este empréstimo.');
+  if (contract.status === 'signed') return sendError(res, 400, 'Este contrato já foi assinado; não é preciso reenviar.');
+  const app = contract.application_id
+    ? await db.prepare('SELECT * FROM loan_applications WHERE id = ?').get(contract.application_id)
+    : await db.prepare('SELECT * FROM loan_applications WHERE cpf = ? ORDER BY id DESC LIMIT 1').get(contract.client_cpf);
+  const account = await db.prepare('SELECT * FROM client_accounts WHERE cpf = ?').get(contract.client_cpf);
+  const target = {
+    full_name: (app && app.full_name) || (account && account.name) || '',
+    email: (account && account.email) || (app && app.email) || null,
+  };
+  const r = await sendContractEmail(contract, target, req);
+  if (!r || !r.ok) {
+    return sendError(res, 400, r && r.skipped
+      ? 'E-mail não enviado: configure as notificações por e-mail (Brevo) na aba Minha conta ou confira o e-mail do cliente.'
+      : 'Não foi possível enviar o e-mail do contrato agora. Tente de novo em instantes.');
+  }
+  sendJSON(res, 200, { ok: true, contract: contractPublic(contract), message: `E-mail do contrato reenviado para ${target.email}.` });
+});
+
+// Assinatura digital pelo link público com token (sem login): valida CPF,
+// nome e aceite; grava nome/CPF/data/hora/IP/navegador. Assinar de novo é
+// recusado. Avisos ao cliente e ao administrador sem quebrar a assinatura.
+route('POST', '/api/contract/:token/sign', async (req, res, params) => {
+  const contract = await db.prepare('SELECT * FROM loan_contracts WHERE token = ?').get(params.token);
+  if (!contract) return sendError(res, 404, 'Contrato não encontrado. Confira o link recebido por e-mail.');
+  if (contract.status === 'signed') {
+    return sendError(res, 400, `Este contrato já foi assinado em ${fmtDateTimeBR(contract.signed_at)}. Não é preciso assinar de novo.`);
+  }
+  const b = await readBody(req);
+  const name = String(b.name || '').trim();
+  const cpf = digits(b.cpf);
+  if (name.length < 3) return sendError(res, 400, 'Informe seu nome completo para assinar.');
+  if (!cpf || cpf !== digits(contract.client_cpf)) {
+    return sendError(res, 400, 'O CPF informado não confere com o CPF do contrato. Confira os números e tente de novo.');
+  }
+  if (b.accepted !== true && b.accepted !== 'true' && b.accepted !== 'on') {
+    return sendError(res, 400, 'Marque a caixa “Li e concordo com os termos do contrato” para assinar.');
+  }
+  const ip = String((req.headers['x-forwarded-for'] || '').split(',')[0].trim() || req.socket.remoteAddress || '');
+  const signedAt = nowISO();
+  const upd = await db.prepare(`UPDATE loan_contracts
+    SET status = 'signed', signed_name = ?, signed_cpf = ?, signed_at = ?, signed_ip = ?, signed_user_agent = ?
+    WHERE id = ? AND status = 'pending'`)
+    .run(name, cpf, signedAt, ip || null, String(req.headers['user-agent'] || '').slice(0, 500) || null, contract.id);
+  if (!upd.changes) return sendError(res, 400, 'Este contrato já foi assinado. Não é preciso assinar de novo.');
+  const signed = await db.prepare('SELECT * FROM loan_contracts WHERE id = ?').get(contract.id);
+  const app = contract.application_id
+    ? await db.prepare('SELECT * FROM loan_applications WHERE id = ?').get(contract.application_id)
+    : null;
+  const account = await db.prepare('SELECT * FROM client_accounts WHERE cpf = ?').get(contract.client_cpf);
+  const clientEmail = (account && account.email) || (app && app.email) || null;
+  const clientName = name;
+  await db.prepare('INSERT INTO admin_audit (action, admin_id, target_loan_id, amount, details, created_at) VALUES (?, ?, ?, NULL, ?, ?)')
+    .run('contract_signed', null, contract.loan_id,
+      `Contrato do empréstimo #${contract.loan_id} assinado digitalmente por ${clientName} (CPF ${fmtCPF(cpf)}) em ${fmtDateTimeBR(signedAt)}. Hash SHA-256: ${contract.contract_hash}.`, nowISO());
+  try {
+    await Promise.all([
+      clientEmail ? notificationEmail(clientEmail, 'Contrato assinado — Agora Empréstimos', [
+        `Olá, ${clientName}!`,
+        `Seu contrato de empréstimo nº ${contract.loan_id} foi assinado digitalmente em ${fmtDateTimeBR(signedAt)}.`,
+        `Código de verificação do documento (hash SHA-256): ${contract.contract_hash}`,
+        'Guarde este e-mail como comprovante da assinatura. Acompanhe suas parcelas pelo site.',
+      ]) : Promise.resolve(),
+      notifyAdminByEmail(`Contrato assinado — ${clientName}`, [
+        'Olá!',
+        `${clientName} assinou digitalmente o contrato do empréstimo #${contract.loan_id} em ${fmtDateTimeBR(signedAt)}.`,
+        `Código de verificação do documento (hash SHA-256): ${contract.contract_hash}`,
+      ]),
+      notifyAdminPush('Contrato assinado', `${clientName} assinou o contrato do empréstimo #${contract.loan_id}.`),
+    ]);
+  } catch {}
+  sendJSON(res, 200, { ok: true, contract: contractPublic(signed), message: 'Contrato assinado com sucesso.' });
 });
 
 route('POST', '/api/update-client', async (req, res) => {
@@ -2964,6 +3453,7 @@ async function deleteLoanFully(loanId) {
     // Não apagar por descrição/valor: dois empréstimos do mesmo cliente
     // com o mesmo valor teriam a mesma descrição e o outro seria apagado.
     await tx.prepare('DELETE FROM cash_entries WHERE loan_id = ?').run(loanId);
+    await tx.prepare('DELETE FROM loan_contracts WHERE loan_id = ?').run(loanId);
     await tx.prepare('DELETE FROM loan_applications WHERE loan_id = ?').run(loanId);
     await tx.prepare('DELETE FROM loans WHERE id = ?').run(loanId);
   });
@@ -3094,6 +3584,7 @@ async function deleteClientFully(cpf, adminId) {
       await tx.prepare("DELETE FROM auth_sessions WHERE role = 'client' AND account_id = ?").run(accountId);
       await tx.prepare("DELETE FROM push_subscriptions WHERE role = 'client' AND account_id = ?").run(accountId);
     }
+    await tx.prepare('DELETE FROM loan_contracts WHERE client_cpf = ?').run(d);
     await tx.prepare('DELETE FROM clients WHERE cpf = ?').run(d);
     await tx.prepare('DELETE FROM client_accounts WHERE cpf = ?').run(d);
     await tx.prepare('DELETE FROM credit_checks WHERE cpf = ?').run(d);
@@ -4228,6 +4719,113 @@ route('GET', '/api/admin/credit-check/:id/download', async (req, res, params) =>
   }
 });
 
+// ------------------------------------------- página pública do contrato
+// Link enviado por e-mail ao cliente: mostra o contrato completo e, se
+// ainda pendente, o formulário de assinatura digital (nome + CPF + aceite).
+function contractPageHTML(contract) {
+  const signed = contract && contract.status === 'signed';
+  const title = 'Contrato de empréstimo — Agora Empréstimos';
+  const body = !contract
+    ? `<div class="card"><h1>Contrato não encontrado</h1>
+       <p>Este link de contrato não é válido ou o contrato não existe mais. Confira o link recebido por e-mail ou fale com o Agora Empréstimos.</p></div>`
+    : `<div class="card">
+       <h1>Contrato de empréstimo nº ${contract.loan_id}</h1>
+       <p>${signed
+         ? `<span class="badge ok">Contrato assinado ✓</span> Assinado em ${escapeHtml(fmtDateTimeBR(contract.signed_at))} por ${escapeHtml(contract.signed_name || '')} (CPF ${escapeHtml(fmtCPF(contract.signed_cpf || ''))}).`
+         : '<span class="badge wait">Aguardando assinatura</span> Leia o contrato completo abaixo e assine digitalmente no fim da página.'}</p>
+       <p class="small">Código de verificação do documento (hash SHA-256):<br><code>${escapeHtml(contract.contract_hash)}</code></p>
+       <pre class="contract">${escapeHtml(contract.contract_text)}</pre>
+       ${signed
+         ? `<div class="ok-box"><strong>Assinatura registrada.</strong><br>Assinado em ${escapeHtml(fmtDateTimeBR(contract.signed_at))} por ${escapeHtml(contract.signed_name || '')} (CPF ${escapeHtml(fmtCPF(contract.signed_cpf || ''))}).<br>Código de verificação (hash SHA-256): <code>${escapeHtml(contract.contract_hash)}</code></div>`
+         : `<h2>Assinar digitalmente</h2>
+            <div id="msg"></div>
+            <form id="f-sign">
+              <label>Nome completo</label>
+              <input name="name" required autocomplete="name" placeholder="Seu nome completo">
+              <label>CPF</label>
+              <input name="cpf" required inputmode="numeric" placeholder="000.000.000-00">
+              <label class="check"><input type="checkbox" name="accepted" required> Li e concordo com os termos do contrato</label>
+              <button class="btn" type="submit">Assinar digitalmente</button>
+              <p class="small">A assinatura eletrônica registra nome, CPF, data e hora, endereço IP e navegador, junto do código de verificação do documento (art. 10, § 2º, da MP nº 2.200-2/2001).</p>
+            </form>
+            <script>
+            document.getElementById('f-sign').addEventListener('submit', async function (e) {
+              e.preventDefault();
+              var fd = new FormData(e.target);
+              var msg = document.getElementById('msg');
+              var btn = e.target.querySelector('button[type="submit"]');
+              btn.disabled = true; btn.textContent = 'Assinando…';
+              try {
+                var res = await fetch('/api/contract/${contract.token}/sign', {
+                  method: 'POST', headers: { 'Content-Type': 'application/json' },
+                  body: JSON.stringify({ name: fd.get('name'), cpf: fd.get('cpf'), accepted: !!fd.get('accepted') }),
+                });
+                var data = await res.json().catch(function () { return {}; });
+                if (!res.ok || !data.ok) throw new Error(data.error || 'Não foi possível assinar agora. Tente de novo.');
+                msg.innerHTML = '<div class="ok-box"><strong>Contrato assinado com sucesso!</strong> Recarregando a confirmação…</div>';
+                setTimeout(function () { location.reload(); }, 900);
+              } catch (err) {
+                msg.innerHTML = '<div class="err-box">' + String(err.message || err).replace(/</g, '&lt;') + '</div>';
+                btn.disabled = false; btn.textContent = 'Assinar digitalmente';
+              }
+            });
+            <\/script>`}
+       </div>`;
+  return `<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex, nofollow">
+<title>${title}</title>
+<style>
+:root{--green:#0b7a3e;--green-d:#075c2e;--gold:#f2b705;--bg:#f4f7f5;--text:#14201a;--muted:#5b6b62;--border:#dfe7e1;--red:#c0392b}
+*{box-sizing:border-box}
+body{margin:0;font-family:system-ui,-apple-system,"Segoe UI",Roboto,Arial,sans-serif;background:var(--bg);color:var(--text)}
+header{background:var(--green);color:#fff;padding:16px;text-align:center}
+header .name{font-size:24px;font-weight:800}
+header .sub{letter-spacing:4px;font-size:12px}
+main{max-width:820px;margin:0 auto;padding:16px}
+.card{background:#fff;border:1px solid var(--border);border-radius:12px;padding:20px;margin:12px 0}
+h1{color:var(--green-d);font-size:22px;margin:0 0 10px}
+h2{color:var(--green-d);font-size:18px;margin:20px 0 8px}
+.small{font-size:13px;color:var(--muted)}
+.badge{display:inline-block;border-radius:999px;padding:3px 10px;font-size:12px;font-weight:700}
+.badge.ok{background:#e7f6ec;color:var(--green-d)}
+.badge.wait{background:#fff3cd;color:#7a5b00}
+pre.contract{white-space:pre-wrap;word-break:break-word;font-family:inherit;font-size:15px;line-height:1.65;background:#fbfdfb;border:1px solid var(--border);border-radius:10px;padding:16px}
+code{word-break:break-all;font-size:12px}
+label{display:block;font-size:13px;font-weight:600;margin:12px 0 4px}
+input[type="text"],input:not([type]){width:100%}
+input[name="name"],input[name="cpf"]{width:100%;padding:12px;border:1.5px solid var(--border);border-radius:10px;font-size:16px}
+label.check{display:flex;gap:10px;align-items:flex-start;font-size:15px;font-weight:600;margin:16px 0}
+label.check input{width:20px;height:20px;margin-top:2px;flex:0 0 auto}
+.btn{background:var(--green);color:#fff;border:0;border-radius:10px;padding:13px 20px;font-size:16px;font-weight:700;cursor:pointer;width:100%}
+.btn:hover{background:var(--green-d)}
+.btn[disabled]{opacity:.6;cursor:wait}
+.ok-box{background:#e7f6ec;color:var(--green-d);border:1px solid #bfe6cc;border-radius:10px;padding:14px;margin:14px 0;line-height:1.6}
+.err-box{background:#fdecea;color:var(--red);border:1px solid #f5c6c0;border-radius:10px;padding:12px;margin:12px 0}
+footer{text-align:center;color:var(--muted);font-size:13px;padding:18px}
+</style>
+</head>
+<body>
+<header><div class="name">Agora</div><div class="sub">EMPRÉSTIMOS</div></header>
+<main>${body}</main>
+<footer>Agora Empréstimos — Surubim/PE</footer>
+</body>
+</html>`;
+}
+async function handleContractPage(req, res, token) {
+  const contract = await db.prepare('SELECT * FROM loan_contracts WHERE token = ?').get(token);
+  const html = contractPageHTML(contract || null);
+  res.writeHead(contract ? 200 : 404, {
+    'Content-Type': 'text/html; charset=utf-8',
+    'Content-Length': Buffer.byteLength(html),
+    'Cache-Control': 'no-store',
+  });
+  res.end(html);
+}
+
 // ------------------------------------------------------- arquivos estáticos
 // (só usados no servidor local: na Vercel, os arquivos de public/ são
 // servidos pela CDN e a função só recebe /api/*)
@@ -4251,6 +4849,12 @@ async function handleRequest(req, res) {
       if (!m) return sendError(res, 404, 'Rota não encontrada.');
       // Repassa a query para handlers que leem req.url (ex.: /api/cashflow).
       await m.handler(req, res, m.params);
+      return;
+    }
+    // Página pública de assinatura do contrato (link enviado por e-mail).
+    const contractMatch = /^\/contrato\/([A-Za-z0-9_-]+)\/?$/.exec(pathname);
+    if (contractMatch && req.method === 'GET') {
+      await handleContractPage(req, res, decodeURIComponent(contractMatch[1]));
       return;
     }
     let filePath = pathname === '/' ? '/index.html' : pathname;

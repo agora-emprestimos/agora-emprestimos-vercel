@@ -2683,7 +2683,7 @@ async function renderAdminAccount(body) {
   </div>
   ${pushCardHTML('admin')}
   <div class="card"><h3>Notificações por e-mail</h3>
-    <p class="small">Avisos automáticos por e-mail, enviados pelo Brevo (plano grátis): você recebe aviso de novo pedido, pedido pelo chat, pedido de devolução e pagamento recebido; o cliente recebe confirmação do pedido, aprovação ou contraproposta, recusa e pagamento confirmado. Sem a chave do Brevo salva, nenhum e-mail é enviado.</p>
+    <p class="small">Avisos automáticos por e-mail, enviados pelo Brevo (plano grátis): você recebe aviso de novo pedido, pedido pelo chat, pedido de devolução e pagamento recebido; o cliente recebe por e-mail todas as etapas: confirmação do pedido, aprovação, contraproposta ou recusa/cancelamento, o contrato para assinatura digital, a confirmação da assinatura, cada pagamento confirmado e a quitação. Sem a chave do Brevo salva, nenhum e-mail é enviado.</p>
     <p class="small">Status: ${es.configured ? `<span class="badge synced">Configurada</span> chave ${esc(es.maskedKey || '')}` : '<span class="badge failed">Não configurada</span>'}</p>
     <form id="f-email-settings">
       <label>Chave de API do Brevo ${es.configured ? '(deixe em branco para manter a atual)' : ''}</label>
@@ -2700,6 +2700,13 @@ async function renderAdminAccount(body) {
       </div>
     </form>
     <div id="email-settings-msg"></div>
+    <hr>
+    <h4>Contrato de teste por e-mail</h4>
+    <p class="small">Envia um contrato de exemplo completo (dados fictícios de teste, sem criar empréstimo e sem link de assinatura válido) para o e-mail informado, para conferir como o contrato chega ao cliente.</p>
+    <label>E-mail para receber o contrato de teste</label>
+    <input id="contract-test-email" type="email" value="diegoferreira200123@gmail.com">
+    <div class="row" style="margin-top:10px"><button class="btn ghost" type="button" id="btn-contract-test">Enviar contrato de teste</button></div>
+    <div id="contract-test-msg"></div>
     <hr>
     <h4>Notificar clientes aprovados por e-mail</h4>
     <p class="small">Envia o e-mail de aprovação (valor liberado e quantidade de parcelas) para quem já foi aprovado e ainda não recebeu esse aviso. Cada pedido aprovado recebe uma única vez; quem aprovar depois já recebe automaticamente.</p>
@@ -2743,6 +2750,15 @@ async function renderAdminAccount(body) {
     try {
       const r = await api('/api/admin/email-settings/test', { method: 'POST', body: '{}' });
       if (m) m.innerHTML = `<div class="ok">E-mail de teste enviado para ${esc(r.sentTo || '')}. Confira a caixa de entrada (e o spam).</div>`;
+    } catch (err) { if (m) m.innerHTML = `<div class="err">${esc(err.message)}</div>`; }
+  });
+  const btnContractTest = $('#btn-contract-test');
+  if (btnContractTest) btnContractTest.onclick = (e) => withBusy(e.currentTarget, async () => {
+    const m = $('#contract-test-msg');
+    const email = ($('#contract-test-email') || {}).value || '';
+    try {
+      const r = await api('/api/admin/email-settings/contract-test', { method: 'POST', body: JSON.stringify({ email }) });
+      if (m) m.innerHTML = `<div class="ok">Contrato de teste enviado para ${esc(r.sentTo || '')}. Confira a caixa de entrada (e o spam).</div>`;
     } catch (err) { if (m) m.innerHTML = `<div class="err">${esc(err.message)}</div>`; }
   });
 }

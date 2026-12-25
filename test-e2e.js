@@ -1093,7 +1093,7 @@ function startServer(extraEnv) {
   // Os status de envio e de pagamento são controlados pelo teste para
   // simular o Asaas confirmando cada operação.
   const MOCK_MONEY_PORT = 3460;
-  const moneyState = { transfers: [], payments: [], deletes: [], refunds: [], transferStatus: 'PENDING', paymentStatus: 'PENDING' };
+  const moneyState = { transfers: [], payments: [], deletes: [], refunds: [], transferStatus: 'PENDING', paymentStatus: 'PENDING', paymentStatuses: {}, failTransfers: false };
   let moneyPaySeq = 0;
   const readJsonBody = (req) => new Promise((resolve) => { let b = ''; req.on('data', (c) => { b += c; }); req.on('end', () => { try { resolve(JSON.parse(b || '{}')); } catch { resolve({}); } }); });
   const mockMoney = http.createServer(async (req, res) => {
@@ -1106,8 +1106,9 @@ function startServer(extraEnv) {
     if (req.method === 'GET' && u.pathname === '/payments') return send(200, { data: [] });
     if (req.method === 'POST' && u.pathname === '/transfers') {
       const body = await readJsonBody(req);
+      if (moneyState.failTransfers) return send(400, { errors: [{ code: 'insufficient_balance', description: 'Chave sem permissão de saque via API (simulado)' }] });
       moneyState.transfers.push(body);
-      return send(200, { id: 'tra_money_1', status: 'PENDING' });
+      return send(200, { id: 'tra_money_' + moneyState.transfers.length, status: 'PENDING' });
     }
     if (req.method === 'GET' && u.pathname.startsWith('/transfers/')) {
       return send(200, { id: u.pathname.split('/')[2], status: moneyState.transferStatus });
@@ -1117,11 +1118,18 @@ function startServer(extraEnv) {
       moneyPaySeq++;
       const id = 'pay_money_' + moneyPaySeq;
       moneyState.payments.push({ id, ...body });
+      if (body.billingType === 'BOLETO') {
+        return send(200, { id, status: 'PENDING', dueDate: body.dueDate, bankSlipUrl: 'https://asaas.test/boleto/' + id, invoiceUrl: 'https://asaas.test/fatura/' + id });
+      }
       return send(200, { id, status: 'PENDING' });
     }
     const payQr = u.pathname.match(/^\/payments\/([^/]+)\/pixQrCode$/);
     if (req.method === 'GET' && payQr) {
       return send(200, { payload: '00020126580014BR.GOV.BCB.PIX0136123abc-1234-1234-1234-123456789012520400005303986540527.005802BR5908AGORA EM6007SURUBIM62070503***6304ABCD', encodedImage: PNG_1X1 });
+    }
+    const paySlip = u.pathname.match(/^\/payments\/([^/]+)\/identificationField$/);
+    if (req.method === 'GET' && paySlip) {
+      return send(200, { identificationField: '34191.79001 01043.510047 91020.150004 8 0000000002700', barCode: '34198790000000027001094351004791020150004000' });
     }
     const payRefund = u.pathname.match(/^\/payments\/([^/]+)\/refund$/);
     if (req.method === 'POST' && payRefund) {
@@ -1131,7 +1139,7 @@ function startServer(extraEnv) {
     }
     const payOne = u.pathname.match(/^\/payments\/([^/]+)$/);
     if (req.method === 'GET' && payOne) {
-      return send(200, { id: payOne[1], status: moneyState.paymentStatus });
+      return send(200, { id: payOne[1], status: moneyState.paymentStatuses[payOne[1]] || moneyState.paymentStatus });
     }
     if (req.method === 'DELETE' && payOne) {
       moneyState.deletes.push(payOne[1]);
@@ -1374,14 +1382,14 @@ function startServer(extraEnv) {
   // Brevo simulado: guarda cada e-mail "enviado" e pode ser colocado em
   // modo de falha para provar que o fluxo principal não quebra.
   const MOCK_BREVO_PORT = 3462;
-  const brevoState = { emails: [], fail: false };
+  const brevoState = { emails: [], fail: false, failRecipients: [] };
   const mockBrevo = http.createServer(async (req, res) => {
     const u = new URL(req.url, 'http://127.0.0.1');
     const send = (status, obj) => { res.writeHead(status, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(obj)); };
     if (req.method === 'POST' && u.pathname === '/smtp/email') {
       const body = await readJsonBody(req);
       brevoState.emails.push({ apiKey: req.headers['api-key'], ...body });
-      if (brevoState.fail) return send(500, { code: 'internal_error', message: 'falha simulada' });
+      if (brevoState.fail || (body.to || []).some((t) => brevoState.failRecipients.includes(t.email))) return send(500, { code: 'internal_error', message: 'falha simulada' });
       return send(201, { messageId: 'mock-brevo-' + brevoState.emails.length });
     }
     return send(404, { code: 'not_found' });
@@ -1807,6 +1815,163 @@ function startServer(extraEnv) {
   check('frontend cliente: solicitação 1 a 30 sem simulação de parcela/total', html2.includes('Nº de parcelas diárias (1 a 30)') && html2.includes('sob análise de crédito') && !html2.includes('Simulação:') && !html2.includes('Prévia:'), null);
   check('frontend cliente: contraproposta só valor liberado e nº de parcelas', html2.includes('Valor liberado, sob análise de crédito') && html2.includes('Valor liberado: ${BRL(approved)} em ${n} parcela(s)'), null);
   check('frontend administrador mantém juros/parcela/total', html2.includes('juros de 7%') && html2.includes('approvedInstallmentAmount'), null);
+
+
+  console.log('== 27. documentos obrigatórios + Asaas Pix/boleto + aprovados por e-mail ==');
+  // --- Documentos: não avança/envia sem os 3 (novo ou salvo no perfil).
+  const docCpf = makeCpf('135792468');
+  r = await api('/api/client-register', { method: 'POST', body: JSON.stringify({ name: 'Doc Teste', cpf: docCpf, email: 'doc@teste.com', phone: '81994000008', password: 'Teste1234', birthDate: '1991-02-03' }) });
+  check('cliente Doc Teste criado', r.status === 200 && r.data.token, r.data);
+  const docToken = r.data.token;
+  const docFile = (name) => ({ dataBase64: PNG_1X1, mimeType: 'image/png', fileName: name });
+  const docPayload = (extra) => ({
+    fullName: 'Doc Teste', cpf: docCpf, email: 'doc@teste.com', phone: '81994000008',
+    addressCep: '55700000', addressStreet: 'Rua E', addressNumber: '50', addressNeighborhood: 'Centro',
+    addressCity: 'Surubim', addressState: 'PE', pixKey: 'doc@teste.com', amount: 100, installments: 5,
+    idDocument: docFile('rg.png'), proof: docFile('comp.png'), selfie: docFile('selfie.png'),
+    ...(extra || {}),
+  });
+  const appsCountBeforeDocs = (await api('/api/applications', { method: 'GET' }, adminToken)).data.applications.length;
+  for (const [field, label] of [['idDocument', 'documento de identificação'], ['proof', 'comprovante de endereço'], ['selfie', 'selfie']]) {
+    const payload = docPayload(); delete payload[field];
+    r = await api('/api/submit-application', { method: 'POST', body: JSON.stringify(payload) }, docToken);
+    check(`solicitação sem ${label} é recusada indicando o documento`, r.status === 400 && /Falta anexar/.test(r.data.error || ''), r.data);
+  }
+  r = await api('/api/support/order', { method: 'POST', body: JSON.stringify({ amount: 100, installments: 5 }) }, docToken);
+  check('pedido pelo chat sem documentos salvos é recusado', r.status === 400 && /comprovante de endereço/.test(r.data.error || '') && /selfie/.test(r.data.error || ''), r.data);
+  const appsCountAfterDocs = (await api('/api/applications', { method: 'GET' }, adminToken)).data.applications.length;
+  check('nenhum pedido incompleto foi criado', appsCountAfterDocs === appsCountBeforeDocs, { antes: appsCountBeforeDocs, depois: appsCountAfterDocs });
+  r = await api('/api/submit-application', { method: 'POST', body: JSON.stringify(docPayload({ proof: { dataBase64: Buffer.from('texto').toString('base64'), mimeType: 'text/plain', fileName: 'comp.txt' } })) }, docToken);
+  check('comprovante em formato não aceito é recusado com orientação', r.status === 400 && /formato não aceito/.test(r.data.error || ''), r.data);
+  r = await api('/api/submit-application', { method: 'POST', body: JSON.stringify(docPayload({ selfie: { dataBase64: PNG_1X1, mimeType: 'application/pdf', fileName: 'selfie.pdf' } })) }, docToken);
+  check('selfie em PDF é recusada (só foto)', r.status === 400 && /formato não aceito/.test(r.data.error || ''), r.data);
+  r = await api('/api/submit-application', { method: 'POST', body: JSON.stringify(docPayload({ proof: { dataBase64: Buffer.alloc(3 * 1024 * 1024 + 1).toString('base64'), mimeType: 'image/png', fileName: 'comp-grande.png' } })) }, docToken);
+  check('documento maior que 3 MB é recusado com orientação', r.status === 400 && /muito grande \(máx\. 3 MB\)/.test(r.data.error || ''), r.data);
+  r = await api('/api/update-client-profile', { method: 'POST', body: JSON.stringify({
+    addressCep: '55700000', addressStreet: 'Rua E', addressNumber: '50', addressNeighborhood: 'Centro', addressCity: 'Surubim', addressState: 'PE',
+    pixKey: 'doc@teste.com', proof: docFile('comp.png'), idDocument: docFile('rg.png'), selfie: docFile('selfie.png'),
+  }) }, docToken);
+  check('perfil do Doc Teste com os 3 documentos salvos', r.status === 200 && r.data.profile.hasProof && r.data.profile.hasIdDocument && r.data.profile.hasSelfie, r.data);
+  {
+    const payload = docPayload(); delete payload.idDocument; delete payload.proof; delete payload.selfie;
+    r = await api('/api/submit-application', { method: 'POST', body: JSON.stringify(payload) }, docToken);
+    check('solicitação reaproveitando documentos salvos ok', r.status === 200 && r.data.ok, r.data);
+  }
+  r = await api('/api/support/order', { method: 'POST', body: JSON.stringify({ amount: 50, installments: 5 }) }, docToken);
+  check('pedido pelo chat com documentos salvos ok', r.status === 200 && r.data.ok, r.data);
+  check('frontend trava documentos com destaque e mensagem do que falta', html2.includes('validateDocFile') && html2.includes('markDocMissing') && html2.includes('firstMissingDoc') && html2.includes('Falta anexar:') && html2.includes('.doc-card.missing'), null);
+
+  // --- Asaas: Pix e boleto da mesma parcela, sem duplicar.
+  moneyState.paymentStatus = 'PENDING';
+  r = await legacyApplication(100, 5);
+  const appBoletoId = r.data.id;
+  r = await api('/api/review-application', { method: 'POST', body: JSON.stringify({ id: appBoletoId, approve: true, approvedAmount: 100, approvedInstallments: 5 }) }, adminToken);
+  check('empréstimo para Pix/boleto aprovado', r.status === 200 && r.data.loanId, r.data);
+  const loanBoletoId = r.data.loanId;
+  const paymentsBeforeCharges = moneyState.payments.length;
+  r = await api('/api/generate-charge', { method: 'POST', body: JSON.stringify({ loanId: loanBoletoId, installment: 1, method: 'pix' }) }, legacyToken);
+  check('cobrança Pix gerada no Asaas', r.status === 200 && r.data.provider === 'asaas' && !!r.data.code, r.data);
+  const pixChargeId = r.data.providerPaymentId;
+  r = await api('/api/generate-charge', { method: 'POST', body: JSON.stringify({ loanId: loanBoletoId, installment: 1, method: 'pix' }) }, legacyToken);
+  check('cobrança Pix pendente reaproveitada sem duplicar', r.status === 200 && r.data.providerPaymentId === pixChargeId && r.data.reused === true && moneyState.payments.length === paymentsBeforeCharges + 1, r.data);
+  r = await api('/api/generate-charge', { method: 'POST', body: JSON.stringify({ loanId: loanBoletoId, installment: 1, method: 'boleto' }) }, legacyToken);
+  check('cobrança boleto gerada no Asaas com linha digitável e link', r.status === 200 && r.data.provider === 'asaas' && !!r.data.identificationField && !!r.data.bankSlipUrl, r.data);
+  const boletoChargeId = r.data.providerPaymentId;
+  check('boleto criado no Asaas como BOLETO', moneyState.payments.some((p) => p.id === boletoChargeId && p.billingType === 'BOLETO' && p.value === 27), moneyState.payments.slice(-2));
+  r = await api('/api/generate-charge', { method: 'POST', body: JSON.stringify({ loanId: loanBoletoId, installment: 1, method: 'boleto' }) }, legacyToken);
+  check('cobrança boleto pendente reaproveitada sem duplicar', r.status === 200 && r.data.providerPaymentId === boletoChargeId && r.data.reused === true && moneyState.payments.length === paymentsBeforeCharges + 2, r.data);
+  // Baixa via boleto na sincronização (Pix continua pendente).
+  moneyState.paymentStatuses[boletoChargeId] = 'RECEIVED';
+  moneyState.paymentStatuses[pixChargeId] = 'PENDING';
+  r = await api('/api/sync-asaas-payments', { method: 'POST', body: '{}' }, adminToken);
+  check('sincronização baixa parcela paga via boleto', r.status === 200 && r.data.done >= 1, r.data);
+  r = await api(`/api/loan/${loanBoletoId}`, { method: 'GET' }, adminToken);
+  check('parcela 1 registrada como paga via Boleto', (r.data.payments || []).some((p) => p.installment === 1 && p.method === 'Boleto' && p.amount === 27), r.data.payments);
+  check('cliente avisado do pagamento via boleto', /via Boleto/.test(emailsTo('antigo@teste.com').slice(-1)[0].textContent), emailsTo('antigo@teste.com').slice(-1)[0].textContent);
+  // Baixa via Pix em outra parcela.
+  r = await api('/api/generate-charge', { method: 'POST', body: JSON.stringify({ loanId: loanBoletoId, installment: 2, method: 'pix' }) }, legacyToken);
+  const pix2ChargeId = r.data.providerPaymentId;
+  moneyState.paymentStatuses[pix2ChargeId] = 'CONFIRMED';
+  r = await api('/api/sync-asaas-payments', { method: 'POST', body: '{}' }, adminToken);
+  r = await api(`/api/loan/${loanBoletoId}`, { method: 'GET' }, adminToken);
+  check('parcela 2 registrada como paga via Pix', (r.data.payments || []).some((p) => p.installment === 2 && p.method === 'Pix' && p.amount === 27), r.data.payments);
+  // Parcela vencida: vencimento da cobrança ajustado para hoje.
+  r = await api('/api/clients', { method: 'GET' }, adminToken);
+  const legacyClient = (r.data.clients || []).find((c) => c.cpf === legacyCpf);
+  r = await api('/api/create-loan', { method: 'POST', body: JSON.stringify({ clientId: legacyClient.id, dailyAmount: 20, installments: 5, startDate: '2026-01-01' }) }, adminToken);
+  const overdueLoanId = r.data.loanId;
+  r = await api('/api/generate-charge', { method: 'POST', body: JSON.stringify({ loanId: overdueLoanId, installment: 1, method: 'boleto', today: '2026-01-10' }) }, adminToken);
+  check('boleto de parcela vencida ajusta vencimento para hoje', r.status === 200 && r.data.dueDate === '2026-01-10' && r.data.originalDueDate === '2026-01-01' && r.data.dueDateAdjusted === true, r.data);
+  // Cancelamento cancela Pix e boleto pendentes.
+  r = await legacyApplication(50, 5);
+  const appCancelId = r.data.id;
+  r = await api('/api/review-application', { method: 'POST', body: JSON.stringify({ id: appCancelId, approve: true, approvedAmount: 50, approvedInstallments: 5 }) }, adminToken);
+  const loanCancelId = r.data.loanId;
+  const cancelPix = (await api('/api/generate-charge', { method: 'POST', body: JSON.stringify({ loanId: loanCancelId, installment: 1, method: 'pix' }) }, legacyToken)).data;
+  const cancelBoleto = (await api('/api/generate-charge', { method: 'POST', body: JSON.stringify({ loanId: loanCancelId, installment: 1, method: 'boleto' }) }, legacyToken)).data;
+  r = await api('/api/cancel-loan', { method: 'POST', body: JSON.stringify({ loanId: loanCancelId }) }, adminToken);
+  check('cancelamento cancela cobranças Pix e boleto no Asaas', r.status === 200 && moneyState.deletes.includes(cancelPix.providerPaymentId) && moneyState.deletes.includes(cancelBoleto.providerPaymentId), moneyState.deletes);
+  r = await api('/api/asaas-charges', { method: 'GET' }, adminToken);
+  check('cobranças canceladas marcadas DELETED (Pix e boleto)', (r.data.charges || []).filter((c) => c.loan_id === loanCancelId).every((c) => c.provider_status === 'DELETED'), (r.data.charges || []).filter((c) => c.loan_id === loanCancelId));
+  check('frontend cliente escolhe Pix ou boleto e copia linha digitável', html2.includes('Pagar por boleto') && html2.includes('Copiar linha digitável') && html2.includes('Abrir boleto') && html2.includes('Gerar boleto'), null);
+
+  // --- Reenvio do desembolso após falha, sem duplicar sucesso.
+  moneyState.failTransfers = true;
+  r = await legacyApplication(80, 5);
+  const appRetryId = r.data.id;
+  r = await api('/api/review-application', { method: 'POST', body: JSON.stringify({ id: appRetryId, approve: true, approvedAmount: 80, approvedInstallments: 5 }) }, adminToken);
+  check('aprovação com envio falho registra erro sem travar', r.status === 200 && r.data.loanId && r.data.disbursement && r.data.disbursement.ok === false, r.data);
+  const loanRetryId = r.data.loanId;
+  r = await api('/api/asaas-transfers', { method: 'GET' }, adminToken);
+  check('envio falho visível ao administrador com o erro', (r.data.transfers || []).some((t) => t.loan_id === loanRetryId && t.status === 'failed' && /permissão de saque/.test(t.error_message || '')), (r.data.transfers || []).filter((t) => t.loan_id === loanRetryId));
+  moneyState.failTransfers = false;
+  const transfersBeforeRetry = moneyState.transfers.length;
+  r = await api('/api/send-transfer', { method: 'POST', body: JSON.stringify({ loanId: loanRetryId }) }, adminToken);
+  check('tentar enviar novamente após falha funciona', r.status === 200 && r.data.ok === true && moneyState.transfers.length === transfersBeforeRetry + 1, r.data);
+  r = await api('/api/send-transfer', { method: 'POST', body: JSON.stringify({ loanId: loanRetryId }) }, adminToken);
+  check('reenvio em processamento é recusado sem duplicar', r.status === 400 && moneyState.transfers.length === transfersBeforeRetry + 1, r.data);
+  moneyState.transferStatus = 'DONE';
+  await api('/api/sync-asaas-transfers', { method: 'POST', body: '{}' }, adminToken);
+  r = await api('/api/send-transfer', { method: 'POST', body: JSON.stringify({ loanId: loanRetryId }) }, adminToken);
+  check('reenvio após sucesso é recusado sem duplicar', r.status === 400 && moneyState.transfers.length === transfersBeforeRetry + 1, r.data);
+  check('frontend tem Tentar enviar novamente e aviso de Sandbox', html2.includes('Tentar enviar novamente') && html2.includes('Testes (Sandbox)') && html2.includes('não movimentam dinheiro real'), null);
+
+  // --- Notificar clientes já aprovados por e-mail (retroativo).
+  {
+    const dbTest = createLibsqlClient({ url: DB_URL });
+    const approvedRows = (await dbTest.execute("SELECT id FROM loan_applications WHERE status = 'approved' ORDER BY id ASC")).rows;
+    check('há pedidos aprovados para a notificação retroativa', approvedRows.length >= 3, approvedRows.length);
+    await dbTest.execute("UPDATE loan_applications SET approval_email_sent_at = '2026-01-01T00:00:00.000Z' WHERE status = 'approved'");
+    const okId = Number(approvedRows[0].id);
+    const invalidId = Number(approvedRows[1].id);
+    const failId = Number(approvedRows[2].id);
+    await dbTest.execute({ sql: "UPDATE loan_applications SET approval_email_sent_at = NULL, email = 'aprovado-ok@teste.com' WHERE id = ?", args: [okId] });
+    await dbTest.execute({ sql: "UPDATE loan_applications SET approval_email_sent_at = NULL, email = 'invalido' WHERE id = ?", args: [invalidId] });
+    await dbTest.execute({ sql: "UPDATE loan_applications SET approval_email_sent_at = NULL, email = 'aprovado-falha@teste.com' WHERE id = ?", args: [failId] });
+    r = await api('/api/admin/approved-email-notifications', { method: 'GET' }, adminToken);
+    check('prévia da notificação aos aprovados conta elegíveis/inválidos/já avisados', r.status === 200 && r.data.preview.brevoConfigured === true && r.data.preview.eligible === 2 && r.data.preview.invalidEmail === 1 && r.data.preview.alreadyNotified === r.data.preview.totalApproved - 3, r.data.preview);
+    brevoState.failRecipients = ['aprovado-falha@teste.com'];
+    const emailsBeforeApproved = brevoState.emails.length;
+    r = await api('/api/admin/approved-email-notifications/send', { method: 'POST', body: '{}' }, adminToken);
+    check('envio retroativo: 1 enviado, 1 falha parcial, 1 sem e-mail válido', r.status === 200 && r.data.report.sent === 1 && r.data.report.failed === 1 && r.data.report.invalidEmail === 1, r.data.report);
+    check('e-mail retroativo só valor liberado e parcelas, com link do site', emailsTo('aprovado-ok@teste.com').length === 1 && /valor liberado de/.test(emailsTo('aprovado-ok@teste.com')[0].textContent) && /agora-emprestimos-vercel\.vercel\.app/.test(emailsTo('aprovado-ok@teste.com')[0].textContent) && !/juros|7%/.test(emailsTo('aprovado-ok@teste.com')[0].textContent), emailsTo('aprovado-ok@teste.com')[0] && emailsTo('aprovado-ok@teste.com')[0].textContent);
+    brevoState.failRecipients = [];
+    r = await api('/api/admin/approved-email-notifications/send', { method: 'POST', body: '{}' }, adminToken);
+    check('segundo envio alcança quem falhou, sem duplicar quem já recebeu', r.status === 200 && r.data.report.sent === 1 && emailsTo('aprovado-ok@teste.com').length === 1 && emailsTo('aprovado-falha@teste.com').length === 2, r.data.report);
+    const emailsAfterApproved = brevoState.emails.length;
+    r = await api('/api/admin/approved-email-notifications/send', { method: 'POST', body: '{}' }, adminToken);
+    check('terceiro clique não envia nada de novo', r.status === 200 && r.data.report.sent === 0 && brevoState.emails.length === emailsAfterApproved, r.data.report);
+    check('envio retroativo não mandou e-mail para endereço inválido', emailsTo('invalido').length === 0 && emailsAfterApproved > emailsBeforeApproved, null);
+    // Sem Brevo configurado: mensagem clara e nada é enviado.
+    await dbTest.execute('UPDATE app_settings SET brevo_api_key = NULL WHERE id = 1');
+    r = await api('/api/admin/approved-email-notifications', { method: 'GET' }, adminToken);
+    check('prévia sem Brevo mostra não configurado', r.status === 200 && r.data.preview.brevoConfigured === false, r.data.preview);
+    r = await api('/api/admin/approved-email-notifications/send', { method: 'POST', body: '{}' }, adminToken);
+    check('envio retroativo sem Brevo é recusado sem enviar', r.status === 400 && /Brevo/.test(r.data.error || '') && brevoState.emails.length === emailsAfterApproved, r.data);
+    r = await api('/api/admin/email-settings', { method: 'POST', body: JSON.stringify({ brevoApiKey: 'mock-brevo-key-teste-1234', senderEmail: 'agoraemprestimos@yahoo.com', adminEmail: 'agoraemprestimos@yahoo.com', adminPassword: 'Admin123' }) }, adminToken);
+    check('configuração do Brevo restaurada após o teste', r.status === 200 && r.data.settings.configured === true, r.data);
+  }
+  check('frontend tem notificar aprovados com prévia e relatório', html2.includes('Notificar clientes aprovados por e-mail') && html2.includes('/api/admin/approved-email-notifications') && html2.includes('já tinham sido notificados'), null);
 
   await new Promise((resolve) => mockPush.close(resolve));
   console.log(`\n== RESULTADO: ${pass} PASS, ${fail} FAIL ==`);

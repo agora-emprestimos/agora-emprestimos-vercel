@@ -307,6 +307,13 @@ async function viewDocument(path, containerId, title) {
 function openModal(html, full) { $('#modal-box').innerHTML = html; $('#modal-box').classList.toggle('full', !!full); $('#modal').classList.add('open'); }
 function closeModal() { $('#modal').classList.remove('open'); }
 $('#modal').addEventListener('click', (e) => { if (e.target.id === 'modal') closeModal(); });
+// Esc fecha o modal aberto: primeiro o modal de recusa (voltando ao
+// assistente de análise, sem recusar nada), senão o modal principal.
+document.addEventListener('keydown', (e) => {
+  if (e.key !== 'Escape') return;
+  if (document.querySelector('#reject-modal')) closeRejectApplicationModal();
+  else closeModal();
+});
 $('#btn-logout').addEventListener('click', async () => {
   try { await api('/api/logout', { method: 'POST', body: '{}' }); } catch {}
   saveToken(''); state.role = ''; render();
@@ -1764,6 +1771,10 @@ async function openApplicationDetail(id) {
   ${a.status === 'rejected' && a.acceptance_choice === 'declined' ? `<p><strong>O cliente recusou a contraproposta</strong>${a.acceptance_responded_at ? ' em ' + new Date(a.acceptance_responded_at).toLocaleString('pt-BR') : ''} — o pedido foi cancelado e nenhum empréstimo foi criado.</p>` : ''}
   ${a.status === 'rejected' && a.acceptance_choice !== 'declined' && (a.rejectionReason || a.rejection_reason) ? `<p><strong>Motivo da recusa:</strong> ${esc(a.rejectionReason || a.rejection_reason)}</p>` : ''}
   ${stepsNav}
+  ${pending ? `<div class="row" style="margin:10px 0;justify-content:space-between">
+    <span class="small">Não vai aprovar? Você pode recusar em qualquer etapa da análise — o motivo é pedido na tela seguinte.</span>
+    <button class="btn danger" data-btn-refuse>Recusar pedido</button>
+  </div>` : ''}
   <section class="review-section" data-review-section="1">
     <h3>${pending ? 'Etapa 1 de 4 — ' : ''}Conferir dados e documentos</h3>
     <p class="small">CPF ${esc(fmtCPF(a.cpf))} · Tel ${esc(a.phone)} · ${esc(a.email)}</p>
@@ -1797,7 +1808,7 @@ async function openApplicationDetail(id) {
     <div class="review-box" id="review-summary"></div>
     <div class="row" style="margin-top:12px">
       <button class="btn" id="btn-approve">Aprovar com este valor</button>
-      <button class="btn danger" id="btn-refuse">Recusar pedido</button>
+      <button class="btn danger" data-btn-refuse>Recusar pedido</button>
       <button class="btn ghost" onclick="document.querySelector('#modal').classList.remove('open')">Fechar</button>
     </div>
   </section>
@@ -1884,14 +1895,31 @@ async function openApplicationDetail(id) {
       renderAdmin($('#app'));
     } catch (err) { $('#review-msg').innerHTML = `<div class="err">${esc(err.message)}</div>`; }
   });
-  $('#btn-refuse').onclick = () => openRejectApplicationModal(a);
+  // "Recusar pedido" aparece em todas as etapas (botão fixo acima das
+  // seções e também na etapa 4); todos abrem o mesmo modal de motivo.
+  $$('[data-btn-refuse]').forEach((b) => b.onclick = () => openRejectApplicationModal(a));
+}
+
+// Fecha o modal de recusa sem recusar nada: só remove a camada de cima
+// e volta ao assistente de análise exatamente como estava (mesma etapa,
+// mesmo preenchimento). Nenhuma chamada à API é feita aqui.
+function closeRejectApplicationModal() {
+  const overlay = document.querySelector('#reject-modal');
+  if (overlay) overlay.remove();
 }
 
 // Modal de recusa do pedido: o motivo é obrigatório (pré-definido e/ou
 // texto livre) e é enviado ao cliente por e-mail e no chat de
-// Atendimento, além de ficar gravado no pedido.
+// Atendimento, além de ficar gravado no pedido. Abre como camada sobre
+// o assistente de análise (sem destruí-lo), para "Voltar"/Esc fecharem
+// de verdade e retornarem à análise sem recusar o pedido.
 function openRejectApplicationModal(a) {
-  openModal(`
+  closeRejectApplicationModal();
+  const overlay = document.createElement('div');
+  overlay.className = 'modal open';
+  overlay.id = 'reject-modal';
+  overlay.style.zIndex = '60';
+  overlay.innerHTML = `<div class="box">
   <h2>Recusar o pedido #${a.id} — ${esc(a.full_name)}</h2>
   <p>Pedido de <strong>${BRL(a.amount)}</strong> em ${a.installments}x. Informe o <strong>motivo da recusa</strong>: ele será enviado ao cliente por <strong>e-mail</strong> e no <strong>chat de Atendimento</strong>, e ficará visível no pedido recusado.</p>
   <label>Motivo da recusa (obrigatório)</label>
@@ -1905,8 +1933,11 @@ function openRejectApplicationModal(a) {
   <div class="row" style="margin-top:12px">
     <button class="btn danger" id="btn-confirm-reject">Recusar e avisar o cliente</button>
     <button class="btn ghost" id="btn-back-reject">Voltar</button>
-  </div>`);
-  $('#btn-back-reject').onclick = () => openApplicationDetail(a.id);
+  </div>
+  </div>`;
+  document.body.appendChild(overlay);
+  overlay.addEventListener('click', (e) => { if (e.target === overlay) closeRejectApplicationModal(); });
+  $('#btn-back-reject').onclick = () => closeRejectApplicationModal();
   $('#btn-confirm-reject').onclick = (e) => withBusy(e.currentTarget, async () => {
     const rejectionReason = $('#rejection-reason').value;
     const rejectionDetail = $('#rejection-detail').value.trim();
@@ -1920,6 +1951,7 @@ function openRejectApplicationModal(a) {
     }
     try {
       await api('/api/review-application', { method: 'POST', body: JSON.stringify({ id: a.id, approve: false, rejectionReason, rejectionDetail }) });
+      closeRejectApplicationModal();
       closeModal();
       showOk('Pedido recusado. O motivo foi enviado ao cliente por e-mail e no chat de Atendimento.');
       renderAdmin($('#app'));

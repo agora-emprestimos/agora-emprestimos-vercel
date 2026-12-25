@@ -1035,6 +1035,20 @@ function renderClientRequest(body) {
   });
 }
 
+// Cobrança agrupada (parcela abaixo do mínimo do Asaas: boleto
+// R$ 10,00, Pix R$ 5,00) cobre várias parcelas numa cobrança só.
+function chargeGroupText(r) {
+  const list = r.installments || [r.installment];
+  if (!r.grouped && list.length <= 1) return '';
+  return `Esta cobrança reúne as parcelas ${list[0]} a ${list[list.length - 1]} (total ${BRL(r.amount)}), porque cada parcela sozinha fica abaixo do valor mínimo do Asaas. Pagando, todas essas parcelas são baixadas.`;
+}
+function chargeTitle(r, method, inst) {
+  const list = r.installments || [inst];
+  const nome = method === 'boleto' ? 'Boleto' : 'Pix';
+  return list.length > 1
+    ? `${nome} das parcelas ${list[0]} a ${list[list.length - 1]} — ${BRL(r.amount)}`
+    : `${nome} da parcela ${inst} — ${BRL(r.amount)}`;
+}
 function chargeDueText(r) {
   const due = String(r.dueDate || '').split('-').reverse().join('/');
   const original = String(r.originalDueDate || r.dueDate || '').split('-').reverse().join('/');
@@ -1047,8 +1061,9 @@ async function openChargeModal(loanId, inst, method) {
   if (method === 'boleto') {
     const line = r.identificationField || r.barcode || '';
     const link = r.bankSlipUrl || r.invoiceUrl || '';
-    openModal(`<h3>Boleto da parcela ${inst} — ${BRL(r.amount)}</h3>
+    openModal(`<h3>${chargeTitle(r, 'boleto', inst)}</h3>
       <p class="small">${chargeDueText(r)} · Cobrança do Asaas${r.asaasEnvironment ? ' (' + (r.asaasEnvironment === 'production' ? 'Produção' : 'Testes/Sandbox') + ')' : ''}</p>
+      ${chargeGroupText(r) ? `<p class="small">${chargeGroupText(r)}</p>` : ''}
       ${line ? `<p>Linha digitável:</p><code class="pix">${esc(line)}</code>` : ''}
       <div class="row" style="margin-top:10px">
         ${line ? `<button class="btn" onclick="navigator.clipboard.writeText(${JSON.stringify(line)});this.textContent='Copiado!'">Copiar linha digitável</button>` : ''}
@@ -1058,8 +1073,10 @@ async function openChargeModal(loanId, inst, method) {
       <p class="small">Depois do pagamento, a baixa acontece pela sincronização do Asaas ou pelo registro do administrador.</p>`);
     return r;
   }
-  openModal(`<h3>Pix da parcela ${inst} — ${BRL(r.amount)}</h3>
+  openModal(`<h3>${chargeTitle(r, 'pix', inst)}</h3>
     <p class="small">${chargeDueText(r)} · ${r.provider === 'asaas' ? 'Cobrança real do Asaas' + (r.asaasEnvironment ? ' (' + (r.asaasEnvironment === 'production' ? 'Produção' : 'Testes/Sandbox') + ')' : '') : 'Código gerado pelo app'}</p>
+    ${chargeGroupText(r) ? `<p class="small">${chargeGroupText(r)}</p>` : ''}
+    ${r.warning ? `<p class="small">${esc(r.warning)}</p>` : ''}
     ${r.pixQrImage ? `<p><img src="data:image/png;base64,${r.pixQrImage}" alt="QR Code Pix" style="max-width:220px"></p>` : ''}
     <p>Pix copia e cola:</p><code class="pix">${esc(r.code || '')}</code>
     <div class="row" style="margin-top:10px"><button class="btn" onclick="navigator.clipboard.writeText(${JSON.stringify(r.code || '')});this.textContent='Copiado!'">Copiar código</button><button class="btn ghost" onclick="document.querySelector('#modal').classList.remove('open')">Fechar</button></div>
@@ -2056,9 +2073,9 @@ async function openLoanDetail(id) {
       if ((method || 'pix') === 'boleto') {
         const line = c.identificationField || c.barcode || '';
         const link = c.bankSlipUrl || c.invoiceUrl || '';
-        $('#loan-msg').innerHTML = `<p class="ok">Boleto gerado no Asaas${c.asaasEnvironment ? ' (' + (c.asaasEnvironment === 'production' ? 'Produção' : 'Testes/Sandbox') + ')' : ''}. ${chargeDueText(c)}.</p>${line ? `<code class="pix">${esc(line)}</code>` : ''}<div class="row" style="margin-top:8px">${line ? `<button class="btn sm" onclick="navigator.clipboard.writeText(${JSON.stringify(line)});this.textContent='Copiado!'">Copiar linha digitável</button>` : ''}${link ? `<a class="btn ghost sm" href="${esc(link)}" target="_blank" rel="noopener">Abrir boleto</a>` : ''}</div>`;
+        $('#loan-msg').innerHTML = `<p class="ok">${chargeTitle(c, 'boleto', inst)} gerado no Asaas${c.asaasEnvironment ? ' (' + (c.asaasEnvironment === 'production' ? 'Produção' : 'Testes/Sandbox') + ')' : ''}. ${chargeDueText(c)}.</p>${chargeGroupText(c) ? `<p class="small">${chargeGroupText(c)}</p>` : ''}${line ? `<code class="pix">${esc(line)}</code>` : ''}<div class="row" style="margin-top:8px">${line ? `<button class="btn sm" onclick="navigator.clipboard.writeText(${JSON.stringify(line)});this.textContent='Copiado!'">Copiar linha digitável</button>` : ''}${link ? `<a class="btn ghost sm" href="${esc(link)}" target="_blank" rel="noopener">Abrir boleto</a>` : ''}</div>`;
       } else {
-        $('#loan-msg').innerHTML = `<p class="ok">Pix gerado (${c.provider === 'asaas' ? 'Asaas' : 'app'}). ${chargeDueText(c)}.</p><code class="pix">${esc(c.code || '')}</code><div class="row" style="margin-top:8px"><button class="btn sm" onclick="navigator.clipboard.writeText(${JSON.stringify(c.code || '')});this.textContent='Copiado!'">Copiar código</button></div>`;
+        $('#loan-msg').innerHTML = `<p class="ok">${chargeTitle(c, 'pix', inst)} gerado (${c.provider === 'asaas' ? 'Asaas' : 'app'}). ${chargeDueText(c)}.</p>${chargeGroupText(c) ? `<p class="small">${chargeGroupText(c)}</p>` : ''}${c.warning ? `<p class="err">${esc(c.warning)}</p>` : ''}<code class="pix">${esc(c.code || '')}</code><div class="row" style="margin-top:8px"><button class="btn sm" onclick="navigator.clipboard.writeText(${JSON.stringify(c.code || '')});this.textContent='Copiado!'">Copiar código</button></div>`;
       }
     } catch (err) { $('#loan-msg').innerHTML = `<div class="err">${esc(err.message)}</div>`; }
   });
@@ -2669,7 +2686,7 @@ async function renderAdminAsaas(body) {
   </div>
   <div class="card"><h3>Cobranças Pix e boleto (parcelas)</h3>
     <div class="row" style="margin-bottom:8px"><button class="btn sm" id="btn-sync-pay">Sincronizar recebimentos</button></div>
-    ${charges.charges.length === 0 ? '<p class="small">Nenhuma cobrança Pix ou boleto do Asaas ainda.</p>' : charges.charges.slice(0, 20).map((c) => `<p class="small">${esc(c.clientName)} — parcela ${c.installment} · ${c.method === 'boleto' ? 'Boleto' : 'Pix'} · ${BRL(c.amount)} · venc. ${String(c.due_date || '').split('-').reverse().join('/')} · ${esc(c.provider_status || '')}${c.method === 'boleto' && (c.bank_slip_url || c.invoice_url) ? ` · <a href="${esc(c.bank_slip_url || c.invoice_url)}" target="_blank" rel="noopener">abrir boleto</a>` : ''}</p>`).join('')}
+    ${charges.charges.length === 0 ? '<p class="small">Nenhuma cobrança Pix ou boleto do Asaas ainda.</p>' : charges.charges.slice(0, 20).map((c) => `<p class="small">${esc(c.clientName)} — ${(c.installments || []).length > 1 ? `parcelas ${c.installments[0]} a ${c.installments[c.installments.length - 1]}` : `parcela ${c.installment}`} · ${c.method === 'boleto' ? 'Boleto' : 'Pix'} · ${BRL(c.amount)} · venc. ${String(c.due_date || '').split('-').reverse().join('/')} · ${esc(c.provider_status || '')}${c.method === 'boleto' && (c.bank_slip_url || c.invoice_url) ? ` · <a href="${esc(c.bank_slip_url || c.invoice_url)}" target="_blank" rel="noopener">abrir boleto</a>` : ''}</p>`).join('')}
   </div>
   <div class="card"><h3>Clientes no Asaas</h3>
     ${filterCpf ? `<p class="small">Mostrando o cadastro de <strong>${esc((shownCustomers[0] && shownCustomers[0].name) || fmtCPF(filterCpf))}</strong>, aberto a partir da análise do pedido. <button class="btn ghost sm" id="btn-clear-asaas-filter">Mostrar todos os clientes</button></p>` : ''}

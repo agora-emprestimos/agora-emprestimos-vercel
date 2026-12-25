@@ -256,7 +256,7 @@ code.pix{background:#f1f5f2;border:1px solid var(--border);border-radius:8px;pad
 <script>
 'use strict';
 // ------------------------------------------------------------------ estado
-const state = { token: localStorage.getItem('ae_token') || '', role: '', name: '', hasAdmin: null, adminTab: 'hoje', clientTab: 'solicitar', cashPeriod: 'all', apps: [], lastAppsAt: null, seenAppIds: new Set(), summary: null, loans: [], clients: [], asaas: null, asaasCustomerCpf: '', chatMessages: [], supportTopics: [], flashMsg: '', appsQuery: '', appsTab: 'pendentes', appsCounts: null, clientsQuery: '', adminBadges: null, adminQuery: '', adminLiveAt: 0, adminLivePending: false, adminBadgesUpdatedAt: '' };
+const state = { token: localStorage.getItem('ae_token') || '', role: '', name: '', hasAdmin: null, adminTab: 'hoje', clientTab: 'solicitar', cashPeriod: 'all', apps: [], lastAppsAt: null, seenAppIds: new Set(), summary: null, loans: [], clients: [], asaas: null, asaasCustomerCpf: '', chatMessages: [], supportTopics: [], flashMsg: '', appsQuery: '', appsTab: 'pendentes', appsCounts: null, clientsQuery: '', adminBadges: null, adminQuery: '', adminLiveAt: 0, adminLivePending: false, adminBadgesUpdatedAt: '', emailTemplateId: '', emailTargetType: 'client', emailClientCpf: '', emailClientCpfs: [], emailClientQuery: '', emailGroup: 'pendencia', emailPreview: null, emailResult: '', emailCustomSubject: '', emailCustomBody: '', emailCustomName: '' };
 const $ = (s, el) => (el || document).querySelector(s);
 const $$ = (s, el) => Array.from((el || document).querySelectorAll(s));
 const BRL = (n) => Number(n || 0).toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' });
@@ -1724,6 +1724,7 @@ const ADMIN_TABS = [
   ['asaas', '🏦', 'Asaas', 'Conexão, cobranças, envios e consulta Serasa.'],
   ['atendimento', '💬', 'Atendimento', 'Conversas do chat e pedidos de devolução aguardando análise.'],
   ['minha-conta', '⚙️', 'Minha conta', 'Seus dados, notificações por e-mail e notificações neste aparelho.'],
+  ['emails', '✉️', 'E-mails', 'Envie mensagens prontas aos clientes: pendências, atrasos, pagamentos e avisos.'],
 ];
 function goAdminTab(tab, appsTab) {
   state.adminTab = tab;
@@ -1770,6 +1771,7 @@ async function renderAdmin(app) {
   else if (state.adminTab === 'clientes') renderAdminClients(body);
   else if (state.adminTab === 'asaas') renderAdminAsaas(body);
   else if (state.adminTab === 'atendimento') renderAdminSupport(body);
+  else if (state.adminTab === 'emails') renderAdminEmails(body);
   else renderAdminAccount(body);
 }
 
@@ -1943,6 +1945,7 @@ function refreshAdminBody() {
     caixa: () => renderAdminCash(body),
     asaas: () => renderAdminAsaas(body),
     atendimento: () => renderAdminSupport(body),
+    emails: () => renderAdminEmails(body),
     'minha-conta': () => renderAdminAccount(body),
   }[state.adminTab];
   if (render) Promise.resolve(render()).then(done).catch(done);
@@ -3268,6 +3271,238 @@ async function renderAdminAsaas(body) {
   if (bcf) bcf.onclick = () => { state.asaasCustomerCpf = ''; renderAdmin($('#app')); };
   // Chegou da análise de um pedido: abre direto o cadastro completo do cliente.
   if (filterCpf && shownCustomers.length) openCustomerOverview(filterCpf);
+}
+
+// Central de e-mails (aba 9): o administrador escolhe um dos 25 modelos
+// prontos, escolhe quem recebe (um cliente, todos ou um grupo), vê a
+// prévia completa e só envia depois de confirmar quantos receberão.
+// O envio sai pelo Brevo já configurado, com o e-mail oficial do
+// negócio (Yahoo) como remetente. Seleção e prévia ficam no state para
+// a atualização ao vivo não apagar o que ele estava montando.
+async function renderAdminEmails(body) {
+  let data = null;
+  try { data = await api('/api/admin/email-center'); } catch {}
+  if (!data) {
+    body.innerHTML = '<div class="card"><h2>✉️ E-mails para clientes</h2><div class="err">Não foi possível carregar a central de e-mails. Atualize a página e tente de novo.</div></div>';
+    return;
+  }
+  const templates = data.templates || [];
+  if (!state.emailTemplateId && templates.length) state.emailTemplateId = templates[0].id;
+  const isCustom = state.emailTemplateId === 'personalizada';
+  const template = isCustom
+    ? { id: 'personalizada', title: 'Mensagem personalizada', description: 'Escreva o assunto e o texto do seu jeito. Use as variáveis para preencher os dados de cada cliente automaticamente.' }
+    : (templates.find((t) => t.id === state.emailTemplateId) || templates[0] || {});
+  const categories = [...new Set(templates.map((t) => t.category))];
+  const clients = data.clients || [];
+  const groups = data.groups || [];
+  const preview = state.emailPreview;
+  const previewHTML = preview ? `
+    <div class="card" style="background:var(--bg,#f7faf7)">
+      <h3>Prévia do e-mail</h3>
+      <p class="small">${preview.recipientCount} cliente(s) receberão este e-mail${preview.skippedNoEmail ? ` · ${preview.skippedNoEmail} sem e-mail válido serão pulados` : ''}${preview.previewFor ? ` · prévia com os dados de ${esc(preview.previewFor)}` : ''}.</p>
+      ${preview.recipients && preview.recipients.length ? `<p class="small"><strong>Vai exatamente para (${preview.recipientCount}):</strong></p><ul class="small" style="margin:4px 0 8px 18px;padding:0">${preview.recipients.map((r) => `<li>${esc(r.name)} · ${esc(r.email)}</li>`).join('')}</ul>` : ''}
+      ${preview.exceedsDailyLimit ? `<div class="err">Este envio passaria do limite do Brevo grátis (${preview.dailyLimit} e-mails/dia; restam ${preview.remainingToday} hoje). Reduza os destinatários ou tente amanhã.</div>` : ''}
+      <p><strong>Assunto:</strong> ${esc(preview.subject)}</p>
+      <div style="white-space:pre-wrap;border:1px solid var(--border);border-radius:8px;padding:12px;background:#fff">${esc(preview.body)}</div>
+      <p class="small">Remetente: Agora Empréstimos &lt;${esc(data.senderEmail || '')}&gt; · Limite de hoje: ${preview.sentToday}/${preview.dailyLimit} e-mails enviados.</p>
+      <div class="row" style="margin-top:12px">
+        <button class="btn" type="button" id="btn-email-send" ${(!data.configured || !preview.recipientCount || preview.exceedsDailyLimit) ? 'disabled' : ''}>Enviar para ${preview.recipientCount} cliente(s)</button>
+      </div>
+    </div>` : '<p class="small">Escolha o modelo e quem recebe, depois toque em "Ver prévia" para conferir a mensagem antes de enviar.</p>';
+  const recent = data.recentSends || [];
+  body.innerHTML = `
+  <div class="card"><h2>✉️ E-mails para clientes</h2><div id="msg2"></div>
+    <p class="small">Mensagens prontas para você enviar quando quiser: pendências, atrasos, pagamentos e avisos. São 25 modelos prontos (mais os seus, se salvar) ou crie uma mensagem personalizada — escolha, escolha quem recebe, confira a prévia e confirme. Nada é enviado sem a sua confirmação. O envio sai do e-mail oficial do negócio (${esc(data.senderEmail || '')}) pelo Brevo. Hoje: ${data.sentToday}/${data.dailyLimit} e-mails enviados (limite do plano grátis).</p>
+    ${data.configured ? '' : `<div class="err">E-mail ainda não configurado: salve a chave do Brevo em <strong>Minha conta → Notificações por e-mail</strong> para poder enviar. <button class="btn ghost sm" type="button" id="btn-go-email-settings">Ir para Minha conta</button></div>`}
+    <label>1) Modelo da mensagem</label>
+    <select id="email-template">
+      <option value="personalizada" ${isCustom ? 'selected' : ''}>✍️ Criar mensagem personalizada</option>
+      ${categories.map((cat) => `<optgroup label="${esc(cat)}">${templates.filter((t) => t.category === cat).map((t) => `<option value="${esc(t.id)}" ${t.id === state.emailTemplateId ? 'selected' : ''}>${esc(t.title)}${t.custom ? ' ★ Meu modelo' : ''}</option>`).join('')}</optgroup>`).join('')}
+    </select>
+    <p class="small" id="email-template-desc">${esc(template.description || '')}${template.custom && !isCustom ? ' <span class="badge synced">Meu modelo</span>' : ''}</p>
+    ${isCustom ? `
+    <div id="email-custom-editor">
+      <label>Assunto da mensagem</label>
+      <input id="email-custom-subject" maxlength="200" placeholder="Ex.: Um recado para você, {{primeiro_nome}}" value="${esc(state.emailCustomSubject)}">
+      <label>Texto da mensagem</label>
+      <textarea id="email-custom-body" rows="7" maxlength="5000" placeholder="Olá, {{primeiro_nome}}! Escreva aqui a sua mensagem…">${esc(state.emailCustomBody)}</textarea>
+      <p class="small">Toque numa variável para inserir no texto (ela é trocada pelos dados de cada cliente):</p>
+      <div class="row">
+        ${['nome','primeiro_nome','valor_liberado','vencimento','parcelas_pendentes','parcelas_vencidas','dias_atraso','pedido'].map((v) => `<button class="btn ghost sm" type="button" data-email-var="${v}">{{${v}}}</button>`).join('')}
+      </div>
+      <label>Salvar como meu modelo (opcional)</label>
+      <div class="row">
+        <input id="email-custom-name" maxlength="80" placeholder="Nome do modelo, ex.: Aviso de sábado" value="${esc(state.emailCustomName)}" style="flex:1;min-width:200px">
+        <button class="btn ghost" type="button" id="btn-email-save-template">Salvar meu modelo</button>
+      </div>
+    </div>` : ''}
+    ${template.custom && !isCustom ? `
+    <div class="row"><button class="btn ghost sm" type="button" id="btn-email-delete-template">Excluir este meu modelo</button></div>` : ''}
+    <label>2) Quem recebe</label>
+    <select id="email-target-type">
+      <option value="client" ${state.emailTargetType === 'client' ? 'selected' : ''}>Cliente(s) específico(s) — escolher na lista</option>
+      <option value="group" ${state.emailTargetType === 'group' ? 'selected' : ''}>Um grupo de clientes</option>
+      <option value="all" ${state.emailTargetType === 'all' ? 'selected' : ''}>Todos os clientes</option>
+    </select>
+    <div id="email-client-box" style="display:${state.emailTargetType === 'client' ? '' : 'none'}">
+      <label>Para qual(is) cliente(s)? Marque na lista</label>
+      <input id="email-client-search" type="search" placeholder="🔎 Buscar por nome, CPF ou e-mail…" value="${esc(state.emailClientQuery)}" autocomplete="off">
+      <p class="small" id="email-selected-count">${state.emailClientCpfs.length} cliente(s) marcado(s)</p>
+      <div class="row">
+        <button class="btn ghost sm" type="button" id="btn-email-select-visible">Marcar os que estão na busca</button>
+        <button class="btn ghost sm" type="button" id="btn-email-clear-selected">Desmarcar todos</button>
+      </div>
+      <div id="email-client-list" style="max-height:260px;overflow:auto;border:1px solid var(--border);border-radius:8px;padding:8px;margin-top:8px">
+        ${clients.map((c) => {
+          const q = state.emailClientQuery.trim().toLowerCase();
+          const qd = onlyDigits(q);
+          const visible = !q || c.name.toLowerCase().includes(q) || (c.email || '').toLowerCase().includes(q) || (qd && onlyDigits(c.cpf).includes(qd));
+          return `<label data-email-client-row="${esc(c.cpf)}" style="display:${visible ? 'flex' : 'none'};gap:8px;align-items:flex-start;padding:6px 4px;cursor:pointer">
+            <input type="checkbox" data-email-client="${esc(c.cpf)}" ${state.emailClientCpfs.includes(c.cpf) ? 'checked' : ''} style="width:auto;margin-top:3px">
+            <span><strong>${esc(c.name)}</strong><br><span class="small">CPF ${esc(fmtCPF(c.cpf))} · ${c.email ? esc(c.email) : 'sem e-mail (será pulado)'}</span></span>
+          </label>`;
+        }).join('') || '<p class="small">Nenhum cliente cadastrado ainda.</p>'}
+      </div>
+    </div>
+    <div id="email-group-box" style="display:${state.emailTargetType === 'group' ? '' : 'none'}">
+      <label>Grupo</label>
+      <select id="email-group">
+        ${groups.filter((g) => g.id !== 'todos').map((g) => `<option value="${esc(g.id)}" ${g.id === state.emailGroup ? 'selected' : ''}>${esc(g.title)} (${g.count} com e-mail)</option>`).join('')}
+      </select>
+      <p class="small">${esc((groups.find((g) => g.id === state.emailGroup) || {}).description || '')}</p>
+    </div>
+    <div class="row" style="margin-top:14px">
+      <button class="btn ghost" type="button" id="btn-email-preview">Ver prévia</button>
+    </div>
+    <div id="email-center-msg">${state.emailResult || ''}</div>
+  </div>
+  <div id="email-preview-box">${previewHTML}</div>
+  <div class="card"><h3>Últimos envios</h3>
+    ${recent.length ? recent.map((x) => `<p class="small">${new Date(x.createdAt).toLocaleString('pt-BR')} · <strong>${esc(x.templateTitle)}</strong> → ${esc(x.recipientName || '')} (${esc(x.recipientEmail || '')}) · ${x.status === 'sent' ? '<span class="badge synced">enviado</span>' : '<span class="badge failed">falhou</span>'}</p>`).join('') : '<p class="small">Nenhum e-mail enviado por esta aba ainda.</p>'}
+  </div>`;
+  const msg = (html) => { const m = $('#email-center-msg'); if (m) m.innerHTML = html; };
+  const goSettings = $('#btn-go-email-settings');
+  if (goSettings) goSettings.onclick = () => goAdminTab('minha-conta');
+  const payload = () => ({
+    templateId: state.emailTemplateId,
+    customSubject: state.emailCustomSubject,
+    customBody: state.emailCustomBody,
+    targetType: state.emailTargetType,
+    clientCpf: state.emailClientCpfs[0] || '',
+    clientCpfs: state.emailClientCpfs,
+    group: state.emailGroup,
+  });
+  const clearPreview = () => { state.emailPreview = null; state.emailResult = ''; };
+  $('#email-template').onchange = (e) => { state.emailTemplateId = e.target.value; clearPreview(); renderAdminEmails(body); };
+  $('#email-target-type').onchange = (e) => { state.emailTargetType = e.target.value; clearPreview(); renderAdminEmails(body); };
+  const updateSelectedCount = () => {
+    const el = $('#email-selected-count');
+    if (el) el.textContent = `${state.emailClientCpfs.length} cliente(s) marcado(s)`;
+  };
+  $$('[data-email-client]', body).forEach((chk) => chk.onchange = () => {
+    const cpf = chk.dataset.emailClient;
+    state.emailClientCpfs = chk.checked
+      ? [...new Set([...state.emailClientCpfs, cpf])]
+      : state.emailClientCpfs.filter((x) => x !== cpf);
+    state.emailPreview = null;
+    updateSelectedCount();
+  });
+  const clientSearch = $('#email-client-search');
+  if (clientSearch) clientSearch.addEventListener('input', () => {
+    state.emailClientQuery = clientSearch.value;
+    const q = clientSearch.value.trim().toLowerCase();
+    const qd = onlyDigits(q);
+    $$('[data-email-client-row]', body).forEach((row) => {
+      const c = clients.find((x) => x.cpf === row.dataset.emailClientRow);
+      const visible = !q || (c && (c.name.toLowerCase().includes(q) || (c.email || '').toLowerCase().includes(q) || (qd && onlyDigits(c.cpf).includes(qd))));
+      row.style.display = visible ? 'flex' : 'none';
+    });
+  });
+  const btnSelectVisible = $('#btn-email-select-visible');
+  if (btnSelectVisible) btnSelectVisible.onclick = () => {
+    $$('[data-email-client-row]', body).forEach((row) => {
+      if (row.style.display === 'none') return;
+      const chk = row.querySelector('[data-email-client]');
+      if (chk && !chk.checked) { chk.checked = true; chk.dispatchEvent(new Event('change')); }
+    });
+  };
+  const btnClearSelected = $('#btn-email-clear-selected');
+  if (btnClearSelected) btnClearSelected.onclick = () => {
+    state.emailClientCpfs = [];
+    state.emailPreview = null;
+    $$('[data-email-client]', body).forEach((chk) => { chk.checked = false; });
+    updateSelectedCount();
+  };
+  const groupSel = $('#email-group');
+  if (groupSel) groupSel.onchange = (e) => { state.emailGroup = e.target.value; clearPreview(); renderAdminEmails(body); };
+  let emailVarTarget = null;
+  const subjInput = $('#email-custom-subject');
+  const bodyInput = $('#email-custom-body');
+  if (subjInput) {
+    subjInput.addEventListener('input', () => { state.emailCustomSubject = subjInput.value; state.emailPreview = null; });
+    subjInput.addEventListener('focus', () => { emailVarTarget = subjInput; });
+  }
+  if (bodyInput) {
+    bodyInput.addEventListener('input', () => { state.emailCustomBody = bodyInput.value; state.emailPreview = null; });
+    bodyInput.addEventListener('focus', () => { emailVarTarget = bodyInput; });
+  }
+  $$('[data-email-var]', body).forEach((b) => b.onclick = () => {
+    const target = emailVarTarget || bodyInput;
+    if (!target) return;
+    const text = '{{' + b.dataset.emailVar + '}}';
+    const start = target.selectionStart ?? target.value.length;
+    const end = target.selectionEnd ?? target.value.length;
+    target.value = target.value.slice(0, start) + text + target.value.slice(end);
+    target.dispatchEvent(new Event('input'));
+    target.focus();
+    const pos = start + text.length;
+    try { target.setSelectionRange(pos, pos); } catch {}
+  });
+  const nameInput = $('#email-custom-name');
+  if (nameInput) nameInput.addEventListener('input', () => { state.emailCustomName = nameInput.value; });
+  const btnSaveTemplate = $('#btn-email-save-template');
+  if (btnSaveTemplate) btnSaveTemplate.onclick = (e) => withBusy(e.currentTarget, async () => {
+    try {
+      const r = await api('/api/admin/email-center/templates', { method: 'POST', body: JSON.stringify({ title: state.emailCustomName, subject: state.emailCustomSubject, body: state.emailCustomBody }) });
+      state.emailTemplateId = r.template.id;
+      state.emailPreview = null;
+      state.emailResult = `<div class="ok">Modelo "${esc(r.template.title)}" salvo ★ Meu modelo. Ele já aparece na lista para reutilizar quando quiser.</div>`;
+      renderAdminEmails(body);
+    } catch (err) { msg(`<div class="err">${esc(err.message)}</div>`); }
+  });
+  const btnDeleteTemplate = $('#btn-email-delete-template');
+  if (btnDeleteTemplate) btnDeleteTemplate.onclick = (e) => withBusy(e.currentTarget, async () => {
+    if (!confirm(`Excluir o seu modelo "${template.title}"? Os 25 modelos prontos continuam.`)) return;
+    try {
+      await api('/api/admin/email-center/templates/' + template.customId, { method: 'DELETE' });
+      state.emailTemplateId = templates.find((t) => !t.custom)?.id || 'personalizada';
+      state.emailPreview = null;
+      state.emailResult = '<div class="ok">Modelo próprio excluído.</div>';
+      renderAdminEmails(body);
+    } catch (err) { msg(`<div class="err">${esc(err.message)}</div>`); }
+  });
+  $('#btn-email-preview').onclick = (e) => withBusy(e.currentTarget, async () => {
+    try {
+      const r = await api('/api/admin/email-center/preview', { method: 'POST', body: JSON.stringify(payload()) });
+      state.emailPreview = r.preview;
+      state.emailResult = '';
+      renderAdminEmails(body);
+    } catch (err) { msg(`<div class="err">${esc(err.message)}</div>`); }
+  });
+  const btnSend = $('#btn-email-send');
+  if (btnSend) btnSend.onclick = (e) => withBusy(e.currentTarget, async () => {
+    const p = state.emailPreview;
+    if (!p) return;
+    const nomes = (p.recipients || []).map((r) => r.name).join(', ');
+    if (!confirm(`Enviar o modelo "${p.templateTitle}" para ${p.recipientCount} cliente(s) agora?\n\nVai para: ${nomes}${p.skippedNoEmail ? `\n(${p.skippedNoEmail} sem e-mail válido serão pulados.)` : ''}`)) return;
+    try {
+      const r = await api('/api/admin/email-center/send', { method: 'POST', body: JSON.stringify({ ...payload(), confirm: true }) });
+      const rep = r.report || {};
+      state.emailPreview = null;
+      state.emailResult = `<div class="ok">Envio concluído: ${rep.sent || 0} e-mail(s) enviado(s)${rep.failed ? `, ${rep.failed} falha(s)` : ''}${rep.skippedNoEmail ? `, ${rep.skippedNoEmail} sem e-mail válido pulado(s)` : ''}. Hoje: ${r.sentToday}/${data.dailyLimit}.</div>`;
+      renderAdminEmails(body);
+    } catch (err) { msg(`<div class="err">${esc(err.message)}</div>`); }
+  });
 }
 
 async function renderAdminAccount(body) {

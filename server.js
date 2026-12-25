@@ -1361,6 +1361,7 @@ function contractPublic(row, { withText = false } = {}) {
     status: row.status,
     contractHash: row.contract_hash,
     signPath: `/contrato/${row.token}`,
+    pdfPath: `/contrato/${row.token}/pdf`,
     emailSentAt: row.email_sent_at || null,
     signedName: row.signed_name || null,
     signedCpf: row.signed_cpf || null,
@@ -1372,6 +1373,265 @@ function contractPublic(row, { withText = false } = {}) {
 }
 async function latestContractForCpf(cpfRaw) {
   return await db.prepare('SELECT * FROM loan_contracts WHERE client_cpf = ? ORDER BY id DESC LIMIT 1').get(digits(cpfRaw)) || null;
+}
+// ------------------------------------------------------ PDF do contrato
+// Gerador de PDF próprio, sem dependência externa (o deploy é serverless
+// na Vercel): monta o documento a partir do snapshot do texto do contrato
+// (loan_contracts.contract_text), com cabeçalho verde do Agora Empréstimos,
+// cláusulas numeradas, quebra de páginas e rodapé com numeração. Fontes
+// padrão Helvetica/Helvetica-Bold (WinAnsi), então os acentos do pt-BR
+// saem corretos sem embutir fonte. Depois da assinatura, o PDF ganha a
+// seção final "Assinatura eletrônica" com nome, CPF mascarado, data/hora,
+// IP e hash SHA-256.
+function maskCpf(cpf) {
+  const d = digits(cpf);
+  if (d.length !== 11) return fmtCPF(cpf);
+  return `***.${d.slice(3, 6)}.${d.slice(6, 9)}-**`;
+}
+// Caracteres tipográficos nos códigos WinAnsi correspondentes.
+const PDF_CHAR_MAP = {
+  '–': '\x96', '—': '\x97', '“': '\x93', '”': '\x94', '‘': '\x91', '’': '\x92',
+  '•': '\x95', '✓': '', '…': '\x85', '\u00a0': ' ',
+};
+function pdfSafeText(s) {
+  return String(s || '').split('').map((ch) => {
+    if (PDF_CHAR_MAP[ch] !== undefined) return PDF_CHAR_MAP[ch];
+    const code = ch.charCodeAt(0);
+    // WinAnsi cobre o latim-1 (acentos do pt-BR, º, ª, §, R$ etc.).
+    return code <= 0xff ? ch : '-';
+  }).join('');
+}
+function pdfEscape(s) {
+  return pdfSafeText(s).replace(/\\/g, '\\\\').replace(/\(/g, '\\(').replace(/\)/g, '\\)');
+}
+// Largura aproximada de um caractere Helvetica (fração do tamanho da
+// fonte), suficiente para quebrar as linhas sem estourar a margem.
+function pdfCharFactor(ch, bold) {
+  let f;
+  if (ch === ' ') f = 0.278;
+  else if ("ilj.,:;'!|".includes(ch)) f = 0.28;
+  else if ('ftr()[]-'.includes(ch)) f = 0.36;
+  else if ('mwMW'.includes(ch)) f = 0.86;
+  else if (ch >= '0' && ch <= '9') f = 0.556;
+  else if (ch >= 'A' && ch <= 'Z') f = 0.67;
+  else if ('ÁÀÂÃÉÊÍÓÔÕÚÇ'.includes(ch)) f = 0.67;
+  else f = 0.5;
+  return bold ? f * 1.04 : f;
+}
+function pdfTextWidth(text, size, bold) {
+  let w = 0;
+  for (const ch of pdfSafeText(text)) w += pdfCharFactor(ch, bold) * size;
+  return w;
+}
+function wrapPdfText(text, size, bold, maxWidth) {
+  const words = String(text || '').split(/\s+/).filter(Boolean);
+  if (!words.length) return [''];
+  const lines = [];
+  let current = '';
+  for (const word of words) {
+    const candidate = current ? `${current} ${word}` : word;
+    if (current && pdfTextWidth(candidate, size, bold) > maxWidth) {
+      lines.push(current);
+      current = word;
+    } else {
+      current = candidate;
+    }
+    // Palavra sozinha maior que a linha (ex.: hash): quebra na força.
+    while (pdfTextWidth(current, size, bold) > maxWidth && current.length > 1) {
+      let cut = current.length - 1;
+      while (cut > 1 && pdfTextWidth(current.slice(0, cut), size, bold) > maxWidth) cut--;
+      lines.push(current.slice(0, cut));
+      current = current.slice(cut);
+    }
+  }
+  if (current) lines.push(current);
+  return lines;
+}
+function buildContractPdf(contract) {
+  const PAGE_W = 595; const PAGE_H = 842; const MARGIN = 56;
+  const CONTENT_W = PAGE_W - MARGIN * 2;
+  const GREEN = '0.043 0.478 0.243';
+  const GREEN_DARK = '0.027 0.361 0.180';
+  const GOLD = '0.949 0.718 0.027';
+  const TEXT = '0.078 0.125 0.102';
+  const MUTED = '0.357 0.420 0.384';
+  const signed = contract && contract.status === 'signed';
+
+  // Monta as linhas renderizáveis a partir do snapshot do contrato.
+  const rendered = [];
+  const pushWrapped = (text, opts = {}) => {
+    const size = opts.size || 10.5;
+    const indent = opts.indent || 0;
+    const wrapped = wrapPdfText(text, size, !!opts.bold, CONTENT_W - indent);
+    wrapped.forEach((line, i) => {
+      rendered.push({
+        text: line, size, bold: !!opts.bold, color: opts.color || TEXT,
+        x: MARGIN + indent + (opts.center ? Math.max(0, (CONTENT_W - pdfTextWidth(line, size, !!opts.bold)) / 2) : 0),
+        leading: opts.leading || size * 1.45,
+        spaceBefore: i === 0 ? (opts.spaceBefore || 0) : 0,
+        heading: !!opts.heading && i === 0,
+      });
+    });
+  };
+  const rawLines = String((contract && contract.contract_text) || '').split('\n');
+  rawLines.forEach((raw, idx) => {
+    const line = raw.replace(/\s+$/, '');
+    if (!line.trim()) { rendered.push({ text: '', size: 10.5, leading: 7, spaceBefore: 0 }); return; }
+    if (idx === 0) { // título do documento
+      pushWrapped(line.trim(), { size: 15, bold: true, color: GREEN_DARK, center: true, leading: 20, spaceBefore: 2 });
+      return;
+    }
+    if (/^\d+\.\s+[A-ZÁÀÂÃÉÊÍÓÔÕÚÇ][A-ZÁÀÂÃÉÊÍÓÔÕÚÇ ]+$/.test(line.trim())) {
+      pushWrapped(line.trim(), { size: 11.5, bold: true, color: GREEN_DARK, leading: 16, spaceBefore: 10, heading: true });
+      return;
+    }
+    if (/^(CREDOR|DEVEDOR):/.test(line.trim())) {
+      pushWrapped(line.trim(), { size: 10.5, leading: 15, spaceBefore: 2 });
+      return;
+    }
+    if (/^\s+Parcela \d+ de \d+/.test(line)) {
+      pushWrapped(line.trim(), { size: 10, indent: 16, leading: 14 });
+      return;
+    }
+    pushWrapped(line.trim(), { size: 10.5, leading: 15 });
+  });
+
+  // Seção final de assinatura (área de assinatura / dados registrados).
+  pushWrapped('ASSINATURA ELETRÔNICA', { size: 11.5, bold: true, color: GREEN_DARK, leading: 16, spaceBefore: 16, heading: true });
+  if (signed) {
+    pushWrapped(`Assinado eletronicamente por ${contract.signed_name || ''}, CPF ${maskCpf(contract.signed_cpf || contract.client_cpf || '')}, em ${fmtDateTimeBR(contract.signed_at)} (horário de Brasília).`, { size: 10.5, leading: 15 });
+    if (contract.signed_ip) pushWrapped(`Endereço IP registrado na assinatura: ${contract.signed_ip}.`, { size: 10.5, leading: 15 });
+    pushWrapped('A assinatura foi feita pelo link de assinatura online enviado ao e-mail do DEVEDOR, com nome, CPF e aceite registrados, nos termos do art. 10, § 2º, da Medida Provisória nº 2.200-2/2001.', { size: 10.5, leading: 15 });
+  } else {
+    pushWrapped('Aguardando assinatura: o DEVEDOR assina eletronicamente pelo link de assinatura online enviado ao seu e-mail, informando nome completo e CPF e confirmando o aceite dos termos deste contrato.', { size: 10.5, leading: 15 });
+    rendered.push({ text: '', size: 10.5, leading: 22, spaceBefore: 0 });
+    pushWrapped('________________________________________', { size: 10.5, color: MUTED, leading: 15 });
+    pushWrapped('Assinatura do DEVEDOR (eletrônica, pelo link enviado por e-mail)', { size: 9.5, color: MUTED, leading: 13 });
+  }
+  if (contract && contract.contract_hash) {
+    pushWrapped('Código de verificação do documento (hash SHA-256):', { size: 9, color: MUTED, leading: 13, spaceBefore: 12 });
+    pushWrapped(contract.contract_hash, { size: 8.5, color: MUTED, leading: 12 });
+  }
+
+  // Pagina as linhas (cabeçalho maior na 1ª página, rodapé em todas).
+  const pages = [];
+  let page = [];
+  let y = PAGE_H - 104;
+  const BOTTOM = 64;
+  const newPage = () => { pages.push(page); page = []; y = PAGE_H - 64; };
+  rendered.forEach((line, i) => {
+    const needed = (line.spaceBefore || 0) + line.leading;
+    const next = rendered[i + 1];
+    // Título de cláusula não fica sozinho no fim da página.
+    const keepWithNext = line.heading && next ? needed + (next.spaceBefore || 0) + next.leading : needed;
+    if (y - keepWithNext < BOTTOM && page.length) newPage();
+    y -= (line.spaceBefore || 0) + line.leading;
+    if (line.text) page.push({ ...line, y });
+  });
+  pages.push(page);
+
+  const textOp = (text, x, yy, size, bold, color) =>
+    `BT /${bold ? 'F2' : 'F1'} ${size} Tf ${color} rg ${x.toFixed(1)} ${yy.toFixed(1)} Td (${pdfEscape(text)}) Tj ET`;
+  const pageStreams = pages.map((lines, pageIdx) => {
+    const ops = [];
+    if (pageIdx === 0) {
+      ops.push(`${GREEN} rg 0 ${PAGE_H - 72} ${PAGE_W} 72 re f`);
+      ops.push(`${GOLD} rg 0 ${PAGE_H - 76} ${PAGE_W} 4 re f`);
+      ops.push(textOp('Agora Empréstimos', MARGIN, PAGE_H - 40, 20, true, '1 1 1'));
+      ops.push(textOp('EMPRÉSTIMOS DIÁRIOS - SURUBIM/PE', MARGIN, PAGE_H - 58, 9, false, '1 1 1'));
+      const right1 = `Contrato nº ${contract ? contract.loan_id : ''}`;
+      const right2 = signed ? 'Assinado eletronicamente' : 'Aguardando assinatura';
+      ops.push(textOp(right1, PAGE_W - MARGIN - pdfTextWidth(right1, 11, true), PAGE_H - 40, 11, true, '1 1 1'));
+      ops.push(textOp(right2, PAGE_W - MARGIN - pdfTextWidth(right2, 9, false), PAGE_H - 58, 9, false, '1 1 1'));
+    } else {
+      ops.push(textOp(`Agora Empréstimos - Contrato nº ${contract ? contract.loan_id : ''}`, MARGIN, PAGE_H - 40, 9, true, GREEN_DARK));
+      ops.push(`${GREEN} rg ${MARGIN} ${PAGE_H - 48} ${CONTENT_W} 1.2 re f`);
+    }
+    for (const line of lines) ops.push(textOp(line.text, line.x, line.y, line.size, line.bold, line.color));
+    // Rodapé com numeração.
+    ops.push(`0.875 0.906 0.882 rg ${MARGIN} 48 ${CONTENT_W} 0.8 re f`);
+    ops.push(textOp('Agora Empréstimos - Surubim/PE', MARGIN, 36, 8.5, false, MUTED));
+    const pageLabel = `Página ${pageIdx + 1} de ${pages.length}`;
+    ops.push(textOp(pageLabel, PAGE_W - MARGIN - pdfTextWidth(pageLabel, 8.5, false), 36, 8.5, false, MUTED));
+    return ops.join('\n');
+  });
+
+  // Monta os objetos do PDF com tabela xref de deslocamentos exatos.
+  const objects = [];
+  const addObject = (body) => { objects.push(body); return objects.length; };
+  const fontRegular = addObject('<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>');
+  const fontBold = addObject('<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold /Encoding /WinAnsiEncoding >>');
+  const pageObjectIds = [];
+  const contentObjectIds = pageStreams.map((stream) => {
+    const bytes = Buffer.from(stream, 'latin1');
+    return addObject(Buffer.concat([
+      Buffer.from(`<< /Length ${bytes.length} >>\nstream\n`, 'latin1'),
+      bytes,
+      Buffer.from('\nendstream', 'latin1'),
+    ]));
+  });
+  // O objeto Pages precisa existir antes das páginas que o referenciam;
+  // reserva o número e preenche depois de conhecer os ids das páginas.
+  const pagesId = objects.length + 1;
+  objects.push(null);
+  pageStreams.forEach((stream, i) => {
+    pageObjectIds.push(addObject(
+      `<< /Type /Page /Parent ${pagesId} 0 R /MediaBox [0 0 ${PAGE_W} ${PAGE_H}] `
+      + `/Resources << /Font << /F1 ${fontRegular} 0 R /F2 ${fontBold} 0 R >> >> `
+      + `/Contents ${contentObjectIds[i]} 0 R >>`));
+  });
+  objects[pagesId - 1] = `<< /Type /Pages /Kids [${pageObjectIds.map((id) => `${id} 0 R`).join(' ')}] /Count ${pageObjectIds.length} >>`;
+  const catalogId = addObject(`<< /Type /Catalog /Pages ${pagesId} 0 R >>`);
+  const infoId = addObject(
+    `<< /Title (${pdfEscape(`Contrato de empréstimo nº ${contract ? contract.loan_id : ''} - Agora Empréstimos`)}) `
+    + '/Author (Agora Empréstimos) /Creator (Agora Empréstimos) >>');
+
+  const chunks = [Buffer.from('%PDF-1.4\n%\xe2\xe3\xcf\xd3\n', 'latin1')];
+  let offset = chunks[0].length;
+  const offsets = [0];
+  objects.forEach((body, i) => {
+    offsets.push(offset);
+    const buf = Buffer.isBuffer(body) ? body : Buffer.from(String(body), 'latin1');
+    const chunk = Buffer.concat([
+      Buffer.from(`${i + 1} 0 obj\n`, 'latin1'), buf, Buffer.from('\nendobj\n', 'latin1'),
+    ]);
+    chunks.push(chunk);
+    offset += chunk.length;
+  });
+  const xrefStart = offset;
+  let xref = `xref\n0 ${objects.length + 1}\n0000000000 65535 f \n`;
+  for (let i = 1; i <= objects.length; i++) {
+    xref += `${String(offsets[i]).padStart(10, '0')} 00000 n \n`;
+  }
+  xref += `trailer\n<< /Size ${objects.length + 1} /Root ${catalogId} 0 R /Info ${infoId} 0 R >>\n`
+    + `startxref\n${xrefStart}\n%%EOF\n`;
+  chunks.push(Buffer.from(xref, 'latin1'));
+  return Buffer.concat(chunks);
+}
+function contractPdfFilename(contract) {
+  return `contrato-agora-emprestimos-${contract ? contract.loan_id : 'contrato'}.pdf`;
+}
+function sendContractPdf(res, contract) {
+  const pdf = buildContractPdf(contract);
+  res.writeHead(200, {
+    'Content-Type': 'application/pdf',
+    'Content-Disposition': `attachment; filename="${contractPdfFilename(contract)}"`,
+    'Content-Length': pdf.length,
+    'Cache-Control': 'no-store',
+    'X-Content-Type-Options': 'nosniff',
+  });
+  res.end(pdf);
+}
+// Anexo do PDF para os e-mails do contrato (Brevo). Se a geração falhar,
+// devolve undefined e o e-mail sai sem anexo, sem quebrar o fluxo.
+function contractPdfAttachment(contract, filename) {
+  try {
+    if (!contract) return undefined;
+    return [{ name: filename || contractPdfFilename(contract), content: buildContractPdf(contract).toString('base64') }];
+  } catch (e) {
+    console.error('Anexo PDF do contrato falhou:', (e && e.message) || 'erro desconhecido');
+    return undefined;
+  }
 }
 // Texto completo do contrato (documento formal: mostra parcela e total).
 // Só usa os dados do pedido/empréstimo e "Agora Empréstimos, Surubim/PE".
@@ -1446,10 +1706,10 @@ async function sendContractEmail(contract, app, req) {
     const link = `${siteOrigin(req)}/contrato/${contract.token}`;
     const r = await notificationEmail(to, 'Seu contrato de empréstimo — assine digitalmente', [
       `Olá, ${app.full_name}!`,
-      `Seu empréstimo foi aprovado e o contrato nº ${contract.loan_id} foi gerado automaticamente. Para assinar digitalmente, abra o link abaixo, confira o contrato completo, informe seu nome completo e CPF e confirme o aceite:`,
+      `Seu empréstimo foi aprovado e o contrato nº ${contract.loan_id} foi gerado automaticamente. O contrato completo vai anexado a este e-mail em PDF. Para assinar digitalmente, abra o link de assinatura online abaixo, confira o contrato, informe seu nome completo e CPF e confirme o aceite:`,
       link,
-      'A assinatura é eletrônica e fica registrada com data, hora e o código de verificação do documento. Se você já assinou, desconsidere este e-mail.',
-    ]);
+      'Na página de assinatura você também pode baixar o contrato em PDF antes e depois de assinar. A assinatura é eletrônica e fica registrada com data, hora e o código de verificação do documento. Se você já assinou, desconsidere este e-mail.',
+    ], contractPdfAttachment(contract));
     if (r && r.ok) {
       await db.prepare('UPDATE loan_contracts SET email_sent_at = ? WHERE id = ?').run(nowISO(), contract.id);
       contract.email_sent_at = nowISO();
@@ -1910,6 +2170,17 @@ route('GET', '/api/my-applications', async (req, res) => {
 route('GET', '/api/my-contract', async (req, res) => {
   const c = await clientFromSession(req, res); if (!c) return;
   sendJSON(res, 200, { ok: true, contract: contractPublic(await latestContractForCpf(c.cpf)) });
+});
+
+// PDF do contrato para o cliente logado dono dele (área do cliente).
+// Cliente não baixa contrato de outro CPF.
+route('GET', '/api/my-contract/:loanId/pdf', async (req, res, params) => {
+  const c = await clientFromSession(req, res); if (!c) return;
+  const contract = await db.prepare('SELECT * FROM loan_contracts WHERE loan_id = ?').get(params.loanId);
+  if (!contract || digits(contract.client_cpf) !== digits(c.cpf)) {
+    return sendError(res, 404, 'Contrato não encontrado.');
+  }
+  sendContractPdf(res, contract);
 });
 
 // Notificações do cliente: pedidos aprovados por valor diferente do pedido,
@@ -3016,13 +3287,14 @@ route('GET', '/api/summary', async (req, res) => {
   const loans = await Promise.all((await db.prepare('SELECT * FROM loans WHERE status = ?').all('active')).map(loanSummary));
   const dueToday = round2(loans.reduce((s, l) => s + l.dueToday, 0));
   const receivedToday = round2((await db.prepare("SELECT COALESCE(SUM(amount),0) AS t FROM payments WHERE paid_at >= ?").get(todayStr() + 'T00:00:00')).t);
+  const receivedMonth = round2((await db.prepare("SELECT COALESCE(SUM(amount),0) AS t FROM payments WHERE paid_at >= ?").get(todayStr().slice(0, 8) + '01T00:00:00')).t);
   const open = round2(loans.reduce((s, l) => s + l.remaining, 0));
   const overdue = round2(loans.reduce((s, l) => s + l.overdue, 0));
   const pending = (await db.prepare("SELECT COUNT(*) AS n FROM loan_applications WHERE status = 'pending'").get()).n;
   const unseenPending = (await db.prepare("SELECT COUNT(*) AS n FROM loan_applications WHERE status = 'pending' AND (seen_by_admin IS NULL OR seen_by_admin = 0)").get()).n;
   const unseenChatOrders = (await db.prepare("SELECT COUNT(*) AS n FROM loan_applications WHERE status = 'pending' AND source = 'chat' AND (seen_by_admin IS NULL OR seen_by_admin = 0)").get()).n;
   const pendingRefunds = (await db.prepare("SELECT COUNT(*) AS n FROM refund_requests WHERE status = 'pending'").get()).n;
-  sendJSON(res, 200, { ok: true, dueToday, receivedToday, open, overdue, pending, unseenPending, unseenChatOrders, pendingRefunds, loans });
+  sendJSON(res, 200, { ok: true, dueToday, receivedToday, receivedMonth, open, overdue, pending, unseenPending, unseenChatOrders, pendingRefunds, loans });
 });
 
 // Contagem de pedidos por situação, para as sub-abas da seção Pedidos do
@@ -3448,6 +3720,13 @@ route('GET', '/api/admin/contract/:loanId', async (req, res, params) => {
   if (!contract) return sendError(res, 404, 'Contrato não encontrado para este empréstimo.');
   sendJSON(res, 200, { ok: true, contract: contractPublic(contract, { withText: true }) });
 });
+// PDF do contrato para o administrador (aba Clientes/ficha/modal).
+route('GET', '/api/admin/contract/:loanId/pdf', async (req, res, params) => {
+  const a = await adminFromSession(req, res); if (!a) return;
+  const contract = await db.prepare('SELECT * FROM loan_contracts WHERE loan_id = ?').get(params.loanId);
+  if (!contract) return sendError(res, 404, 'Contrato não encontrado para este empréstimo.');
+  sendContractPdf(res, contract);
+});
 route('POST', '/api/admin/contract/:loanId/resend-email', async (req, res, params) => {
   const a = await adminFromSession(req, res); if (!a) return;
   const contract = await db.prepare('SELECT * FROM loan_contracts WHERE loan_id = ?').get(params.loanId);
@@ -3510,15 +3789,15 @@ route('POST', '/api/contract/:token/sign', async (req, res, params) => {
     await Promise.all([
       clientEmail ? notificationEmail(clientEmail, 'Contrato assinado — Agora Empréstimos', [
         `Olá, ${clientName}!`,
-        `Seu contrato de empréstimo nº ${contract.loan_id} foi assinado digitalmente em ${fmtDateTimeBR(signedAt)}.`,
+        `Seu contrato de empréstimo nº ${contract.loan_id} foi assinado digitalmente em ${fmtDateTimeBR(signedAt)}. O contrato assinado vai anexado a este e-mail em PDF, com os dados da assinatura eletrônica.`,
         `Código de verificação do documento (hash SHA-256): ${contract.contract_hash}`,
-        'Guarde este e-mail como comprovante da assinatura. Acompanhe suas parcelas pelo site.',
-      ]) : Promise.resolve(),
+        'Guarde este e-mail e o PDF anexado como comprovante da assinatura. Acompanhe suas parcelas pelo site.',
+      ], contractPdfAttachment(signed)) : Promise.resolve(),
       notifyAdminByEmail(`Contrato assinado — ${clientName}`, [
         'Olá!',
-        `${clientName} assinou digitalmente o contrato do empréstimo #${contract.loan_id} em ${fmtDateTimeBR(signedAt)}.`,
+        `${clientName} assinou digitalmente o contrato do empréstimo #${contract.loan_id} em ${fmtDateTimeBR(signedAt)}. O contrato assinado vai anexado em PDF.`,
         `Código de verificação do documento (hash SHA-256): ${contract.contract_hash}`,
-      ]),
+      ], contractPdfAttachment(signed)),
       notifyAdminPush('Contrato assinado', `${clientName} assinou o contrato do empréstimo #${contract.loan_id}.`),
     ]);
   } catch {}
@@ -3974,7 +4253,7 @@ function brevoBaseUrl() {
 function escapeHtml(s) {
   return String(s || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
 }
-async function sendNotificationEmail({ to, subject, text, html }) {
+async function sendNotificationEmail({ to, subject, text, html, attachments }) {
   try {
     if (!to || !validEmail(String(to).trim())) return { ok: false, skipped: true };
     const s = await getAppSettings();
@@ -3987,6 +4266,8 @@ async function sendNotificationEmail({ to, subject, text, html }) {
       textContent: text,
     };
     if (html) body.htmlContent = html;
+    // Anexo(s) em base64 (ex.: PDF do contrato), no formato do Brevo.
+    if (Array.isArray(attachments) && attachments.length) body.attachment = attachments;
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(), 8000);
     try {
@@ -4011,22 +4292,22 @@ async function sendNotificationEmail({ to, subject, text, html }) {
 }
 // Monta o e-mail a partir de parágrafos simples (texto + HTML com a
 // mesma mensagem, link do site e assinatura do negócio).
-function notificationEmail(to, subject, paragraphs) {
+function notificationEmail(to, subject, paragraphs, attachments) {
   const lines = [...paragraphs, `Acesse o site: ${SITE_URL}`, 'Agora Empréstimos'];
   const text = lines.join('\n\n');
   const html = '<div style="font-family:Arial,Helvetica,sans-serif;font-size:15px;line-height:1.5;color:#1a1a1a">'
     + paragraphs.map((p) => `<p>${escapeHtml(p)}</p>`).join('')
     + `<p><a href="${SITE_URL}">Acessar o site do Agora Empréstimos</a></p>`
     + '<p>Agora Empréstimos</p></div>';
-  return sendNotificationEmail({ to, subject, text, html });
+  return sendNotificationEmail({ to, subject, text, html, attachments });
 }
-async function notifyAdminByEmail(subject, paragraphs) {
+async function notifyAdminByEmail(subject, paragraphs, attachments) {
   let to = DEFAULT_BUSINESS_EMAIL;
   try {
     const s = await getAppSettings();
     if (s && s.email_admin) to = s.email_admin;
   } catch {}
-  return notificationEmail(to, subject, paragraphs);
+  return notificationEmail(to, subject, paragraphs, attachments);
 }
 // E-mail do cliente dono de um empréstimo (conta do cliente ou cadastro
 // manual), para o aviso de pagamento confirmado. Sem e-mail, não avisa.
@@ -4139,14 +4420,19 @@ route('POST', '/api/admin/email-settings/contract-test', async (req, res) => {
     start_date: todayStr(),
   };
   const contractText = await buildContractText(exampleApp, exampleLoan);
+  const exampleContract = {
+    loan_id: 'TESTE', status: 'pending', client_cpf: exampleApp.cpf,
+    contract_text: `CONTRATO DE TESTE — SEM VALOR CONTRATUAL\n\n${contractText}`,
+    contract_hash: crypto.createHash('sha256').update(contractText, 'utf8').digest('hex'),
+  };
   const r = await notificationEmail(to, '[TESTE] Contrato de empréstimo de exemplo — Agora Empréstimos', [
     'Olá!',
-    'Este é um CONTRATO DE TESTE do Agora Empréstimos, enviado pelo administrador para conferir como o contrato chega ao cliente por e-mail. Os dados abaixo são fictícios (exemplo de R$ 100,00 em 5 parcelas) e nenhum empréstimo foi criado.',
-    'Em um empréstimo real, o cliente recebe neste e-mail o link para assinar o contrato digitalmente. Neste teste não há link de assinatura válido — é só um exemplo, sem valor contratual.',
+    'Este é um CONTRATO DE TESTE do Agora Empréstimos, enviado pelo administrador para conferir como o contrato chega ao cliente por e-mail. Os dados abaixo são fictícios (exemplo de R$ 100,00 em 5 parcelas) e nenhum empréstimo foi criado. O contrato de exemplo também vai anexado em PDF, como no e-mail real do cliente.',
+    'Em um empréstimo real, o cliente recebe neste e-mail o PDF do contrato e o link para assinar o contrato digitalmente. Neste teste não há link de assinatura válido — é só um exemplo, sem valor contratual.',
     '----- INÍCIO DO CONTRATO DE TESTE -----',
     contractText,
     '----- FIM DO CONTRATO DE TESTE -----',
-  ]);
+  ], contractPdfAttachment(exampleContract, 'contrato-teste-agora-emprestimos.pdf'));
   if (!r.ok) return sendError(res, 400, 'Não foi possível enviar o contrato de teste. Confira a chave do Brevo e se o e-mail remetente está verificado no Brevo.');
   sendJSON(res, 200, { ok: true, sentTo: to });
 });
@@ -4446,22 +4732,97 @@ route('POST', '/api/push/test', async (req, res) => {
   sendJSON(res, 200, { ok: true, sent: r.sent || 1 });
 });
 
-// Contadores leves para a atualização automática do painel (polling):
-// só os números dos selos, sem carregar empréstimos nem listas.
+// Resumo ao vivo do painel do administrador (polling a cada 10s):
+// só contadores, totais e marcadores de novidade — sem listas nem dados
+// do cliente, e somente leitura (não gera cobrança nem envio; as
+// sincronizações do Asaas continuam manuais pelos botões). O campo
+// `version` muda quando qualquer número muda, para o painel saber se
+// precisa redesenhar a aba atual.
+async function adminLiveSummary() {
+  const count = async (sql, ...args) => (await db.prepare(sql).get(...args)).n;
+  const pending = await count("SELECT COUNT(*) AS n FROM loan_applications WHERE status = 'pending'");
+  const unseenPending = await count("SELECT COUNT(*) AS n FROM loan_applications WHERE status = 'pending' AND (seen_by_admin IS NULL OR seen_by_admin = 0)");
+  const unseenChatOrders = await count("SELECT COUNT(*) AS n FROM loan_applications WHERE status = 'pending' AND source = 'chat' AND (seen_by_admin IS NULL OR seen_by_admin = 0)");
+  const pendingRefunds = await count("SELECT COUNT(*) AS n FROM refund_requests WHERE status = 'pending'");
+  const counts = await applicationStatusCounts();
+  const latest = await db.prepare('SELECT MAX(id) AS id FROM loan_applications').get();
+  // Empréstimos/parcelas: vencidas, a receber hoje e total em aberto.
+  const activeLoans = await db.prepare("SELECT * FROM loans WHERE status = 'active'").all();
+  let overdueInstallments = 0, overdueAmount = 0, dueTodayAmount = 0, openAmount = 0;
+  for (const loan of activeLoans) {
+    const s = await loanSummary(loan);
+    overdueInstallments += s.installmentsDetail.filter((x) => x.status === 'overdue').length;
+    overdueAmount += s.overdue; dueTodayAmount += s.dueToday; openAmount += Math.max(0, s.remaining);
+  }
+  const receivedToday = round2((await db.prepare("SELECT COALESCE(SUM(amount),0) AS t FROM payments WHERE paid_at >= ?").get(todayStr() + 'T00:00:00')).t);
+  // Caixa: saldo atual e movimento de hoje.
+  const receivedMonth = round2((await db.prepare("SELECT COALESCE(SUM(amount),0) AS t FROM payments WHERE paid_at >= ?").get(todayStr().slice(0, 8) + '01T00:00:00')).t);
+  const cashBalance = round2((await db.prepare("SELECT COALESCE(SUM(CASE WHEN type='in' THEN amount ELSE -amount END),0) AS t FROM cash_entries").get()).t);
+  const cashTodayIn = round2((await db.prepare("SELECT COALESCE(SUM(amount),0) AS t FROM cash_entries WHERE type='in' AND date >= ?").get(todayStr())).t);
+  const cashTodayOut = round2((await db.prepare("SELECT COALESCE(SUM(amount),0) AS t FROM cash_entries WHERE type='out' AND date >= ?").get(todayStr())).t);
+  // Contratos aguardando assinatura.
+  const pendingContracts = await count("SELECT COUNT(*) AS n FROM loan_contracts WHERE status = 'pending'");
+  // Atendimento: conversas cuja última mensagem é do cliente (aguardando
+  // retorno) + marcador da conversa mais recente para detectar mensagem nova.
+  const chats = await db.prepare('SELECT messages, updated_at FROM support_chats').all();
+  let waitingChats = 0, latestSupportAt = '';
+  for (const c of chats) {
+    if (c.updated_at > latestSupportAt) latestSupportAt = c.updated_at;
+    try {
+      const msgs = JSON.parse(c.messages || '[]');
+      const last = msgs[msgs.length - 1];
+      if (last && last.role === 'user') waitingChats++;
+    } catch {}
+  }
+  // Asaas: conexão e pendências (só leitura do banco local).
+  const asaasSettings = await getAsaasSettings().catch(() => null);
+  const pendingCharges = await count("SELECT COUNT(*) AS n FROM installment_charges WHERE provider = 'asaas' AND UPPER(COALESCE(provider_status,'PENDING')) IN ('PENDING','OVERDUE')");
+  const overdueCharges = await count("SELECT COUNT(*) AS n FROM installment_charges WHERE provider = 'asaas' AND UPPER(COALESCE(provider_status,'')) = 'OVERDUE'");
+  const failedTransfers = await count("SELECT COUNT(*) AS n FROM loan_transfers WHERE status = 'failed'");
+  const pendingTransfers = await count("SELECT COUNT(*) AS n FROM loan_transfers WHERE status = 'pending'");
+  const clients = await count('SELECT COUNT(*) AS n FROM clients');
+  const latestPayment = await db.prepare('SELECT MAX(id) AS id FROM payments').get();
+  const latestCash = await db.prepare('SELECT MAX(id) AS id FROM cash_entries').get();
+  const latestRefund = await db.prepare('SELECT MAX(id) AS id FROM refund_requests').get();
+  const summary = {
+    ok: true,
+    pending, unseenPending, unseenChatOrders, pendingRefunds, counts,
+    awaitingAcceptance: counts.awaitingAcceptance,
+    latestApplicationId: latest && latest.id ? latest.id : 0,
+    activeLoans: activeLoans.length,
+    overdueInstallments, overdueAmount: round2(overdueAmount),
+    dueTodayAmount: round2(dueTodayAmount), openAmount: round2(openAmount),
+    receivedToday, receivedMonth, cashBalance, cashTodayIn, cashTodayOut,
+    delinquencyRate: openAmount > 0 ? round2((overdueAmount / openAmount) * 100) : 0,
+    pendingContracts, waitingChats, supportChats: chats.length, latestSupportAt,
+    asaasConnected: !!(asaasSettings && asaasSettings.api_key),
+    asaasEnvironment: asaasSettings ? asaasSettings.environment : null,
+    pendingCharges, overdueCharges, failedTransfers, pendingTransfers,
+    clients,
+    latestPaymentId: latestPayment && latestPayment.id ? latestPayment.id : 0,
+    latestCashEntryId: latestCash && latestCash.id ? latestCash.id : 0,
+    latestRefundId: latestRefund && latestRefund.id ? latestRefund.id : 0,
+    updatedAt: nowISO(),
+  };
+  summary.version = [
+    summary.pending, summary.unseenPending, summary.awaitingAcceptance, summary.counts.total,
+    summary.latestApplicationId, summary.pendingRefunds, summary.latestRefundId,
+    summary.activeLoans, summary.overdueInstallments, summary.overdueAmount,
+    summary.dueTodayAmount, summary.openAmount, summary.receivedToday,
+    summary.cashBalance, summary.latestCashEntryId, summary.latestPaymentId,
+    summary.pendingContracts, summary.waitingChats, summary.latestSupportAt,
+    summary.pendingCharges, summary.overdueCharges, summary.failedTransfers,
+    summary.pendingTransfers, summary.clients, summary.asaasConnected ? 1 : 0,
+  ].join('|');
+  return summary;
+}
 route('GET', '/api/admin/badges', async (req, res) => {
   const a = await adminFromSession(req, res); if (!a) return;
-  const pending = (await db.prepare("SELECT COUNT(*) AS n FROM loan_applications WHERE status = 'pending'").get()).n;
-  const unseenPending = (await db.prepare("SELECT COUNT(*) AS n FROM loan_applications WHERE status = 'pending' AND (seen_by_admin IS NULL OR seen_by_admin = 0)").get()).n;
-  const unseenChatOrders = (await db.prepare("SELECT COUNT(*) AS n FROM loan_applications WHERE status = 'pending' AND source = 'chat' AND (seen_by_admin IS NULL OR seen_by_admin = 0)").get()).n;
-  const pendingRefunds = (await db.prepare("SELECT COUNT(*) AS n FROM refund_requests WHERE status = 'pending'").get()).n;
-  const latest = await db.prepare('SELECT MAX(id) AS id FROM loan_applications').get();
-  // Contagens por situação para os contadores das sub-abas de Pedidos,
-  // atualizados no mesmo polling leve (só números, sem dados do cliente).
-  const counts = await applicationStatusCounts();
-  sendJSON(res, 200, {
-    ok: true, pending, unseenPending, unseenChatOrders, pendingRefunds, counts,
-    latestApplicationId: latest && latest.id ? latest.id : 0,
-  });
+  sendJSON(res, 200, await adminLiveSummary());
+});
+route('GET', '/api/admin/live-summary', async (req, res) => {
+  const a = await adminFromSession(req, res); if (!a) return;
+  sendJSON(res, 200, await adminLiveSummary());
 });
 
 route('POST', '/api/update-admin-account', async (req, res) => {
@@ -4986,6 +5347,7 @@ function contractPageHTML(contract) {
          ? `<span class="badge ok">Contrato assinado ✓</span> Assinado em ${escapeHtml(fmtDateTimeBR(contract.signed_at))} por ${escapeHtml(contract.signed_name || '')} (CPF ${escapeHtml(fmtCPF(contract.signed_cpf || ''))}).`
          : '<span class="badge wait">Aguardando assinatura</span> Leia o contrato completo abaixo e assine digitalmente no fim da página.'}</p>
        <p class="small">Código de verificação do documento (hash SHA-256):<br><code>${escapeHtml(contract.contract_hash)}</code></p>
+       <p><a class="btn-pdf" href="/contrato/${contract.token}/pdf">Baixar contrato em PDF</a></p>
        <pre class="contract">${escapeHtml(contract.contract_text)}</pre>
        ${signed
          ? `<div class="ok-box"><strong>Assinatura registrada.</strong><br>Assinado em ${escapeHtml(fmtDateTimeBR(contract.signed_at))} por ${escapeHtml(contract.signed_name || '')} (CPF ${escapeHtml(fmtCPF(contract.signed_cpf || ''))}).<br>Código de verificação (hash SHA-256): <code>${escapeHtml(contract.contract_hash)}</code></div>`
@@ -5055,6 +5417,8 @@ label.check input{width:20px;height:20px;margin-top:2px;flex:0 0 auto}
 .btn{background:var(--green);color:#fff;border:0;border-radius:10px;padding:13px 20px;font-size:16px;font-weight:700;cursor:pointer;width:100%}
 .btn:hover{background:var(--green-d)}
 .btn[disabled]{opacity:.6;cursor:wait}
+.btn-pdf{display:inline-block;background:#fff;color:var(--green-d);border:2px solid var(--green);border-radius:10px;padding:11px 18px;font-size:15px;font-weight:700;text-decoration:none}
+.btn-pdf:hover{background:#e7f6ec}
 .ok-box{background:#e7f6ec;color:var(--green-d);border:1px solid #bfe6cc;border-radius:10px;padding:14px;margin:14px 0;line-height:1.6}
 .err-box{background:#fdecea;color:var(--red);border:1px solid #f5c6c0;border-radius:10px;padding:12px;margin:12px 0}
 footer{text-align:center;color:var(--muted);font-size:13px;padding:18px}
@@ -5076,6 +5440,13 @@ async function handleContractPage(req, res, token) {
     'Cache-Control': 'no-store',
   });
   res.end(html);
+}
+// PDF público do contrato pelo mesmo token do link de assinatura
+// (download antes e depois de assinar). Token inválido = 404.
+async function handleContractPdf(req, res, token) {
+  const contract = await db.prepare('SELECT * FROM loan_contracts WHERE token = ?').get(token);
+  if (!contract) return sendError(res, 404, 'Contrato não encontrado. Confira o link recebido por e-mail.');
+  sendContractPdf(res, contract);
 }
 
 // ------------------------------------------------------- arquivos estáticos
@@ -5103,7 +5474,13 @@ async function handleRequest(req, res) {
       await m.handler(req, res, m.params);
       return;
     }
-    // Página pública de assinatura do contrato (link enviado por e-mail).
+    // Página pública de assinatura do contrato (link enviado por e-mail)
+    // e o PDF do contrato pelo mesmo token.
+    const contractPdfMatch = /^\/contrato\/([A-Za-z0-9_-]+)\/pdf\/?$/.exec(pathname);
+    if (contractPdfMatch && req.method === 'GET') {
+      await handleContractPdf(req, res, decodeURIComponent(contractPdfMatch[1]));
+      return;
+    }
     const contractMatch = /^\/contrato\/([A-Za-z0-9_-]+)\/?$/.exec(pathname);
     if (contractMatch && req.method === 'GET') {
       await handleContractPage(req, res, decodeURIComponent(contractMatch[1]));

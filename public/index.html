@@ -256,7 +256,7 @@ code.pix{background:#f1f5f2;border:1px solid var(--border);border-radius:8px;pad
 <script>
 'use strict';
 // ------------------------------------------------------------------ estado
-const state = { token: localStorage.getItem('ae_token') || '', role: '', name: '', hasAdmin: null, adminTab: 'hoje', clientTab: 'solicitar', cashPeriod: 'all', apps: [], lastAppsAt: null, seenAppIds: new Set(), summary: null, loans: [], clients: [], asaas: null, asaasCustomerCpf: '', chatMessages: [], supportTopics: [], flashMsg: '', appsQuery: '', appsTab: 'pendentes', appsCounts: null, clientsQuery: '', adminBadges: null, adminQuery: '', adminLiveAt: 0, adminLivePending: false };
+const state = { token: localStorage.getItem('ae_token') || '', role: '', name: '', hasAdmin: null, adminTab: 'hoje', clientTab: 'solicitar', cashPeriod: 'all', apps: [], lastAppsAt: null, seenAppIds: new Set(), summary: null, loans: [], clients: [], asaas: null, asaasCustomerCpf: '', chatMessages: [], supportTopics: [], flashMsg: '', appsQuery: '', appsTab: 'pendentes', appsCounts: null, clientsQuery: '', adminBadges: null, adminQuery: '', adminLiveAt: 0, adminLivePending: false, adminBadgesUpdatedAt: '' };
 const $ = (s, el) => (el || document).querySelector(s);
 const $$ = (s, el) => Array.from((el || document).querySelectorAll(s));
 const BRL = (n) => Number(n || 0).toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' });
@@ -1728,6 +1728,9 @@ const ADMIN_TABS = [
 function goAdminTab(tab, appsTab) {
   state.adminTab = tab;
   if (appsTab) state.appsTab = appsTab;
+  // Entrar em Pedidos sempre mostra a lista do selo: busca antiga limpa
+  // (busca esquecida escondia os pedidos e parecia selo fantasma).
+  if (tab === 'pedidos') state.appsQuery = '';
   renderAdmin($('#app'));
 }
 async function renderAdmin(app) {
@@ -1746,13 +1749,20 @@ async function renderAdmin(app) {
   <div id="admin-news"></div>
   <div id="admin-body"></div>`;
   showFlash();
-  updateAdminBadges(state.adminBadges || state.summary);
-  $$('.tabs.admin-tabs button', app).forEach((b) => b.onclick = () => { state.adminTab = b.dataset.t; renderAdmin(app); });
+  // Selos começam ocultos e só aparecem com número fresco do servidor:
+  // pintar o selo antigo antes da busca criava "notificação" de pedido
+  // que já não existia quando a lista abria.
+  $$('.tabs.admin-tabs button', app).forEach((b) => b.onclick = () => {
+    state.adminTab = b.dataset.t;
+    if (state.adminTab === 'pedidos') { state.appsTab = 'pendentes'; state.appsQuery = ''; }
+    renderAdmin(app);
+  });
   bindAdminGlobalSearch();
   startAdminPolling();
   const body = $('#admin-body');
   try { state.summary = await api('/api/summary'); } catch {}
-  try { state.adminBadges = await api('/api/admin/live-summary'); updateAdminBadges(state.adminBadges); markAdminLive(); } catch { updateAdminBadges(state.summary); }
+  try { updateAdminBadges(await api('/api/admin/live-summary')); markAdminLive(); }
+  catch { if (state.summary) updateAdminBadges(state.summary); else clearAdminBadges(); }
   if (state.adminTab === 'hoje') renderAdminHoje(body);
   else if (state.adminTab === 'pedidos') renderAdminPedidos(body);
   else if (state.adminTab === 'emprestimos') renderAdminLoans(body);
@@ -1769,28 +1779,52 @@ async function renderAdmin(app) {
 // modal aberto ou campo focado.
 function updateAdminBadges(b) {
   if (!b) return;
-  const set = (tab, value, warn) => {
+  // Resposta antiga (rede lenta) nunca ressuscita selo já limpo por uma
+  // resposta mais nova: só aplica resumo com carimbo >= último aplicado.
+  if (b.updatedAt && state.adminBadgesUpdatedAt && b.updatedAt < state.adminBadgesUpdatedAt) return;
+  if (b.updatedAt) state.adminBadgesUpdatedAt = b.updatedAt;
+  // Atualização parcial (ex.: lista de pedidos) mescla com o último
+  // resumo completo em vez de zerar os selos das outras abas.
+  const merged = { ...(state.adminBadges || {}), ...b };
+  state.adminBadges = merged;
+  const set = (tab, value, warn, title) => {
     const el = document.getElementById('tab-badge-' + tab);
     if (!el) return;
     el.textContent = value ? String(value) : '';
     el.className = 'tab-badge' + (warn ? ' warn' : '');
     el.style.display = value ? '' : 'none';
-    el.title = value ? `${value} item(ns) aguardando você nesta aba` : '';
+    el.title = value ? (title || `${value} item(ns) aguardando você nesta aba`) : '';
   };
-  set('pedidos', b.unseenPending ? `⚠ ${b.unseenPending}` : (b.pending || 0), !!b.unseenPending);
-  set('emprestimos', b.overdueInstallments || 0);
-  set('clientes', b.pendingContracts || 0, true);
-  set('asaas', (b.failedTransfers || 0) + (b.overdueCharges || 0));
-  set('atendimento', (b.pendingRefunds || 0) + (b.waitingChats || 0), !!(b.pendingRefunds || b.waitingChats));
-  set('hoje', (b.unseenPending || 0) + (b.pendingRefunds || 0), true);
+  // Selo de Pedidos = total de pedidos pendentes (o mesmo número da
+  // sub-aba Pendentes e da lista). Antes mostrava só os não vistos
+  // (⚠ 2) e não batia com os pedidos visíveis. Zero = selo some.
+  const pendingApps = (merged.counts && merged.counts.pending !== undefined)
+    ? merged.counts.pending : (merged.pending || 0);
+  set('pedidos', pendingApps, !!merged.unseenPending,
+    merged.unseenPending
+      ? `${pendingApps} pedido(s) pendente(s), ${merged.unseenPending} novo(s) não visto(s)`
+      : `${pendingApps} pedido(s) pendente(s) de análise`);
+  set('emprestimos', merged.overdueInstallments || 0);
+  set('clientes', merged.pendingContracts || 0, true);
+  set('asaas', (merged.failedTransfers || 0) + (merged.overdueCharges || 0));
+  set('atendimento', (merged.pendingRefunds || 0) + (merged.waitingChats || 0), !!(merged.pendingRefunds || merged.waitingChats));
+  set('hoje', (merged.unseenPending || 0) + (merged.pendingRefunds || 0), true);
   // Contadores das sub-abas de Pedidos (mesmo resumo ao vivo).
-  if (b.counts) {
-    state.appsCounts = b.counts;
+  if (merged.counts) {
+    state.appsCounts = merged.counts;
     document.querySelectorAll('[data-apps-count]').forEach((el) => {
-      const v = b.counts[el.dataset.appsCount];
+      const v = merged.counts[el.dataset.appsCount];
       if (v !== undefined) el.textContent = v;
     });
   }
+}
+// Sem resposta fresca do servidor, nenhum selo fica na tela: selo velho
+// é pior que selo nenhum (parece pedido que não existe).
+function clearAdminBadges() {
+  state.adminBadges = null;
+  document.querySelectorAll('.tab-badge').forEach((el) => {
+    el.textContent = ''; el.style.display = 'none'; el.title = '';
+  });
 }
 function markAdminLive() {
   state.adminLiveAt = Date.now();
@@ -1927,7 +1961,6 @@ function startAdminPolling() {
     try {
       const b = await api('/api/admin/live-summary');
       const prev = state.adminBadges;
-      state.adminBadges = b;
       updateAdminBadges(b);
       markAdminLive();
       if (!prev || !prev.version) return;
@@ -1937,18 +1970,24 @@ function startAdminPolling() {
       if (b.latestSupportAt && prev.latestSupportAt && b.latestSupportAt > prev.latestSupportAt) news.push('Mensagem nova no atendimento 💬');
       if ((b.latestPaymentId || 0) > (prev.latestPaymentId || 0)) news.push('Pagamento registrado 💰');
       if (news.length) showAdminToast(news.join(' · '));
-      if (b.version === prev.version) return;
       const typing = document.activeElement && ['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement.tagName);
       const modalOpen = ($('#modal') && $('#modal').classList.contains('open'))
         || document.getElementById('reject-modal');
       if (typing || modalOpen) {
-        if (news.length) showAdminNews('Há novidades: ' + news.join(' '));
-        state.adminLivePending = true;
+        // Adia o redesenho, mas marca pendência: quando o modal fechar /
+        // parar de digitar, o próximo ciclo redesenha mesmo sem mudança
+        // nova (antes a pendência nunca era consumida e a lista ficava
+        // velha atrás do selo atualizado).
+        if (b.version !== prev.version) {
+          if (news.length) showAdminNews('Há novidades: ' + news.join(' '));
+          state.adminLivePending = true;
+        }
         return;
       }
+      if (b.version === prev.version && !state.adminLivePending) return;
       state.adminLivePending = false;
       refreshAdminBody();
-    } catch {}
+    } catch { clearAdminBadges(); }
   }, ADMIN_LIVE_MS);
 }
 
@@ -2031,13 +2070,23 @@ async function loadApps() {
   const now = new Date();
   r.applications.forEach((a) => { if (!state.seenAppIds.has(a.id)) state.seenAppIds.add(a.id); });
   state.apps = r.applications;
-  state.appsMeta = { unseenPending: r.unseenPending || 0, unseenChatOrders: r.unseenChatOrders || 0, pendingRefunds: r.pendingRefunds || 0 };
+  // Não vistos e contadores saem da própria lista carregada: selo,
+  // sub-abas e itens visíveis são o mesmo número, sempre.
+  const counts = {
+    pending: r.applications.filter((a) => a.status === 'pending').length,
+    awaitingAcceptance: r.applications.filter((a) => a.status === 'awaiting_acceptance').length,
+    approved: r.applications.filter((a) => a.status === 'approved').length,
+    rejected: r.applications.filter((a) => a.status === 'rejected' || a.status === 'cancelled').length,
+    total: r.applications.length,
+  };
+  const unseenPending = r.applications.filter((a) => a.status === 'pending' && !a.seenByAdmin).length;
+  const unseenChatOrders = r.applications.filter((a) => a.status === 'pending' && !a.seenByAdmin && a.source === 'chat').length;
+  state.appsMeta = { unseenPending, unseenChatOrders, pendingRefunds: r.pendingRefunds || 0 };
   state.lastAppsAt = now;
   updateAdminBadges({
-    pending: r.applications.filter((a) => a.status === 'pending').length,
-    unseenPending: r.unseenPending || 0,
-    pendingRefunds: r.pendingRefunds || 0,
-    counts: r.counts || null,
+    pending: counts.pending, unseenPending, unseenChatOrders,
+    pendingRefunds: r.pendingRefunds || 0, counts,
+    updatedAt: r.updatedAt || undefined,
   });
   return r.applications;
 }
@@ -2110,7 +2159,7 @@ async function renderAdminPedidos(body) {
       pending: state.apps.filter((a) => a.status === 'pending').length,
       awaitingAcceptance: state.apps.filter((a) => a.status === 'awaiting_acceptance').length,
       approved: state.apps.filter((a) => a.status === 'approved').length,
-      rejected: state.apps.filter((a) => a.status === 'rejected').length,
+      rejected: state.apps.filter((a) => a.status === 'rejected' || a.status === 'cancelled').length,
       total: state.apps.length,
     };
     state.appsCounts = counts;
@@ -2127,7 +2176,8 @@ async function renderAdminPedidos(body) {
     const q = state.appsQuery.trim().toLowerCase();
     const qDigits = onlyDigits(q);
     const shown = state.apps.filter((a) => {
-      if (active[3] && a.status !== active[3]) return false;
+      if (active[0] === 'recusados') { if (a.status !== 'rejected' && a.status !== 'cancelled') return false; }
+      else if (active[3] && a.status !== active[3]) return false;
       if (!q) return true;
       return a.full_name.toLowerCase().includes(q)
         || (qDigits && onlyDigits(a.cpf).includes(qDigits))
@@ -2141,7 +2191,7 @@ async function renderAdminPedidos(body) {
       todos: 'Nenhum pedido ainda.',
     }[state.appsTab] || 'Nenhum pedido aqui.';
     $('#apps-list').innerHTML = shown.length === 0
-      ? `<div class="empty-state">${q ? '🔎 Nenhum pedido encontrado com essa busca nesta aba.' : emptyText}</div>`
+      ? `<div class="empty-state">${q ? '🔎 Nenhum pedido encontrado com essa busca nesta aba. <button class="btn ghost sm" id="btn-clear-apps-search">Limpar busca</button>' : emptyText}</div>`
       : shown.map((a) => {
       const isNew = a.status === 'pending' && (Date.now() - new Date(a.createdAt).getTime()) < 60000;
       const approvedLine = a.approvedAmount
@@ -2189,10 +2239,16 @@ async function renderAdminPedidos(body) {
       catch (err) { showErr(err.message); await loadApps(); draw(); }
     }));
   };
-  $$('[data-apps-tab]', body).forEach((b) => b.onclick = () => { state.appsTab = b.dataset.appsTab; draw(); });
-  $('#btn-refresh-apps').onclick = (e) => withBusy(e.currentTarget, async () => { await loadApps(); draw(); });
-  $('#apps-search').addEventListener('input', (e) => { state.appsQuery = e.target.value; draw(); });
-  await loadApps(); draw();
+  const bindClearSearch = () => {
+    const btn = document.getElementById('btn-clear-apps-search');
+    if (btn) btn.onclick = () => { state.appsQuery = ''; const inp = $('#apps-search'); if (inp) inp.value = ''; draw(); };
+  };
+  bindClearSearch();
+  const drawAndBind = () => { draw(); bindClearSearch(); };
+  $$('[data-apps-tab]', body).forEach((b) => b.onclick = () => { state.appsTab = b.dataset.appsTab; drawAndBind(); });
+  $('#btn-refresh-apps').onclick = (e) => withBusy(e.currentTarget, async () => { await loadApps(); drawAndBind(); });
+  $('#apps-search').addEventListener('input', (e) => { state.appsQuery = e.target.value; drawAndBind(); });
+  await loadApps(); drawAndBind();
 }
 
 async function openApplicationDetail(id) {

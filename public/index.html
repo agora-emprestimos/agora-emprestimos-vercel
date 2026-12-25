@@ -103,6 +103,22 @@ code.pix{background:#f1f5f2;border:1px solid var(--border);border-radius:8px;pad
 .auth-sim::before{content:"";display:block;height:6px;width:56px;border-radius:99px;background:var(--gold);margin-bottom:14px}
 @media(max-width:640px){.auth{padding:28px 12px 44px}.auth .card{padding:22px 18px}.auth-hero-name{font-size:28px}}
 .hidden{display:none!important}
+/* ---------- solicitação guiada (passos + documentos) ---------- */
+.steps{display:flex;gap:8px;margin:12px 0 4px;flex-wrap:wrap}
+.step-pill{flex:1;min-width:100px;text-align:center;padding:8px;border-radius:999px;border:1px solid var(--border);background:#fff;font-size:13px;font-weight:700;color:var(--muted)}
+.step-pill.active{background:var(--green);color:#fff;border-color:var(--green)}
+.step-pill.done{background:#e7f6ec;color:var(--green-d);border-color:#bfe6cc}
+.progress{height:8px;background:#e3eee7;border-radius:99px;overflow:hidden;margin:8px 0 14px}
+.progress i{display:block;height:100%;background:var(--green);border-radius:99px;transition:width .25s}
+.doc-card{border:1.5px solid var(--border);border-radius:12px;padding:16px;margin:12px 0;background:#fbfdfb}
+.doc-card h3{color:var(--green-d)}
+.doc-rules{margin:8px 0;padding-left:18px;color:#3d4f45;font-size:14px;line-height:1.55}
+.upload-area{display:block;border:2px dashed var(--green);border-radius:12px;padding:22px 14px;text-align:center;color:var(--green-d);font-weight:700;cursor:pointer;background:#f2faf5;font-size:15px;margin:10px 0 0}
+.upload-area:hover{background:#e7f6ec}
+.upload-area input{display:none}
+.doc-saved{background:#e7f6ec;border:1px solid #bfe6cc;color:var(--green-d);border-radius:8px;padding:10px;margin:10px 0;font-size:14px}
+.doc-chosen{background:#fff8e1;border:1px solid #f2d98c;color:#6b5200;border-radius:8px;padding:10px;margin:10px 0 0;font-size:14px;word-break:break-all}
+.review-box{background:#f2faf5;border:1px solid #cfe3d6;border-radius:12px;padding:14px;margin:12px 0;line-height:1.7}
 </style>
 </head>
 <body>
@@ -486,13 +502,56 @@ async function renderClient(app) {
   }
 }
 
-function proofInputHTML() {
-  return `<label>Comprovante de endereço (foto ou PDF) ${myData.profile && myData.profile.hasProof ? '— já existe um comprovante salvo, só envie outro se quiser trocar' : ''}</label>
-  <input type="file" id="f-proof" accept="image/*,.pdf">`;
+// Documentos da solicitação, guiados um por vez (como no cadastro do
+// Al Hayat): progresso "Documento X de 3", regras claras de cada um, área
+// grande de toque para enviar e reaproveitamento do arquivo já salvo.
+const DOC_DEFS = [
+  { key: 'idDocument', inputId: 'f-id-document', title: 'Documento com foto (RG ou CNH)', accept: 'image/*,.pdf',
+    sendLabel: 'Toque para enviar o documento',
+    rules: ['Foto legível, sem reflexo e sem cortar as bordas.', 'Mostre a frente e o verso, quando possível.', 'Vale RG ou CNH, físico ou digital — foto ou PDF, até 3 MB.'],
+    savedFlag: 'hasIdDocument', savedName: 'idDocumentFileName', savedLabel: 'Documento de identificação já salvo',
+    missingMsg: 'Envie o documento de identificação com foto (RG ou CNH).' },
+  { key: 'proof', inputId: 'f-proof', title: 'Comprovante de endereço', accept: 'image/*,.pdf',
+    sendLabel: 'Toque para enviar o comprovante',
+    rules: ['No seu nome — não vale no nome de pai, mãe ou outra pessoa.', 'Com o mesmo endereço que você informou no cadastro.', 'Recente, dos últimos 3 meses (conta de luz, água, telefone ou internet).', 'Foto ou PDF, até 3 MB.'],
+    savedFlag: 'hasProof', savedName: 'proofFileName', savedLabel: 'Comprovante de endereço já salvo',
+    missingMsg: 'Envie o comprovante de endereço (foto ou PDF).' },
+  { key: 'selfie', inputId: 'f-selfie', title: 'Selfie com o documento', accept: 'image/*',
+    sendLabel: 'Toque para enviar a selfie',
+    rules: ['Você segurando o documento, com o rosto visível.', 'Boa iluminação, sem óculos escuros ou boné.', 'Se o celular avisar “memória insuficiente”, tire a selfie pela câmera do celular e depois escolha a foto na galeria.', 'Foto de até 3 MB.'],
+    savedFlag: 'hasSelfie', savedName: 'selfieFileName', savedLabel: 'Selfie com o documento já salva',
+    missingMsg: 'Envie a selfie segurando o documento, com o rosto visível.' },
+];
+function docCardHTML(def, idx, total) {
+  const p = myData.profile || {};
+  const saved = !!p[def.savedFlag];
+  return `<div class="doc-card" data-doc-card="${def.key}">
+    <p class="small" style="font-weight:700">Documento ${idx + 1} de ${total}</p>
+    <h3>${def.title}</h3>
+    <ul class="doc-rules">${def.rules.map((r) => `<li>${r}</li>`).join('')}</ul>
+    ${saved ? `<div class="doc-saved">✓ ${def.savedLabel}${p[def.savedName] ? ': ' + esc(p[def.savedName]) : ''}. Você pode manter esse arquivo ou enviar outro para trocar.</div>` : ''}
+    <label class="upload-area" for="${def.inputId}">📎 ${saved ? 'Toque para trocar o arquivo' : def.sendLabel}<input type="file" id="${def.inputId}" accept="${def.accept}"></label>
+    <div class="doc-chosen hidden" id="chosen-${def.key}"></div>
+  </div>`;
 }
-function idDocumentInputHTML() {
-  return `<label>Documento de identificação com foto (RG ou CNH) ${myData.profile && myData.profile.hasIdDocument ? '— já existe um documento salvo, só envie outro se quiser trocar' : ''}</label>
-  <input type="file" id="f-id-document" accept="image/*">`;
+function bindDocCards(root) {
+  DOC_DEFS.forEach((def) => {
+    const input = root.querySelector('#' + def.inputId);
+    if (!input) return;
+    input.addEventListener('change', () => {
+      const box = root.querySelector('#chosen-' + def.key);
+      if (!box) return;
+      if (input.files && input.files[0]) {
+        box.textContent = 'Arquivo escolhido: ' + input.files[0].name + ' — toque na área acima se quiser trocar.';
+        box.classList.remove('hidden');
+      } else { box.textContent = ''; box.classList.add('hidden'); }
+    });
+  });
+}
+function docReady(root, def) {
+  const input = root.querySelector('#' + def.inputId);
+  const p = myData.profile || {};
+  return !!((input && input.files && input.files[0]) || p[def.savedFlag]);
 }
 async function readProofFile(input) {
   if (!input.files || !input.files[0]) return null;
@@ -508,6 +567,11 @@ async function readProofFile(input) {
 
 function renderClientRequest(body) {
   const p = myData.profile || {};
+  // Solicitação guiada em 3 passos (Dados → Documentos → Revisão), com os
+  // documentos um por vez. Voltar/avançar não perde nada do que foi
+  // preenchido: tudo fica no mesmo formulário, só a seção visível muda.
+  let step = 1;
+  let docIdx = 0;
   body.innerHTML = `
   <div class="card info-card">
     <h3>Sobre o empréstimo</h3>
@@ -516,35 +580,58 @@ function renderClientRequest(body) {
   <div class="card">
     <h2>Solicitar empréstimo</h2>
     <p class="small">De R$ 10,00 a R$ 500,00, sob análise de crédito. ${myData.limit && myData.limit.amount ? `Seu limite aprovado é ${BRL(myData.limit.amount)}.` : ''}</p>
+    <div class="steps">
+      <div class="step-pill" id="pill-1">Passo 1 de 3: Dados</div>
+      <div class="step-pill" id="pill-2">Passo 2 de 3: Documentos</div>
+      <div class="step-pill" id="pill-3">Passo 3 de 3: Revisão</div>
+    </div>
+    <div class="progress"><i id="req-progress" style="width:33%"></i></div>
     <div id="msg2"></div>
     <form id="f-req">
-      <div class="grid2">
-        <div><label>Valor (R$)</label><input name="amount" type="number" min="10" max="500" step="0.01" required value="100"></div>
-        <div><label>Nº de parcelas diárias (5 a 60)</label><input name="installments" type="number" min="5" max="60" required value="5"></div>
+      <div id="req-step-1">
+        <div class="grid2">
+          <div><label>Valor (R$)</label><input name="amount" type="number" min="10" max="500" step="0.01" required value="100"></div>
+          <div><label>Nº de parcelas diárias (5 a 60)</label><input name="installments" type="number" min="5" max="60" required value="5"></div>
+        </div>
+        <p id="req-sim" style="font-weight:700"></p>
+        <div class="grid2">
+          <div><label>Nome completo</label><input name="fullName" required value="${esc(myData.account.name)}"></div>
+          <div><label>CPF</label><input name="cpf" required value="${esc(fmtCPF(myData.account.cpf))}"></div>
+          <div><label>E-mail</label><input name="email" type="email" required value="${esc(myData.account.email)}"></div>
+          <div><label>Telefone</label><input name="phone" required value="${esc(myData.account.phone)}"></div>
+          <div><label>CEP</label><input name="addressCep" required value="${esc(p.addressCep || '')}"></div>
+          <div><label>Rua</label><input name="addressStreet" required value="${esc(p.addressStreet || '')}"></div>
+          <div><label>Número</label><input name="addressNumber" required value="${esc(p.addressNumber || '')}"></div>
+          <div><label>Complemento</label><input name="addressComplement" value="${esc(p.addressComplement || '')}"></div>
+          <div><label>Bairro</label><input name="addressNeighborhood" required value="${esc(p.addressNeighborhood || '')}"></div>
+          <div><label>Cidade</label><input name="addressCity" required value="${esc(p.addressCity || '')}"></div>
+          <div><label>Estado (UF)</label><input name="addressState" required maxlength="2" value="${esc(p.addressState || '')}"></div>
+          <div><label>Chave Pix para o depósito</label><input name="pixKey" required value="${esc(p.pixKey || '')}"></div>
+          ${p.birthDate ? '' : `<div><label>Data de nascimento</label><input name="birthDate" type="date" required></div>`}
+        </div>
+        ${p.birthDate ? '' : '<p class="small">Complete sua data de nascimento para enviar o pedido. O empréstimo é só para maiores de 18 anos.</p>'}
+        <div style="margin-top:14px"><button class="btn" type="button" id="btn-req-to-docs">Continuar para os documentos</button></div>
       </div>
-      <p id="req-sim" style="font-weight:700"></p>
-      <div class="grid2">
-        <div><label>Nome completo</label><input name="fullName" required value="${esc(myData.account.name)}"></div>
-        <div><label>CPF</label><input name="cpf" required value="${esc(fmtCPF(myData.account.cpf))}"></div>
-        <div><label>E-mail</label><input name="email" type="email" required value="${esc(myData.account.email)}"></div>
-        <div><label>Telefone</label><input name="phone" required value="${esc(myData.account.phone)}"></div>
-        <div><label>CEP</label><input name="addressCep" required value="${esc(p.addressCep || '')}"></div>
-        <div><label>Rua</label><input name="addressStreet" required value="${esc(p.addressStreet || '')}"></div>
-        <div><label>Número</label><input name="addressNumber" required value="${esc(p.addressNumber || '')}"></div>
-        <div><label>Complemento</label><input name="addressComplement" value="${esc(p.addressComplement || '')}"></div>
-        <div><label>Bairro</label><input name="addressNeighborhood" required value="${esc(p.addressNeighborhood || '')}"></div>
-        <div><label>Cidade</label><input name="addressCity" required value="${esc(p.addressCity || '')}"></div>
-        <div><label>Estado (UF)</label><input name="addressState" required maxlength="2" value="${esc(p.addressState || '')}"></div>
-        <div><label>Chave Pix para o depósito</label><input name="pixKey" required value="${esc(p.pixKey || '')}"></div>
-        ${p.birthDate ? '' : `<div><label>Data de nascimento</label><input name="birthDate" type="date" required></div>`}
+      <div id="req-step-2" class="hidden">
+        <p class="small">São 3 documentos, todos obrigatórios. Envie um de cada vez, seguindo as regras de cada um. Documento já salvo pode ser mantido, sem enviar de novo.</p>
+        ${DOC_DEFS.map((def, i) => docCardHTML(def, i, DOC_DEFS.length)).join('')}
+        <div class="row" style="margin-top:14px">
+          <button class="btn ghost" type="button" id="btn-doc-back">Voltar</button>
+          <button class="btn" type="button" id="btn-doc-next">Continuar</button>
+        </div>
       </div>
-      ${p.birthDate ? '' : '<p class="small">Complete sua data de nascimento para enviar o pedido. O empréstimo é só para maiores de 18 anos.</p>'}
-      ${proofInputHTML()}
-      ${idDocumentInputHTML()}
-      <div style="margin-top:14px"><button class="btn" type="submit">Enviar para análise</button></div>
+      <div id="req-step-3" class="hidden">
+        <p class="small">Confira tudo antes de enviar. O pedido vai para a análise de crédito do administrador.</p>
+        <div class="review-box" id="req-review"></div>
+        <div class="row" style="margin-top:14px">
+          <button class="btn ghost" type="button" id="btn-review-back">Voltar</button>
+          <button class="btn" type="submit">Enviar para análise</button>
+        </div>
+      </div>
     </form>
   </div>`;
   const f = $('#f-req');
+  const msg = (html) => { $('#msg2').innerHTML = html; };
   const sim = () => {
     const a = Number(f.amount.value) || 0;
     const n = Number(f.installments.value) || 5;
@@ -554,6 +641,68 @@ function renderClientRequest(body) {
     } else $('#req-sim').textContent = '';
   };
   f.amount.addEventListener('input', sim); f.installments.addEventListener('input', sim); sim();
+  bindDocCards(body);
+  const drawSteps = () => {
+    [1, 2, 3].forEach((n) => {
+      const pill = $('#pill-' + n);
+      pill.className = 'step-pill' + (n === step ? ' active' : n < step ? ' done' : '');
+      $('#req-step-' + n).classList.toggle('hidden', n !== step);
+    });
+    $('#req-progress').style.width = (step * 100 / 3) + '%';
+    if (step === 2) {
+      DOC_DEFS.forEach((def, i) => {
+        const card = body.querySelector(`[data-doc-card="${def.key}"]`);
+        if (card) card.classList.toggle('hidden', i !== docIdx);
+      });
+      $('#btn-doc-next').textContent = docIdx === DOC_DEFS.length - 1 ? 'Continuar para a revisão' : 'Continuar';
+    }
+    if (step === 3) fillReview();
+  };
+  const fillReview = () => {
+    const a = Number(f.amount.value) || 0;
+    const n = Number(f.installments.value) || 5;
+    const v = installmentOf(a, n);
+    const docStatus = DOC_DEFS.map((def) => {
+      const input = body.querySelector('#' + def.inputId);
+      const chosen = input && input.files && input.files[0];
+      return `${def.title}: <strong>${chosen ? esc(chosen.name) : 'arquivo já salvo'}</strong>`;
+    }).join('<br>');
+    $('#req-review').innerHTML = `
+      Valor solicitado: <strong>${BRL(a)}</strong> em <strong>${n}x</strong> de <strong>${BRL(v)}</strong> — total <strong>${BRL(v * n)}</strong><br>
+      Nome: <strong>${esc(f.fullName.value)}</strong> · CPF ${esc(f.cpf.value)}<br>
+      Endereço: ${esc(f.addressStreet.value)}, ${esc(f.addressNumber.value)} — ${esc(f.addressNeighborhood.value)}, ${esc(f.addressCity.value)}/${esc(f.addressState.value)} · CEP ${esc(f.addressCep.value)}<br>
+      Chave Pix para o depósito: <strong>${esc(f.pixKey.value)}</strong><br>
+      ${docStatus}`;
+  };
+  $('#btn-req-to-docs').onclick = () => {
+    msg('');
+    if (!f.reportValidity()) return;
+    const a = Number(f.amount.value) || 0;
+    const n = Number(f.installments.value) || 0;
+    if (a < 10 || a > 500) { msg('<div class="err">O valor mínimo, sob análise de crédito, é R$ 10,00 e o máximo é R$ 500,00.</div>'); return; }
+    if (n < 5 || n > 60) { msg('<div class="err">Escolha de 5 a 60 parcelas diárias.</div>'); return; }
+    if (!f.pixKey.value.trim()) { msg('<div class="err">Informe a chave Pix para o depósito.</div>'); return; }
+    const bdInput = f.querySelector('input[name="birthDate"]');
+    if (bdInput) {
+      const be = birthDateErrorClient(bdInput.value);
+      if (be) { msg(`<div class="err">${esc(be)}</div>`); return; }
+    }
+    step = 2; docIdx = 0; drawSteps();
+  };
+  $('#btn-doc-back').onclick = () => {
+    msg('');
+    if (docIdx > 0) docIdx--; else step = 1;
+    drawSteps();
+  };
+  $('#btn-doc-next').onclick = () => {
+    msg('');
+    const def = DOC_DEFS[docIdx];
+    if (!docReady(body, def)) { msg(`<div class="err">${esc(def.missingMsg)}</div>`); return; }
+    if (docIdx < DOC_DEFS.length - 1) docIdx++; else step = 3;
+    drawSteps();
+  };
+  $('#btn-review-back').onclick = () => { msg(''); step = 2; docIdx = DOC_DEFS.length - 1; drawSteps(); };
+  drawSteps();
   f.addEventListener('submit', async (e) => {
     e.preventDefault();
     const fd = Object.fromEntries(new FormData(f));
@@ -562,19 +711,27 @@ function renderClientRequest(body) {
     if (proof) fd.proof = proof;
     const idDocument = await readProofFile($('#f-id-document'));
     if (idDocument) fd.idDocument = idDocument;
-    if (!p.hasIdDocument && !idDocument) { const m = $('#msg2'); m.innerHTML = `<div class="err">Envie o documento de identificação com foto (RG ou CNH).</div>`; return; }
-    if (!fd.pixKey) { const m = $('#msg2'); m.innerHTML = `<div class="err">Informe a chave Pix para o depósito.</div>`; return; }
+    const selfie = await readProofFile($('#f-selfie'));
+    if (selfie) fd.selfie = selfie;
+    for (let i = 0; i < DOC_DEFS.length; i++) {
+      if (!docReady(body, DOC_DEFS[i])) {
+        msg(`<div class="err">${esc(DOC_DEFS[i].missingMsg)}</div>`);
+        step = 2; docIdx = i; drawSteps();
+        return;
+      }
+    }
+    if (!fd.pixKey) { msg('<div class="err">Informe a chave Pix para o depósito.</div>'); step = 1; drawSteps(); return; }
     const bdInput = f.querySelector('input[name="birthDate"]');
     if (bdInput) {
       const be = birthDateErrorClient(bdInput.value);
-      if (be) { const m = $('#msg2'); m.innerHTML = `<div class="err">${esc(be)}</div>`; return; }
+      if (be) { msg(`<div class="err">${esc(be)}</div>`); step = 1; drawSteps(); return; }
     }
     try {
       const r = await api('/api/submit-application', { method: 'POST', body: JSON.stringify(fd) });
       showOk(`Pedido enviado para análise! Parcela de ${BRL(r.installmentAmount)}, total ${BRL(r.totalToPay)}.`);
       myData = await api('/api/my-account');
       state.clientTab = 'acompanhar'; renderClient($('#app'));
-    } catch (err) { const m = $('#msg2'); m.innerHTML = `<div class="err">${esc(err.message)}</div>`; }
+    } catch (err) { msg(`<div class="err">${esc(err.message)}</div>`); }
   });
 }
 
@@ -830,7 +987,7 @@ function renderClientProfile(body) {
   const sync = myData.asaasSync;
   body.innerHTML = `
   <div class="card"><h2>Meus dados</h2>
-    <p class="small">Estes dados ficam salvos e já vêm preenchidos na próxima solicitação. O comprovante e o documento de identificação salvos são reutilizados sem precisar enviar de novo.</p>
+    <p class="small">Estes dados ficam salvos e já vêm preenchidos na próxima solicitação. Os documentos salvos (documento de identificação, comprovante de endereço e selfie com o documento) são reutilizados sem precisar enviar de novo.</p>
     ${sync ? `<p>Sincronização com o Asaas: <span class="badge ${sync.status === 'synced' ? 'synced' : sync.status === 'failed' ? 'failed' : 'pending'}">${sync.status === 'synced' ? 'Sincronizado' : sync.status === 'failed' ? 'Falhou' : 'Pendente'}</span> ${sync.errorMessage ? esc(sync.errorMessage) : ''}</p>` : '<p class="small">Ainda não sincronizado com o Asaas.</p>'}
     <div class="row"><button class="btn sm" id="btn-sync-me">Sincronizar com o Asaas</button></div>
     <div id="msg2"></div>
@@ -847,10 +1004,12 @@ function renderClientProfile(body) {
         <div><label>Data de nascimento</label><input name="birthDate" type="date" value="${esc(p.birthDate || '')}"></div>
       </div>
       ${p.birthDate ? '' : '<p class="small">Informe sua data de nascimento — o empréstimo é só para maiores de 18 anos. Sem ela, o próximo pedido vai pedir a data.</p>'}
-      ${p.hasProof ? `<p class="small">Comprovante salvo: ${esc(p.proofFileName || '')} — <button type="button" class="btn ghost sm" id="btn-view-proof">Ver comprovante</button></p>` : '<p class="small">Nenhum comprovante salvo.</p>'}
-      ${proofInputHTML()}
+      <h3 style="margin-top:16px">Documentos</h3>
+      <p class="small">São 3 documentos, todos obrigatórios na solicitação. Envie um de cada vez, seguindo as regras de cada um.</p>
       ${p.hasIdDocument ? `<p class="small">Documento de identificação salvo: ${esc(p.idDocumentFileName || '')} — <button type="button" class="btn ghost sm" id="btn-view-id-document">Ver documento</button></p>` : '<p class="small">Nenhum documento de identificação salvo.</p>'}
-      ${idDocumentInputHTML()}
+      ${p.hasProof ? `<p class="small">Comprovante salvo: ${esc(p.proofFileName || '')} — <button type="button" class="btn ghost sm" id="btn-view-proof">Ver comprovante</button></p>` : '<p class="small">Nenhum comprovante salvo.</p>'}
+      ${p.hasSelfie ? `<p class="small">Selfie com o documento salva: ${esc(p.selfieFileName || '')} — <button type="button" class="btn ghost sm" id="btn-view-selfie">Ver selfie</button></p>` : '<p class="small">Nenhuma selfie com o documento salva — ela será pedida na próxima solicitação.</p>'}
+      ${DOC_DEFS.map((def, i) => docCardHTML(def, i, DOC_DEFS.length)).join('')}
       <div style="margin-top:14px"><button class="btn" type="submit">Salvar meus dados</button></div>
     </form>
   </div>`;
@@ -864,6 +1023,14 @@ function renderClientProfile(body) {
       const f = await authFileURL('/api/my-proof');
       const isPdf = (f.type || '').includes('pdf') || (p.proofFileName || '').toLowerCase().endsWith('.pdf');
       openModal(`<h3>Comprovante salvo</h3>${isPdf ? `<iframe class="proof-viewer" src="${f.url}"></iframe>` : `<img class="proof-viewer" src="${f.url}" alt="Comprovante">`}<div class="row" style="margin-top:10px"><button class="btn" onclick="window.open('${f.url}','_blank')">Abrir em tela cheia</button><button class="btn ghost" onclick="document.querySelector('#modal').classList.remove('open')">Fechar</button></div>`, true);
+    } catch (err) { showErr(err.message); }
+  };
+  bindDocCards(body);
+  const vsel = $('#btn-view-selfie');
+  if (vsel) vsel.onclick = async () => {
+    try {
+      const f = await authFileURL('/api/my-selfie');
+      openModal(`<h3>Selfie com o documento salva</h3><img class="proof-viewer" src="${f.url}" alt="Selfie com o documento"><div class="row" style="margin-top:10px"><button class="btn" onclick="window.open('${f.url}','_blank')">Abrir em tela cheia</button><button class="btn ghost" onclick="document.querySelector('#modal').classList.remove('open')">Fechar</button></div>`, true);
     } catch (err) { showErr(err.message); }
   };
   const vid = $('#btn-view-id-document');
@@ -884,7 +1051,9 @@ function renderClientProfile(body) {
     if (proof) fd.proof = proof;
     const idDocument = await readProofFile($('#f-id-document'));
     if (idDocument) fd.idDocument = idDocument;
-    try { await api('/api/update-client-profile', { method: 'POST', body: JSON.stringify(fd) }); showOk('Dados salvos.'); myData = await api('/api/my-account'); }
+    const selfie = await readProofFile($('#f-selfie'));
+    if (selfie) fd.selfie = selfie;
+    try { await api('/api/update-client-profile', { method: 'POST', body: JSON.stringify(fd) }); myData = await api('/api/my-account'); renderClientProfile(body); showOk('Dados salvos.'); }
     catch (err) { const m = $('#msg2'); m.innerHTML = `<div class="err">${esc(err.message)}</div>`; }
   });
 }
@@ -1003,7 +1172,7 @@ async function renderAdminPedidos(body) {
       <p><strong>${BRL(a.amount)}</strong> em ${a.installments}x de ${BRL(a.installmentAmount)} · total ${BRL(a.totalToPay)}</p>
       <p class="small">CPF ${esc(fmtCPF(a.cpf))} · Tel ${esc(a.phone)} · ${esc(a.email)}</p>
       <p class="small">${esc(a.address_street)}, ${esc(a.address_number)} — ${esc(a.address_neighborhood)}, ${esc(a.address_city)}/${esc(a.address_state)} · CEP ${esc(a.address_cep)}</p>
-      <p class="small">Comprovante: ${a.hasProof ? esc(a.proof_mimetype || '') + ' · ' + esc(a.proof_filename || '') : 'não enviado'} · Documento de identificação: ${a.hasIdDocument ? 'enviado' : 'não enviado'} · Depósito via Pix: ${esc(a.pix_key || 'não informado')}</p>
+      <p class="small">Comprovante: ${a.hasProof ? esc(a.proof_mimetype || '') + ' · ' + esc(a.proof_filename || '') : 'não enviado'} · Documento de identificação: ${a.hasIdDocument ? 'enviado' : 'não enviado'} · Selfie com o documento: ${a.hasSelfie ? 'enviada' : 'não enviada'} · Depósito via Pix: ${esc(a.pix_key || 'não informado')}</p>
       ${a.status === 'rejected' && a.acceptance_choice === 'declined' ? '<p class="small"><strong>Recusado pelo cliente</strong> — contraproposta recusada, nenhum empréstimo criado.</p>' : ''}
       <div class="row"><button class="btn sm" data-detail="${a.id}">Ver detalhes</button></div>
     </div>`;
@@ -1033,6 +1202,7 @@ async function openApplicationDetail(id) {
   <div class="row" style="margin:10px 0"><button class="btn ghost sm" id="btn-view-asaas">Ver cadastro no Asaas</button></div>
   ${a.hasProof ? `<h3>Comprovante (${esc(a.proof_filename || '')})</h3><div id="doc-proof"></div>` : '<p class="small">Sem comprovante.</p>'}
   ${a.hasIdDocument ? `<h3>Documento de identificação</h3><div id="doc-id"></div>` : '<p class="small">Sem documento de identificação.</p>'}
+  ${a.hasSelfie ? `<h3>Selfie com o documento</h3><div id="doc-selfie"></div>` : '<p class="small">Sem selfie com o documento.</p>'}
   <h3>Consulta de crédito (Serasa)</h3>
   <div id="app-credit"><p class="small">Carregando consulta Serasa…</p></div>
   ${(r.transfers || []).length ? `<h3>Envios do valor</h3>${r.transfers.map((t) => `<p class="small">${BRL(t.amount)} · ${esc(t.destination)} · ${esc(t.status)}${t.provider_transfer_id ? ' · Asaas ' + esc(t.provider_transfer_id) : ''}${t.error_message ? ' · ' + esc(t.error_message) : ''}</p>`).join('')}` : ''}
@@ -1055,6 +1225,7 @@ async function openApplicationDetail(id) {
   // URL crua da API não enviam o Authorization e voltavam 401.
   if (a.hasProof) viewDocument('/api/application/' + a.id + '/proof', 'doc-proof', 'Comprovante');
   if (a.hasIdDocument) viewDocument('/api/application/' + a.id + '/id-document', 'doc-id', 'Documento de identificação');
+  if (a.hasSelfie) viewDocument('/api/application/' + a.id + '/selfie', 'doc-selfie', 'Selfie com o documento');
   // Consulta de crédito (Serasa via Asaas) deste CPF — só informa; a decisão
   // do pedido continua sendo do administrador.
   (async () => {
@@ -1586,6 +1757,8 @@ async function openCustomerOverview(cpf) {
   <div id="ov-doc-proof"></div>
   <p class="small">Documento de identificação: ${p.hasIdDocument ? esc(p.idDocumentFileName || 'enviado') : 'não enviado'} ${p.hasIdDocument ? `— <button class="btn ghost sm" id="btn-ov-id-doc">Ver documento</button>` : ''}</p>
   <div id="ov-doc-id"></div>
+  <p class="small">Selfie com o documento: ${p.hasSelfie ? esc(p.selfieFileName || 'enviada') : 'não enviada'} ${p.hasSelfie ? `— <button class="btn ghost sm" id="btn-ov-selfie">Ver selfie</button>` : ''}</p>
+  <div id="ov-doc-selfie"></div>
   <h3>Cadastro no Asaas</h3>
   ${as.connected
     ? `<p class="small">Ambiente: ${esc(as.environment)}${as.accountName ? ' · ' + esc(as.accountName) : ''}</p>
@@ -1624,6 +1797,8 @@ async function openCustomerOverview(cpf) {
   if (bop) bop.onclick = () => viewDocument('/api/admin/proof/' + encodeURIComponent(p.cpf), 'ov-doc-proof', 'Comprovante');
   const bod = $('#btn-ov-id-doc');
   if (bod) bod.onclick = () => viewDocument('/api/admin/id-document/' + encodeURIComponent(p.cpf), 'ov-doc-id', 'Documento de identificação');
+  const bos = $('#btn-ov-selfie');
+  if (bos) bos.onclick = () => viewDocument('/api/admin/selfie/' + encodeURIComponent(p.cpf), 'ov-doc-selfie', 'Selfie com o documento');
   const bs = $('#btn-ov-sync');
   if (bs) bs.onclick = async () => {
     try { await api('/api/sync-asaas-customer', { method: 'POST', body: JSON.stringify({ cpf: ov.cpf }) }); showOk('Cliente sincronizado.'); openCustomerOverview(ov.cpf); }

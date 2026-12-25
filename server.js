@@ -247,6 +247,9 @@ async function initDb() {
     receive_pix_key TEXT,
     receive_pix_name TEXT,
     receive_pix_city TEXT,
+    brevo_api_key TEXT,
+    email_sender TEXT,
+    email_admin TEXT,
     updated_at TEXT NOT NULL
   );
   CREATE TABLE IF NOT EXISTS asaas_customer_syncs (
@@ -272,6 +275,30 @@ async function initDb() {
   try { await db.exec('ALTER TABLE loan_applications ADD COLUMN acceptance_choice TEXT'); } catch {}
   try { await db.exec('ALTER TABLE loan_applications ADD COLUMN acceptance_responded_at TEXT'); } catch {}
   try { await db.exec('ALTER TABLE loan_applications ADD COLUMN approved_installments INTEGER'); } catch {}
+  // Notificações por e-mail (Brevo): chave de API, remetente e e-mail do
+  // administrador que recebe os avisos. Bancos antigos ganham as colunas
+  // aqui; sem chave configurada, nenhum e-mail é enviado.
+  try { await db.exec('ALTER TABLE app_settings ADD COLUMN brevo_api_key TEXT'); } catch {}
+  try { await db.exec('ALTER TABLE app_settings ADD COLUMN email_sender TEXT'); } catch {}
+  try { await db.exec('ALTER TABLE app_settings ADD COLUMN email_admin TEXT'); } catch {}
+  // Notificações diretas no navegador/aplicativo (Web Push): o par de
+  // chaves VAPID do site é gerado na primeira utilização e guardado aqui
+  // (a privada nunca sai do servidor). As assinaturas de cada aparelho
+  // (administrador ou cliente) ficam em push_subscriptions.
+  try { await db.exec('ALTER TABLE app_settings ADD COLUMN vapid_public_key TEXT'); } catch {}
+  try { await db.exec('ALTER TABLE app_settings ADD COLUMN vapid_private_key TEXT'); } catch {}
+  await db.exec(`
+  CREATE TABLE IF NOT EXISTS push_subscriptions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    role TEXT NOT NULL,
+    account_id INTEGER NOT NULL,
+    endpoint TEXT NOT NULL UNIQUE,
+    p256dh TEXT NOT NULL,
+    auth TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  );
+  `);
   // Provedor da consulta de crédito: 'asaas-serasa' (consulta Serasa via
   // Asaas, que já existia) ou 'serasa-direct' (Serasa Experian direto).
   try { await db.exec("ALTER TABLE credit_checks ADD COLUMN provider TEXT DEFAULT 'asaas-serasa'"); } catch {}
@@ -1544,6 +1571,13 @@ route('POST', '/api/client/applications/:id/respond-acceptance', async (req, res
     await db.prepare('INSERT INTO admin_audit (action, admin_id, target_loan_id, amount, details, created_at) VALUES (?, ?, ?, ?, ?, ?)')
       .run('client_declined_counteroffer', null, null, Number(proposed),
         `Cliente ${app.full_name} recusou a contraproposta de R$ ${Number(proposed).toFixed(2)} (pedido R$ ${app.amount.toFixed(2)}). Pedido #${app.id} cancelado: nenhum empréstimo criado e nenhum valor enviado.`, nowISO());
+    await Promise.all([
+      notifyAdminByEmail(`Contraproposta recusada — ${app.full_name}`, [
+        'Olá!',
+        `${app.full_name} recusou a contraproposta de ${fmtBRL(proposed)} do pedido #${app.id} (valor pedido: ${fmtBRL(app.amount)}). O pedido foi cancelado: nenhum empréstimo foi criado e nenhum valor foi enviado.`,
+      ]),
+      notifyAdminPush('Contraproposta recusada', `${app.full_name} recusou a contraproposta de ${fmtBRL(proposed)} (pedido #${app.id}). Pedido cancelado.`),
+    ]);
     return sendJSON(res, 200, { ok: true, status: 'rejected', choice: 'declined' });
   }
   // Parcelas: o cliente pode ajustar a quantidade no cartão de aceite
@@ -1565,6 +1599,14 @@ route('POST', '/api/client/applications/:id/respond-acceptance', async (req, res
   await db.prepare('INSERT INTO admin_audit (action, admin_id, target_loan_id, amount, details, created_at) VALUES (?, ?, ?, ?, ?, ?)')
     .run('client_acceptance', null, result.loanId, chosenAmount,
       `Cliente ${app.full_name} aceitou o valor aprovado de R$ ${chosenAmount.toFixed(2)} em ${chosenInstallments}x (pedido R$ ${app.amount.toFixed(2)} em ${app.installments}x). Empréstimo #${result.loanId} criado.`, nowISO());
+  await Promise.all([
+    notifyAdminByEmail(`Contraproposta aceita — ${app.full_name}`, [
+      'Olá!',
+      `${app.full_name} aceitou o valor aprovado de ${fmtBRL(chosenAmount)} em ${chosenInstallments}x do pedido #${app.id}. O empréstimo #${result.loanId} foi criado.`,
+      'Confira o envio do valor e acompanhe pelo painel do administrador.',
+    ]),
+    notifyAdminPush('Contraproposta aceita', `${app.full_name} aceitou ${fmtBRL(chosenAmount)} em ${chosenInstallments}x. Empréstimo #${result.loanId} criado.`),
+  ]);
   sendJSON(res, 200, { ok: true, status: 'approved', loanId: result.loanId, chosenAmount, chosenInstallments, choice: 'approved', disbursement: result.disbursement });
 });
 
@@ -1851,10 +1893,27 @@ route('POST', '/api/submit-application', async (req, res) => {
       pix_key: pixKey,
     });
   } catch {}
+  // Notificações por e-mail (aguardadas, como a sincronização acima, para
+  // não serem interrompidas na Vercel; falha de envio não trava o pedido).
+  const installmentValue = clientInstallment(amount, installments);
+  await Promise.all([
+    notifyAdminByEmail(`Novo pedido de empréstimo #${appId} — ${fullName}`, [
+      'Olá!',
+      `${fullName} fez um novo pedido de empréstimo pelo site: ${fmtBRL(amount)} em ${installments}x de ${fmtBRL(installmentValue)} (total ${fmtBRL(round2(installmentValue * installments))}).`,
+      'Entre no painel do administrador para analisar o pedido.',
+    ]),
+    notificationEmail(email, 'Recebemos seu pedido — Agora Empréstimos', [
+      `Olá, ${fullName}!`,
+      `Recebemos seu pedido de empréstimo de ${fmtBRL(amount)} em ${installments}x de ${fmtBRL(installmentValue)} (total ${fmtBRL(round2(installmentValue * installments))}).`,
+      'Seu pedido está sob análise de crédito. Assim que houver uma decisão, você será avisado e poderá acompanhar pelo site.',
+    ]),
+    notifyAdminPush('Novo pedido de empréstimo', `${fullName} pediu ${fmtBRL(amount)} em ${installments}x. Toque para analisar.`),
+    notifyClientPushFor({ cpf, email }, 'Recebemos seu pedido', `Seu pedido de ${fmtBRL(amount)} em ${installments}x está sob análise de crédito.`),
+  ]);
   sendJSON(res, 200, {
     ok: true, id: appId,
-    installmentAmount: clientInstallment(amount, installments),
-    totalToPay: round2(clientInstallment(amount, installments) * installments),
+    installmentAmount: installmentValue,
+    totalToPay: round2(installmentValue * installments),
   });
 });
 
@@ -2054,6 +2113,14 @@ route('POST', '/api/support/refund-request', async (req, res) => {
   await appendChatMessage(c.id, 'bot', `Pedido de devolução registrado: parcela ${installment} do empréstimo #${loan.id}, ${fmtBRL(inst.paid)}. Ele fica pendente para o administrador analisar — nada é estornado sozinho. Você acompanha o estado aqui e na aba “Acompanhar”.`);
   await db.prepare('INSERT INTO admin_audit (action, admin_id, target_loan_id, amount, details, created_at) VALUES (?, ?, ?, ?, ?, ?)')
     .run('refund_requested', null, loan.id, inst.paid, `Cliente ${c.name} pediu a devolução da parcela ${installment} do empréstimo #${loan.id} (${fmtBRL(inst.paid)})${reason ? ` — motivo: ${reason}` : ''}. Aguardando análise do administrador.`, nowISO());
+  await Promise.all([
+    notifyAdminByEmail(`Pedido de devolução — ${c.name}`, [
+      'Olá!',
+      `${c.name} pediu a devolução da parcela ${installment} do empréstimo #${loan.id}, no valor de ${fmtBRL(inst.paid)}${reason ? ` — motivo: ${reason}` : ''}.`,
+      'Entre no painel do administrador, na aba Atendimento, para aprovar ou recusar. Nada é estornado sozinho.',
+    ]),
+    notifyAdminPush('Pedido de devolução', `${c.name} pediu a devolução de ${fmtBRL(inst.paid)} (parcela ${installment} do empréstimo #${loan.id}).`),
+  ]);
   sendJSON(res, 200, { ok: true, id: requestId, status: 'pending', loanId: loan.id, installment, amount: inst.paid });
 });
 
@@ -2120,6 +2187,15 @@ route('POST', '/api/support/order', async (req, res) => {
   const installmentAmount = clientInstallment(amount, installments);
   await appendChatMessage(c.id, 'user', `Quero pedir um empréstimo de ${fmtBRL(amount)} em ${installments}x.`);
   await appendChatMessage(c.id, 'bot', `Pedido #${appId} criado pelo chat: ${fmtBRL(amount)} em ${installments}x de ${fmtBRL(installmentAmount)} — total ${fmtBRL(round2(installmentAmount * installments))}. O administrador foi avisado e vai analisar. Você acompanha o resultado na aba “Acompanhar”.`);
+  await Promise.all([
+    notifyAdminByEmail(`Novo pedido pelo chat #${appId} — ${c.name}`, [
+      'Olá!',
+      `${c.name} fez um pedido de empréstimo pelo chat de atendimento: ${fmtBRL(amount)} em ${installments}x de ${fmtBRL(installmentAmount)} (total ${fmtBRL(round2(installmentAmount * installments))}).`,
+      'Entre no painel do administrador para analisar o pedido.',
+    ]),
+    notifyAdminPush('Novo pedido pelo chat', `${c.name} pediu ${fmtBRL(amount)} em ${installments}x pelo chat. Toque para analisar.`),
+    notifyClientPush(c.id, 'Recebemos seu pedido', `Seu pedido de ${fmtBRL(amount)} em ${installments}x está sob análise de crédito.`),
+  ]);
   sendJSON(res, 200, {
     ok: true, id: appId, source: 'chat',
     installmentAmount, totalToPay: round2(installmentAmount * installments),
@@ -2522,6 +2598,14 @@ route('POST', '/api/review-application', async (req, res) => {
   if (app.status !== 'pending') return sendError(res, 400, 'Este pedido já foi analisado.');
   if (!b.approve) {
     await db.prepare("UPDATE loan_applications SET status = 'rejected' WHERE id = ?").run(app.id);
+    await Promise.all([
+      notificationEmail(app.email, 'Atualização sobre seu pedido — Agora Empréstimos', [
+        `Olá, ${app.full_name}!`,
+        `Agradecemos seu pedido de empréstimo de ${fmtBRL(app.amount)}. Depois da análise de crédito, infelizmente não foi possível aprovar o pedido desta vez.`,
+        'Você pode acompanhar sua conta pelo site e fazer um novo pedido em outro momento.',
+      ]),
+      notifyClientPushFor(app, 'Atualização sobre seu pedido', 'Depois da análise de crédito, não foi possível aprovar seu pedido desta vez. Veja os detalhes no site.'),
+    ]);
     return sendJSON(res, 200, { ok: true, status: 'rejected' });
   }
   const approvedAmount = b.approvedAmount !== undefined && b.approvedAmount !== null && b.approvedAmount !== ''
@@ -2548,9 +2632,27 @@ route('POST', '/api/review-application', async (req, res) => {
     await db.prepare('INSERT INTO admin_audit (action, admin_id, target_loan_id, amount, details, created_at) VALUES (?, ?, ?, ?, ?, ?)')
       .run('approval_awaiting_acceptance', a.admin.id, null, approvedAmount,
         `Pedido #${app.id} de ${app.full_name} aprovado por R$ ${approvedAmount.toFixed(2)} em ${approvedInstallments}x (pedido R$ ${app.amount.toFixed(2)} em ${app.installments}x): aguardando o cliente aceitar o valor aprovado ou recusar a contraproposta.`, nowISO());
+    const counterInstallment = clientInstallment(approvedAmount, approvedInstallments);
+    await Promise.all([
+      notificationEmail(app.email, 'Seu pedido foi aprovado com um valor diferente — confirme no site', [
+        `Olá, ${app.full_name}!`,
+        `Seu pedido de ${fmtBRL(app.amount)} foi analisado e aprovado no valor de ${fmtBRL(approvedAmount)} em ${approvedInstallments}x de ${fmtBRL(counterInstallment)} (total ${fmtBRL(round2(counterInstallment * approvedInstallments))}).`,
+        'Para o empréstimo ser criado, entre no site e confirme se aceita esse valor. Se não aceitar, o pedido é cancelado e nenhum valor é enviado.',
+      ]),
+      notifyClientPushFor(app, 'Pedido aprovado com valor diferente', `Aprovado ${fmtBRL(approvedAmount)} em ${approvedInstallments}x. Entre no site para confirmar se aceita.`),
+    ]);
     return sendJSON(res, 200, { ok: true, status: 'awaiting_acceptance', approvedAmount, approvedInstallments, requestedAmount: app.amount, requestedInstallments: app.installments });
   }
   const result = await createLoanFromApproval(app, approvedAmount, approvedInstallments);
+  const approvedInstallmentValue = clientInstallment(approvedAmount, approvedInstallments);
+  await Promise.all([
+    notificationEmail(app.email, 'Pedido aprovado — Agora Empréstimos', [
+      `Olá, ${app.full_name}!`,
+      `Seu pedido de empréstimo foi aprovado: ${fmtBRL(approvedAmount)} em ${approvedInstallments}x de ${fmtBRL(approvedInstallmentValue)} (total ${fmtBRL(round2(approvedInstallmentValue * approvedInstallments))}).`,
+      'O valor é enviado para a chave Pix do seu cadastro. Acompanhe as parcelas e os vencimentos pelo site.',
+    ]),
+    notifyClientPushFor(app, 'Pedido aprovado', `Seu empréstimo de ${fmtBRL(approvedAmount)} em ${approvedInstallments}x foi aprovado. Acompanhe pelo site.`),
+  ]);
   sendJSON(res, 200, { ok: true, status: 'approved', loanId: result.loanId, approvedAmount, approvedInstallments, disbursement: result.disbursement });
 });
 
@@ -2838,6 +2940,7 @@ async function deleteClientFully(cpf, adminId) {
       await tx.prepare('DELETE FROM support_chats WHERE client_account_id = ?').run(accountId);
       await tx.prepare('DELETE FROM client_profiles WHERE client_account_id = ?').run(accountId);
       await tx.prepare("DELETE FROM auth_sessions WHERE role = 'client' AND account_id = ?").run(accountId);
+      await tx.prepare("DELETE FROM push_subscriptions WHERE role = 'client' AND account_id = ?").run(accountId);
     }
     await tx.prepare('DELETE FROM clients WHERE cpf = ?').run(d);
     await tx.prepare('DELETE FROM client_accounts WHERE cpf = ?').run(d);
@@ -2896,6 +2999,21 @@ route('POST', '/api/record-payment', async (req, res) => {
     .run(round2(amount), method, `Pagamento parcela ${installment} — ${loan.client_name}`, todayStr(), loan.id, nowISO());
   const after = await loanSummary(await db.prepare('SELECT * FROM loans WHERE id = ?').get(loan.id));
   if (after.remaining <= 0) await db.prepare("UPDATE loans SET status = 'paid' WHERE id = ?").run(loan.id);
+  // Aviso ao cliente (o administrador registrou a baixa, então não
+  // precisa de e-mail para si mesmo neste caminho).
+  const clientEmail = await clientEmailForLoan(loan);
+  await Promise.all([
+    clientEmail ? notificationEmail(clientEmail, 'Pagamento confirmado — Agora Empréstimos', [
+      `Olá, ${loan.client_name}!`,
+      `Confirmamos o pagamento de ${fmtBRL(amount)} referente à parcela ${installment} de ${loan.installments} do seu empréstimo.`,
+      after.remaining <= 0
+        ? 'Seu empréstimo está totalmente quitado. Obrigado!'
+        : `Saldo restante do empréstimo: ${fmtBRL(after.remaining)}. Acompanhe as próximas parcelas pelo site.`,
+    ]) : Promise.resolve(),
+    notifyClientPushFor(loan, 'Pagamento confirmado', after.remaining <= 0
+      ? `Parcela ${installment} de ${fmtBRL(amount)} confirmada. Empréstimo totalmente quitado!`
+      : `Parcela ${installment} de ${fmtBRL(amount)} confirmada. Saldo restante: ${fmtBRL(after.remaining)}.`),
+  ]);
   sendJSON(res, 200, { ok: true, paymentId: Number(info.lastInsertRowid), remaining: after.remaining, settled: after.remaining <= 0 });
 });
 
@@ -2999,6 +3117,392 @@ route('POST', '/api/app-settings', async (req, res) => {
     updated_at = excluded.updated_at`)
     .run(key, name, city, nowISO());
   sendJSON(res, 200, { ok: true, settings: { configured: true, receivePixKey: key, receivePixName: name, receivePixCity: city } });
+});
+
+// ---- Notificações por e-mail (Brevo)
+// Avisos automáticos para o administrador e para o cliente nos eventos
+// principais (novo pedido, aprovação/contraproposta, recusa, devolução,
+// pagamento confirmado). O envio usa a API do Brevo (plano grátis) com a
+// chave salva pelo administrador em app_settings. Sem chave configurada,
+// nada é enviado e nada quebra. Falha no envio nunca trava o fluxo
+// principal: a função captura qualquer erro e só registra no log, sem
+// expor a chave. Não há lembrete de vencimento agendado (o site não tem
+// rotina/cron); os avisos são só dos eventos, no momento em que acontecem.
+const SITE_URL = 'https://agora-emprestimos-vercel.vercel.app/';
+const DEFAULT_BUSINESS_EMAIL = 'agoraemprestimos@yahoo.com';
+function brevoBaseUrl() {
+  // BREVO_BASE_URL existe só para testes locais com um servidor Brevo
+  // simulado; em produção vale o endereço oficial da API.
+  if (process.env.BREVO_BASE_URL) return process.env.BREVO_BASE_URL.replace(/\/$/, '');
+  return 'https://api.brevo.com/v3';
+}
+function escapeHtml(s) {
+  return String(s || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+}
+async function sendNotificationEmail({ to, subject, text, html }) {
+  try {
+    if (!to || !validEmail(String(to).trim())) return { ok: false, skipped: true };
+    const s = await getAppSettings();
+    if (!s || !s.brevo_api_key) return { ok: false, skipped: true };
+    const sender = (s.email_sender || DEFAULT_BUSINESS_EMAIL).trim();
+    const body = {
+      sender: { name: 'Agora Empréstimos', email: sender },
+      to: [{ email: String(to).trim() }],
+      subject,
+      textContent: text,
+    };
+    if (html) body.htmlContent = html;
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 8000);
+    try {
+      const res = await fetch(brevoBaseUrl() + '/smtp/email', {
+        method: 'POST',
+        headers: { 'api-key': s.brevo_api_key, 'Content-Type': 'application/json', Accept: 'application/json' },
+        body: JSON.stringify(body),
+        signal: ctrl.signal,
+      });
+      if (!res.ok) {
+        console.error(`Notificação por e-mail não enviada (Brevo respondeu ${res.status}).`);
+        return { ok: false };
+      }
+      return { ok: true };
+    } finally {
+      clearTimeout(timer);
+    }
+  } catch (e) {
+    console.error('Notificação por e-mail falhou:', (e && e.message) || 'erro desconhecido');
+    return { ok: false };
+  }
+}
+// Monta o e-mail a partir de parágrafos simples (texto + HTML com a
+// mesma mensagem, link do site e assinatura do negócio).
+function notificationEmail(to, subject, paragraphs) {
+  const lines = [...paragraphs, `Acesse o site: ${SITE_URL}`, 'Agora Empréstimos'];
+  const text = lines.join('\n\n');
+  const html = '<div style="font-family:Arial,Helvetica,sans-serif;font-size:15px;line-height:1.5;color:#1a1a1a">'
+    + paragraphs.map((p) => `<p>${escapeHtml(p)}</p>`).join('')
+    + `<p><a href="${SITE_URL}">Acessar o site do Agora Empréstimos</a></p>`
+    + '<p>Agora Empréstimos</p></div>';
+  return sendNotificationEmail({ to, subject, text, html });
+}
+async function notifyAdminByEmail(subject, paragraphs) {
+  let to = DEFAULT_BUSINESS_EMAIL;
+  try {
+    const s = await getAppSettings();
+    if (s && s.email_admin) to = s.email_admin;
+  } catch {}
+  return notificationEmail(to, subject, paragraphs);
+}
+// E-mail do cliente dono de um empréstimo (conta do cliente ou cadastro
+// manual), para o aviso de pagamento confirmado. Sem e-mail, não avisa.
+async function clientEmailForLoan(loan) {
+  try {
+    if (loan.client_account_id) {
+      const acc = await db.prepare('SELECT email FROM client_accounts WHERE id = ?').get(loan.client_account_id);
+      if (acc && acc.email) return acc.email;
+    }
+    if (loan.client_id) {
+      const c = await db.prepare('SELECT email FROM clients WHERE id = ?').get(loan.client_id);
+      if (c && c.email) return c.email;
+    }
+    const app = await db.prepare('SELECT email FROM loan_applications WHERE cpf = ? ORDER BY id DESC LIMIT 1').get(loan.client_cpf);
+    return (app && app.email) || null;
+  } catch {
+    return null;
+  }
+}
+function emailSettingsPublic(s) {
+  return {
+    configured: !!(s && s.brevo_api_key),
+    maskedKey: s && s.brevo_api_key ? maskKey(s.brevo_api_key) : null,
+    senderEmail: (s && s.email_sender) || DEFAULT_BUSINESS_EMAIL,
+    adminEmail: (s && s.email_admin) || DEFAULT_BUSINESS_EMAIL,
+  };
+}
+route('GET', '/api/admin/email-settings', async (req, res) => {
+  const a = await adminFromSession(req, res); if (!a) return;
+  sendJSON(res, 200, { ok: true, settings: emailSettingsPublic(await getAppSettings()) });
+});
+route('POST', '/api/admin/email-settings', async (req, res) => {
+  const a = await adminFromSession(req, res); if (!a) return;
+  const b = await readBody(req);
+  if (hashPassword(b.adminPassword || '', a.admin.salt) !== a.admin.password_hash) {
+    return sendError(res, 401, 'Senha do administrador não confere.');
+  }
+  const senderEmail = String(b.senderEmail || DEFAULT_BUSINESS_EMAIL).trim().toLowerCase();
+  const adminEmail = String(b.adminEmail || DEFAULT_BUSINESS_EMAIL).trim().toLowerCase();
+  if (!validEmail(senderEmail)) return sendError(res, 400, 'Informe um e-mail remetente válido.');
+  if (!validEmail(adminEmail)) return sendError(res, 400, 'Informe um e-mail válido para os avisos do administrador.');
+  const current = await getAppSettings();
+  // Campo da chave vazio mantém a chave já salva (ela nunca é exibida
+  // de volta por completo, então não volta no formulário).
+  const apiKey = String(b.brevoApiKey || '').trim() || (current && current.brevo_api_key) || null;
+  if (!apiKey) return sendError(res, 400, 'Informe a chave de API do Brevo.');
+  await db.prepare(`INSERT INTO app_settings (id, brevo_api_key, email_sender, email_admin, updated_at)
+    VALUES (1, ?, ?, ?, ?)
+    ON CONFLICT(id) DO UPDATE SET brevo_api_key = excluded.brevo_api_key,
+    email_sender = excluded.email_sender, email_admin = excluded.email_admin,
+    updated_at = excluded.updated_at`)
+    .run(apiKey, senderEmail, adminEmail, nowISO());
+  sendJSON(res, 200, { ok: true, settings: emailSettingsPublic(await getAppSettings()) });
+});
+route('POST', '/api/admin/email-settings/test', async (req, res) => {
+  const a = await adminFromSession(req, res); if (!a) return;
+  const s = await getAppSettings();
+  if (!s || !s.brevo_api_key) return sendError(res, 400, 'Nenhuma chave do Brevo salva. Salve a configuração antes de testar.');
+  const to = s.email_admin || DEFAULT_BUSINESS_EMAIL;
+  const r = await notificationEmail(to, 'E-mail de teste — Agora Empréstimos', [
+    'Olá!',
+    'Este é um e-mail de teste das notificações automáticas do Agora Empréstimos. Se você recebeu esta mensagem, os avisos por e-mail estão funcionando.',
+  ]);
+  if (!r.ok) return sendError(res, 400, 'Não foi possível enviar o e-mail de teste. Confira a chave do Brevo e se o e-mail remetente está verificado no Brevo.');
+  sendJSON(res, 200, { ok: true, sentTo: to });
+});
+
+// ---- Notificações diretas no navegador/aplicativo (Web Push)
+// Avisos que chegam no celular/computador mesmo com o site fechado, nos
+// mesmos eventos do e-mail: o administrador recebe novo pedido (formulário
+// e chat), pedido de devolução, pagamento confirmado e aceite/recusa de
+// contraproposta; o cliente recebe pedido recebido, aprovação,
+// contraproposta, recusa e pagamento confirmado. Implementado só com o
+// crypto nativo do Node (VAPID ES256 + criptografia aes128gcm, RFC 8291),
+// sem dependência nova. O par de chaves VAPID é gerado na primeira
+// utilização e guardado em app_settings; a chave privada nunca é exposta
+// em nenhuma resposta. Falha de push nunca trava o fluxo principal e
+// assinatura vencida (404/410 do serviço de push) é removida sozinha.
+function b64urlEncode(buf) {
+  return Buffer.from(buf).toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+function b64urlDecode(s) {
+  return Buffer.from(String(s || '').replace(/-/g, '+').replace(/_/g, '/'), 'base64');
+}
+async function getVapidKeys() {
+  const s = await getAppSettings();
+  if (s && s.vapid_public_key && s.vapid_private_key) {
+    return { publicKey: s.vapid_public_key, privateKey: s.vapid_private_key };
+  }
+  const { publicKey, privateKey } = crypto.generateKeyPairSync('ec', { namedCurve: 'P-256' });
+  const jwk = privateKey.export({ format: 'jwk' });
+  const pubRaw = Buffer.concat([Buffer.from([0x04]), b64urlDecode(jwk.x), b64urlDecode(jwk.y)]);
+  // COALESCE: se duas requisições gerarem ao mesmo tempo, vale o par que
+  // foi gravado primeiro (trocar a chave invalidaria as assinaturas).
+  await db.prepare(`INSERT INTO app_settings (id, vapid_public_key, vapid_private_key, updated_at)
+    VALUES (1, ?, ?, ?)
+    ON CONFLICT(id) DO UPDATE SET
+      vapid_public_key = COALESCE(app_settings.vapid_public_key, excluded.vapid_public_key),
+      vapid_private_key = COALESCE(app_settings.vapid_private_key, excluded.vapid_private_key),
+      updated_at = excluded.updated_at`)
+    .run(b64urlEncode(pubRaw), jwk.d, nowISO());
+  const stored = await getAppSettings();
+  return { publicKey: stored.vapid_public_key, privateKey: stored.vapid_private_key };
+}
+function vapidAuthorization(endpoint, keys) {
+  const aud = new URL(endpoint).origin;
+  const pubRaw = b64urlDecode(keys.publicKey);
+  const header = b64urlEncode(Buffer.from(JSON.stringify({ typ: 'JWT', alg: 'ES256' })));
+  const payload = b64urlEncode(Buffer.from(JSON.stringify({
+    aud,
+    exp: Math.floor(Date.now() / 1000) + 12 * 3600,
+    sub: 'mailto:' + DEFAULT_BUSINESS_EMAIL,
+  })));
+  const signingInput = `${header}.${payload}`;
+  const privateKeyObject = crypto.createPrivateKey({
+    key: {
+      kty: 'EC', crv: 'P-256',
+      x: b64urlEncode(pubRaw.subarray(1, 33)),
+      y: b64urlEncode(pubRaw.subarray(33, 65)),
+      d: keys.privateKey,
+    },
+    format: 'jwk',
+  });
+  const signature = crypto.sign('sha256', Buffer.from(signingInput), {
+    key: privateKeyObject, dsaEncoding: 'ieee-p1363',
+  });
+  return `vapid t=${signingInput}.${b64urlEncode(signature)}, k=${keys.publicKey}`;
+}
+// Criptografa o conteúdo para o aparelho assinante (RFC 8291, aes128gcm):
+// só o navegador daquele aparelho consegue ler a notificação.
+function encryptPushPayload(subscription, payload) {
+  const uaPublic = b64urlDecode(subscription.p256dh);
+  const authSecret = b64urlDecode(subscription.auth);
+  const ecdh = crypto.createECDH('prime256v1');
+  const asPublic = ecdh.generateKeys();
+  const ecdhSecret = ecdh.computeSecret(uaPublic);
+  const salt = crypto.randomBytes(16);
+  const keyInfo = Buffer.concat([
+    Buffer.from('WebPush: info\0', 'utf8'), uaPublic, asPublic,
+  ]);
+  const ikm = Buffer.from(crypto.hkdfSync('sha256', ecdhSecret, authSecret, keyInfo, 32));
+  const cek = Buffer.from(crypto.hkdfSync(
+    'sha256', ikm, salt, Buffer.from('Content-Encoding: aes128gcm\0', 'utf8'), 16));
+  const nonce = Buffer.from(crypto.hkdfSync(
+    'sha256', ikm, salt, Buffer.from('Content-Encoding: nonce\0', 'utf8'), 12));
+  const recordSize = 4096;
+  const header = Buffer.alloc(16 + 4 + 1);
+  salt.copy(header, 0);
+  header.writeUInt32BE(recordSize, 16);
+  header[20] = asPublic.length;
+  const plaintext = Buffer.concat([payload, Buffer.from([0x02])]);
+  const cipher = crypto.createCipheriv('aes-128-gcm', cek, nonce);
+  const ciphertext = Buffer.concat([cipher.update(plaintext), cipher.final(), cipher.getAuthTag()]);
+  return Buffer.concat([header, asPublic, ciphertext]);
+}
+async function sendPushToSubscription(subscription, payloadObject, keys) {
+  const payload = Buffer.from(JSON.stringify(payloadObject), 'utf8');
+  const body = encryptPushPayload(subscription, payload);
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 8000);
+  try {
+    const res = await fetch(subscription.endpoint, {
+      method: 'POST',
+      headers: {
+        Authorization: vapidAuthorization(subscription.endpoint, keys),
+        'Content-Encoding': 'aes128gcm',
+        'Content-Type': 'application/octet-stream',
+        TTL: '86400',
+        Urgency: 'high',
+      },
+      body,
+      signal: ctrl.signal,
+    });
+    if (res.status === 404 || res.status === 410) {
+      // Assinatura vencida/cancelada no aparelho: remove para não tentar
+      // de novo a cada evento.
+      await db.prepare('DELETE FROM push_subscriptions WHERE endpoint = ?').run(subscription.endpoint);
+      return { ok: false, gone: true };
+    }
+    return { ok: res.ok, status: res.status };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+// Envia para todos os aparelhos assinados de um papel (administrador: todos
+// os aparelhos dele; cliente: só os da conta dele). Nunca lança exceção.
+async function notifyPush(role, accountId, title, body, url) {
+  try {
+    const subs = role === 'admin'
+      ? await db.prepare("SELECT * FROM push_subscriptions WHERE role = 'admin'").all()
+      : await db.prepare("SELECT * FROM push_subscriptions WHERE role = 'client' AND account_id = ?").all(accountId);
+    if (!subs.length) return { ok: false, skipped: true };
+    const keys = await getVapidKeys();
+    const payload = { title, body, url: url || '/', tag: 'agora-emprestimos' };
+    const results = await Promise.all(subs.map(async (sub) => {
+      try { return await sendPushToSubscription(sub, payload, keys); }
+      catch (e) {
+        console.error('Notificação push falhou:', (e && e.message) || 'erro desconhecido');
+        return { ok: false };
+      }
+    }));
+    return { ok: results.some((r) => r.ok), sent: results.filter((r) => r.ok).length };
+  } catch (e) {
+    console.error('Notificação push falhou:', (e && e.message) || 'erro desconhecido');
+    return { ok: false };
+  }
+}
+function notifyAdminPush(title, body) {
+  return notifyPush('admin', null, title, body, '/');
+}
+async function notifyClientPush(accountId, title, body) {
+  if (!accountId) return { ok: false, skipped: true };
+  return notifyPush('client', accountId, title, body, '/');
+}
+// Conta do cliente dono de um pedido/empréstimo, para o push chegar só
+// nos aparelhos dele. Sem conta, não avisa (o e-mail continua valendo).
+async function clientAccountIdFor(record) {
+  try {
+    if (record && record.client_account_id) return record.client_account_id;
+    if (record && record.cpf) {
+      const acc = await db.prepare('SELECT id FROM client_accounts WHERE cpf = ?').get(record.cpf);
+      if (acc) return acc.id;
+    }
+    if (record && record.client_cpf) {
+      const acc = await db.prepare('SELECT id FROM client_accounts WHERE cpf = ?').get(record.client_cpf);
+      if (acc) return acc.id;
+    }
+    if (record && record.email) {
+      const acc = await db.prepare('SELECT id FROM client_accounts WHERE email = ?').get(String(record.email).toLowerCase());
+      if (acc) return acc.id;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+async function notifyClientPushFor(record, title, body) {
+  return notifyClientPush(await clientAccountIdFor(record), title, body);
+}
+
+route('GET', '/api/push/public-key', async (req, res) => {
+  const s = await requireRole(req, res, null); if (!s) return;
+  const keys = await getVapidKeys();
+  // Só a chave pública sai daqui — a privada nunca é exposta.
+  sendJSON(res, 200, { ok: true, publicKey: keys.publicKey });
+});
+route('GET', '/api/push/status', async (req, res) => {
+  const s = await requireRole(req, res, null); if (!s) return;
+  const row = await db.prepare('SELECT COUNT(*) AS n FROM push_subscriptions WHERE role = ? AND account_id = ?')
+    .get(s.role, s.account_id);
+  sendJSON(res, 200, { ok: true, devices: row ? row.n : 0 });
+});
+route('POST', '/api/push/subscribe', async (req, res) => {
+  const s = await requireRole(req, res, null); if (!s) return;
+  const b = await readBody(req);
+  const sub = b.subscription || b;
+  const endpoint = String((sub && sub.endpoint) || '').trim();
+  const p256dh = String((sub && sub.keys && sub.keys.p256dh) || '').trim();
+  const auth = String((sub && sub.keys && sub.keys.auth) || '').trim();
+  let endpointUrl = null;
+  try { endpointUrl = new URL(endpoint); } catch {}
+  const isLocalTest = endpointUrl && (endpointUrl.hostname === '127.0.0.1' || endpointUrl.hostname === 'localhost');
+  if (!endpointUrl || (endpointUrl.protocol !== 'https:' && !isLocalTest)
+    || b64urlDecode(p256dh).length !== 65 || b64urlDecode(auth).length < 16) {
+    return sendError(res, 400, 'Assinatura de notificação inválida. Tente ativar de novo neste aparelho.');
+  }
+  await getVapidKeys();
+  await db.prepare(`INSERT INTO push_subscriptions (role, account_id, endpoint, p256dh, auth, created_at, updated_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(endpoint) DO UPDATE SET role = excluded.role, account_id = excluded.account_id,
+    p256dh = excluded.p256dh, auth = excluded.auth, updated_at = excluded.updated_at`)
+    .run(s.role, s.account_id, endpoint, p256dh, auth, nowISO(), nowISO());
+  sendJSON(res, 200, { ok: true });
+});
+route('POST', '/api/push/unsubscribe', async (req, res) => {
+  const s = await requireRole(req, res, null); if (!s) return;
+  const b = await readBody(req);
+  const endpoint = String(b.endpoint || '').trim();
+  if (endpoint) {
+    await db.prepare('DELETE FROM push_subscriptions WHERE endpoint = ? AND role = ? AND account_id = ?')
+      .run(endpoint, s.role, s.account_id);
+  }
+  sendJSON(res, 200, { ok: true });
+});
+route('POST', '/api/push/test', async (req, res) => {
+  const s = await requireRole(req, res, null); if (!s) return;
+  const row = await db.prepare('SELECT COUNT(*) AS n FROM push_subscriptions WHERE role = ? AND account_id = ?')
+    .get(s.role, s.account_id);
+  if (!row || !row.n) {
+    return sendError(res, 400, 'Nenhum aparelho com notificações ativadas. Toque em "Ativar notificações neste aparelho" primeiro.');
+  }
+  const r = s.role === 'admin'
+    ? await notifyAdminPush('Notificação de teste — Agora Empréstimos', 'As notificações diretas estão funcionando neste aparelho.')
+    : await notifyClientPush(s.account_id, 'Notificação de teste — Agora Empréstimos', 'As notificações diretas estão funcionando neste aparelho.');
+  if (!r.ok) return sendError(res, 400, 'Não foi possível enviar a notificação de teste. Confira a permissão de notificações do navegador/aplicativo.');
+  sendJSON(res, 200, { ok: true, sent: r.sent || 1 });
+});
+
+// Contadores leves para a atualização automática do painel (polling):
+// só os números dos selos, sem carregar empréstimos nem listas.
+route('GET', '/api/admin/badges', async (req, res) => {
+  const a = await adminFromSession(req, res); if (!a) return;
+  const pending = (await db.prepare("SELECT COUNT(*) AS n FROM loan_applications WHERE status = 'pending'").get()).n;
+  const unseenPending = (await db.prepare("SELECT COUNT(*) AS n FROM loan_applications WHERE status = 'pending' AND (seen_by_admin IS NULL OR seen_by_admin = 0)").get()).n;
+  const unseenChatOrders = (await db.prepare("SELECT COUNT(*) AS n FROM loan_applications WHERE status = 'pending' AND source = 'chat' AND (seen_by_admin IS NULL OR seen_by_admin = 0)").get()).n;
+  const pendingRefunds = (await db.prepare("SELECT COUNT(*) AS n FROM refund_requests WHERE status = 'pending'").get()).n;
+  const latest = await db.prepare('SELECT MAX(id) AS id FROM loan_applications').get();
+  sendJSON(res, 200, {
+    ok: true, pending, unseenPending, unseenChatOrders, pendingRefunds,
+    latestApplicationId: latest && latest.id ? latest.id : 0,
+  });
 });
 
 route('POST', '/api/update-admin-account', async (req, res) => {
@@ -3128,6 +3632,7 @@ route('POST', '/api/sync-asaas-payments', async (req, res) => {
   if (!s || !s.api_key) return sendError(res, 400, 'Asaas não conectado.');
   const pending = await db.prepare("SELECT * FROM installment_charges WHERE provider = 'asaas' AND provider_status IN ('PENDING','OVERDUE')").all();
   let done = 0;
+  const emailNotifications = [];
   for (const ch of pending) {
     try {
       const pay = await asaasRequest(s, 'GET', `/payments/${ch.provider_payment_id}`);
@@ -3143,6 +3648,32 @@ route('POST', '/api/sync-asaas-payments', async (req, res) => {
           const loan = await db.prepare('SELECT * FROM loans WHERE id = ?').get(ch.loan_id);
           const after = await loanSummary(loan);
           if (after.remaining <= 0) await db.prepare("UPDATE loans SET status = 'paid' WHERE id = ?").run(ch.loan_id);
+          // Baixa nova vinda do Asaas: avisa o cliente e o administrador.
+          // Só neste ramo (pagamento ainda não existia), para não duplicar
+          // avisos em sincronizações repetidas.
+          if (loan) {
+            const clientEmail = await clientEmailForLoan(loan);
+            if (clientEmail) {
+              emailNotifications.push(notificationEmail(clientEmail, 'Pagamento confirmado — Agora Empréstimos', [
+                `Olá, ${loan.client_name}!`,
+                `Confirmamos o pagamento via Pix de ${fmtBRL(ch.amount)} referente à parcela ${ch.installment} de ${loan.installments} do seu empréstimo.`,
+                after.remaining <= 0
+                  ? 'Seu empréstimo está totalmente quitado. Obrigado!'
+                  : `Saldo restante do empréstimo: ${fmtBRL(after.remaining)}. Acompanhe as próximas parcelas pelo site.`,
+              ]));
+            }
+            emailNotifications.push(notifyClientPushFor(loan, 'Pagamento confirmado', after.remaining <= 0
+              ? `Parcela ${ch.installment} de ${fmtBRL(ch.amount)} confirmada via Pix. Empréstimo totalmente quitado!`
+              : `Parcela ${ch.installment} de ${fmtBRL(ch.amount)} confirmada via Pix. Saldo restante: ${fmtBRL(after.remaining)}.`));
+            emailNotifications.push(notifyAdminPush('Pagamento recebido', `${loan.client_name} pagou ${fmtBRL(ch.amount)} via Pix (parcela ${ch.installment} de ${loan.installments}).`));
+            emailNotifications.push(notifyAdminByEmail(`Pagamento recebido — ${loan.client_name}`, [
+              'Olá!',
+              `Pagamento via Pix confirmado na sincronização com o Asaas: ${loan.client_name} pagou ${fmtBRL(ch.amount)} (parcela ${ch.installment} de ${loan.installments} do empréstimo #${loan.id}).`,
+              after.remaining <= 0
+                ? 'O empréstimo ficou totalmente quitado.'
+                : `Saldo restante do empréstimo: ${fmtBRL(after.remaining)}.`,
+            ]));
+          }
         }
         done++;
       } else {
@@ -3150,6 +3681,7 @@ route('POST', '/api/sync-asaas-payments', async (req, res) => {
       }
     } catch { /* mantém pendente para a próxima sincronização */ }
   }
+  await Promise.all(emailNotifications);
   sendJSON(res, 200, { ok: true, checked: pending.length, done });
 });
 

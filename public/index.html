@@ -522,6 +522,7 @@ function renderAuth(app) {
       <button class="btn ghost sm" id="lnk-register">Criar conta de cliente</button>
       <button class="btn ghost sm" id="lnk-forgot">Esqueci minha senha</button>
       <button class="btn ghost sm" id="lnk-phone">Troquei meu número</button>
+      <button class="btn ghost sm" id="lnk-email">Trocar/recuperar e-mail</button>
     </div>
     <div id="auth-extra"></div>
   </div>
@@ -592,6 +593,26 @@ function renderAuth(app) {
       const fd = new FormData(e.target);
       try {
         const r = await api('/api/recover-password', { method: 'POST', body: JSON.stringify(Object.fromEntries(fd)) });
+        saveToken(r.token); state.role = 'client'; render();
+      } catch (err) { showErr(err.message); }
+    });
+  };
+  $('#lnk-email').onclick = () => {
+    $('#auth-extra').innerHTML = `
+    <form id="f-email-rec" style="margin-top:14px">
+      <h3>Trocar/recuperar e-mail</h3>
+      <p class="small">Perdeu o acesso ao e-mail cadastrado? Informe o CPF, o telefone cadastrado e a senha da conta para cadastrar um novo e-mail.</p>
+      <label>CPF</label><input name="cpf" required>
+      <label>Telefone cadastrado</label><input name="phone" required>
+      <label>Senha da conta</label><input name="password" type="password" required>
+      <label>Novo e-mail</label><input name="newEmail" type="email" required>
+      <div style="margin-top:10px"><button class="btn" type="submit">Alterar e-mail e entrar</button></div>
+    </form>`;
+    $('#f-email-rec').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const fd = new FormData(e.target);
+      try {
+        const r = await api('/api/recover-email', { method: 'POST', body: JSON.stringify(Object.fromEntries(fd)) });
         saveToken(r.token); state.role = 'client'; render();
       } catch (err) { showErr(err.message); }
     });
@@ -769,7 +790,39 @@ async function readProofFile(input) {
   return { dataBase64: b64, mimeType: f.type, fileName: f.name };
 }
 
+function contractCardHTML(contract) {
+  if (!contract) return '';
+  if (contract.status === 'signed') {
+    return `<div class="card" style="border-left:4px solid var(--green)"><h2>Contrato de empréstimo</h2>
+    <p><span class="badge synced">Contrato assinado ✓</span> Empréstimo #${contract.loanId}</p>
+    <p class="small">Contrato assinado em ${new Date(contract.signedAt).toLocaleString('pt-BR')} por ${esc(contract.signedName || '')}.</p>
+    <div class="row"><a class="btn ghost sm" href="${esc(contract.signPath)}" target="_blank" rel="noopener" style="text-decoration:none">Ver contrato</a></div></div>`;
+  }
+  return `<div class="card" style="border:2px solid #b26a00;background:#fff8e1"><h2>Contrato de empréstimo</h2>
+  <p><span class="badge pending">Contrato pendente de assinatura</span> Empréstimo #${contract.loanId}</p>
+  <p class="small">Seu contrato foi gerado e o link de assinatura foi enviado para o seu e-mail. Você também pode assinar agora:</p>
+  <div class="row"><a class="btn sm" href="${esc(contract.signPath)}" target="_blank" rel="noopener" style="text-decoration:none">Assinar contrato</a></div></div>`;
+}
+function requestBlockCardHTML() {
+  const b = myData.requestBlock || {};
+  let detail = '';
+  if (b.type === 'pending') detail = `Pedido #${b.applicationId} em análise${b.createdAt ? ' desde ' + new Date(b.createdAt).toLocaleString('pt-BR') : ''}. Assim que houver a resposta, você poderá pedir outro se for recusado.`;
+  else if (b.type === 'awaiting_acceptance') detail = `Pedido #${b.applicationId} aguardando a sua confirmação na aba Acompanhar: aceite o valor aprovado ou recuse a contraproposta para liberar um novo pedido.`;
+  else if (b.type === 'active_loan') detail = `Empréstimo #${b.loanId} em andamento: restam ${BRL(b.remaining || 0)} em ${b.installmentsRemaining || 0} parcela(s)${b.overdueInstallments ? `, com ${b.overdueInstallments} parcela(s) vencida(s)` : ''}. Quite todas as parcelas para pedir outro.`;
+  return `<div class="card" style="border:2px solid #b26a00;background:#fff8e1"><h2>Um pedido por vez</h2>
+  <p><strong>${esc(myData.requestBlockReason || 'Você já tem um pedido ou empréstimo em andamento.')}</strong></p>
+  <p class="small">${esc(detail)}</p>
+  <div class="row"><button class="btn sm" id="btn-go-track">Ver na aba Acompanhar</button></div></div>`;
+}
 function renderClientRequest(body) {
+  // Um pedido/empréstimo por vez: bloqueado, mostra a situação atual em
+  // vez do formulário de nova solicitação.
+  if (myData.canRequestLoan === false) {
+    body.innerHTML = requestBlockCardHTML() + contractCardHTML(myData.contract);
+    const bg = $('#btn-go-track');
+    if (bg) bg.onclick = () => { state.clientTab = 'acompanhar'; renderClient($('#app')); };
+    return;
+  }
   const p = myData.profile || {};
   // Solicitação guiada em 3 passos (Dados → Documentos → Revisão), com os
   // documentos um por vez. Voltar/avançar não perde nada do que foi
@@ -999,7 +1052,7 @@ function renderClientTrack(body) {
   const apps = myData.applications || [];
   const loans = myData.loans || [];
   const awaiting = apps.filter((a) => a.status === 'awaiting_acceptance');
-  body.innerHTML = `
+  body.innerHTML = contractCardHTML(myData.contract) + `
   ${awaiting.map((a) => {
     const approved = a.proposedAmount || a.approvedAmount;
     const approvedN = a.approvedInstallments || a.installments;
@@ -1148,7 +1201,13 @@ async function renderClientSupport(body) {
         } catch (err) { showErr(err.message); }
       });
     } else if (act.type === 'order') {
-      if (!act.profileComplete) {
+      if (act.canRequestLoan === false) {
+        el.innerHTML = `<div class="card" style="border:2px solid #b26a00;background:#fff8e1"><h3>Fazer um pedido</h3>
+        <p class="small"><strong>${esc(act.requestBlockReason || 'Você já tem um pedido ou empréstimo em andamento.')}</strong> É um pedido por vez: o novo pedido libera após a recusa do pedido atual ou a quitação total do empréstimo.</p>
+        <button class="btn sm" id="btn-go-track-chat">Ver na aba Acompanhar</button></div>`;
+        const bgt = $('#btn-go-track-chat');
+        if (bgt) bgt.onclick = () => { state.clientTab = 'acompanhar'; renderClient($('#app')); };
+      } else if (!act.profileComplete) {
         el.innerHTML = `<div class="card" style="border:2px solid #b26a00;background:#fff8e1"><h3>Fazer um pedido</h3>
         <p class="small">Para pedir pelo chat, complete seus dados primeiro: falta ${esc(act.missing.join(', '))}.</p><button class="btn sm" id="btn-go-profile">Ir para Meus dados</button></div>`;
         const bgp = $('#btn-go-profile');
@@ -1262,7 +1321,30 @@ function renderClientProfile(body) {
       ${DOC_DEFS.map((def, i) => docCardHTML(def, i, DOC_DEFS.length)).join('')}
       <div style="margin-top:14px"><button class="btn" type="submit">Salvar meus dados</button></div>
     </form>
+  </div>
+  <div class="card"><h2>Trocar e-mail da conta</h2>
+    <p class="small">E-mail atual: <strong>${esc(myData.account.email)}</strong>. Para trocar, informe o novo e-mail e a sua senha atual. O novo e-mail passa a ser o de acesso ao site.</p>
+    <div id="email-msg"></div>
+    <form id="f-change-email">
+      <div class="grid2">
+        <div><label>Novo e-mail</label><input name="newEmail" type="email" required></div>
+        <div><label>Senha atual</label><input name="currentPassword" type="password" required></div>
+      </div>
+      <div style="margin-top:14px"><button class="btn" type="submit">Alterar e-mail</button></div>
+    </form>
   </div>`;
+  $('#f-change-email').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const fd = Object.fromEntries(new FormData(e.target));
+    const m = $('#email-msg');
+    try {
+      const r = await api('/api/change-client-email', { method: 'POST', body: JSON.stringify(fd) });
+      myData = await api('/api/my-account');
+      renderClientProfile(body);
+      const m2 = $('#email-msg');
+      if (m2) m2.innerHTML = `<div class="ok">${esc(r.message || 'E-mail alterado com sucesso.')}</div>`;
+    } catch (err) { if (m) m.innerHTML = `<div class="err">${esc(err.message)}</div>`; }
+  });
   $('#btn-sync-me').onclick = async () => {
     try { const r = await api('/api/sync-my-asaas', { method: 'POST', body: '{}' }); showOk(r.ok ? 'Sincronizado com o Asaas.' : 'Não foi possível sincronizar agora.'); myData = await api('/api/my-account'); renderClient($('#app')); }
     catch (err) { showErr(err.message); }
@@ -1817,7 +1899,7 @@ async function renderAdminLoans(body) {
     </div>`).join('')}
   </div>
   <div class="card"><h3>Histórico de cancelamentos e exclusões</h3>
-  ${(audit.audit || []).length === 0 ? '<p class="small">Nenhum cancelamento ou exclusão registrado.</p>' : audit.audit.map((x) => `<p class="small">${new Date(x.created_at).toLocaleString('pt-BR')} · ${esc(x.adminName || 'Cliente')} · ${{ cancel_loan: 'Cancelou', delete_loan: 'Excluiu', delete_client: 'Excluiu cliente', approval_awaiting_acceptance: 'Aprovou aguardando aceite do cliente', client_acceptance: 'Cliente aceitou o valor', client_declined_counteroffer: 'Cliente recusou a contraproposta', refund_requested: 'Cliente pediu devolução', refund_approved: 'Aprovou e estornou', refund_failed: 'Estorno falhou', refund_rejected: 'Recusou devolução', credit_check: 'Consultou Serasa', credit_check_result: 'Registrou resultado da consulta Serasa' }[x.action] || x.action} ${x.target_loan_id ? 'o empréstimo #' + x.target_loan_id : ''} (${BRL(x.amount || 0)})${x.details ? ' · ' + esc(x.details) : ''}</p>`).join('')}
+  ${(audit.audit || []).length === 0 ? '<p class="small">Nenhum cancelamento ou exclusão registrado.</p>' : audit.audit.map((x) => `<p class="small">${new Date(x.created_at).toLocaleString('pt-BR')} · ${esc(x.adminName || 'Cliente')} · ${{ cancel_loan: 'Cancelou', delete_loan: 'Excluiu', delete_client: 'Excluiu cliente', approval_awaiting_acceptance: 'Aprovou aguardando aceite do cliente', client_acceptance: 'Cliente aceitou o valor', client_declined_counteroffer: 'Cliente recusou a contraproposta', refund_requested: 'Cliente pediu devolução', refund_approved: 'Aprovou e estornou', refund_failed: 'Estorno falhou', refund_rejected: 'Recusou devolução', credit_check: 'Consultou Serasa', credit_check_result: 'Registrou resultado da consulta Serasa', contract_signed: 'Assinou o contrato', client_email_changed: 'Trocou o e-mail', client_email_recovered: 'Recuperou o e-mail' }[x.action] || x.action} ${x.target_loan_id ? 'o empréstimo #' + x.target_loan_id : ''} (${BRL(x.amount || 0)})${x.details ? ' · ' + esc(x.details) : ''}</p>`).join('')}
   </div>`;
   $$('[data-loan]', body).forEach((b) => b.onclick = () => openLoanDetail(Number(b.dataset.loan)));
   $$('[data-cancel-loan]', body).forEach((b) => b.onclick = async () => {
@@ -1833,7 +1915,7 @@ async function renderAdminLoans(body) {
     <form id="f-op-loan" class="card">
       <h3>Novo empréstimo do operador</h3>
       <p class="small">Modelo do operador: diária + 7% por parcela.</p>
-      <label>Cliente</label><select name="clientId">${clients.clients.map((c) => `<option value="${c.id}">${esc(c.name)} — ${esc(fmtCPF(c.cpf))}</option>`).join('')}</select>
+      <label>Cliente</label><select name="clientId">${clients.clients.filter((c) => c.id).map((c) => `<option value="${c.id}">${esc(c.name)} — ${esc(fmtCPF(c.cpf))}</option>`).join('')}</select>
       <div class="grid2">
         <div><label>Valor da diária (R$)</label><input name="dailyAmount" type="number" step="0.01" required></div>
         <div><label>Nº de diárias</label><input name="installments" type="number" min="1" required></div>
@@ -2123,6 +2205,35 @@ async function renderAdminCash(body) {
   });
 }
 
+async function openContractModal(loanId) {
+  let r;
+  try { r = await api('/api/admin/contract/' + loanId); }
+  catch (err) { showErr(err.message); return; }
+  const ct = r.contract;
+  openModal(`
+  <h2>Contrato do empréstimo #${ct.loanId}</h2>
+  <p>${ct.status === 'signed'
+    ? `<span class="badge synced">Contrato assinado ✓</span> Assinado em ${new Date(ct.signedAt).toLocaleString('pt-BR')} por ${esc(ct.signedName || '')} (CPF ${esc(fmtCPF(ct.signedCpf || ''))}).`
+    : '<span class="badge pending">Contrato pendente</span> Aguardando a assinatura do cliente.'}</p>
+  <p class="small">Código de verificação (hash SHA-256): <code style="word-break:break-all">${esc(ct.contractHash)}</code>${ct.emailSentAt ? '<br>Envio do e-mail com o link em ' + new Date(ct.emailSentAt).toLocaleString('pt-BR') + '.' : ''}</p>
+  <pre style="white-space:pre-wrap;word-break:break-word;font-family:inherit;font-size:14px;line-height:1.6;background:#fbfdfb;border:1px solid var(--border);border-radius:10px;padding:14px">${esc(ct.contractText || '')}</pre>
+  <div class="row" style="margin-top:12px">
+    ${ct.status === 'pending' ? `<button class="btn sm" data-contract-resend="${ct.loanId}">Reenviar e-mail do contrato</button>` : ''}
+    <button class="btn ghost" onclick="document.querySelector('#modal').classList.remove('open')">Fechar</button>
+  </div>`, true);
+  bindContractButtons($('#modal-box'), () => openContractModal(loanId));
+}
+function bindContractButtons(container, reload) {
+  if (!container) return;
+  container.querySelectorAll('[data-contract-view]').forEach((b) => b.onclick = () => openContractModal(Number(b.dataset.contractView)));
+  container.querySelectorAll('[data-contract-resend]').forEach((b) => b.onclick = async () => {
+    try {
+      const r = await api('/api/admin/contract/' + b.dataset.contractResend + '/resend-email', { method: 'POST', body: '{}' });
+      showOk(r.message || 'E-mail do contrato reenviado.');
+      if (reload) reload();
+    } catch (err) { showErr(err.message); }
+  });
+}
 async function renderAdminClients(body) {
   const r = await api('/api/clients');
   body.innerHTML = `
@@ -2148,6 +2259,16 @@ async function renderAdminClients(body) {
     catch (err) { const m = $('#msg2'); m.innerHTML = `<div class="err">${esc(err.message)}</div>`; }
   });
 }
+function clientSignalBadges(c) {
+  const out = [];
+  if (c.pendingApplication) out.push('<span class="badge new">Novo pedido</span>');
+  if (c.awaitingAcceptance) out.push('<span class="badge waiting">Aguardando aceite</span>');
+  if (c.activeLoan) out.push('<span class="badge pending">Empréstimo ativo</span>');
+  if (c.delinquent) out.push('<span class="badge failed">Parcela vencida</span>');
+  if (c.contract && c.contract.status === 'pending') out.push('<span class="badge pending">Contrato pendente</span>');
+  if (c.contract && c.contract.status === 'signed') out.push('<span class="badge synced">Contrato assinado ✓</span>');
+  return out.join(' ');
+}
 function clientsListHTML(clients) {
   const q = state.clientsQuery.trim().toLowerCase();
   const qDigits = onlyDigits(q);
@@ -2160,12 +2281,20 @@ function clientsListHTML(clients) {
         <div><strong>${esc(c.name)}</strong> · CPF ${esc(fmtCPF(c.cpf))} · ${esc(c.email || '')} · ${esc(c.phone || '')}</div>
         <span class="badge ${c.approved_status === 'approved' ? 'synced' : c.approved_status === 'not_approved' ? 'failed' : 'pending'}">${c.approved_status === 'approved' ? 'Aprovado' : c.approved_status === 'not_approved' ? 'Não aprovado' : 'Em análise'}</span>
       </div>
+      <p>${clientSignalBadges(c)}</p>
+      ${c.pendingApplication ? `<p class="small">Pedido #${c.pendingApplication.id} de ${BRL(c.pendingApplication.amount)} em ${c.pendingApplication.installments}x aguardando análise desde ${new Date(c.pendingApplication.createdAt).toLocaleString('pt-BR')}.</p>` : ''}
+      ${c.awaitingAcceptance ? `<p class="small">Pedido #${c.awaitingAcceptance.id} aguardando o aceite do cliente${c.awaitingAcceptance.approvedAmount ? ' (aprovado ' + BRL(c.awaitingAcceptance.approvedAmount) + ' em ' + c.awaitingAcceptance.installments + 'x)' : ''}.</p>` : ''}
+      ${c.activeLoan ? `<p class="small">Empréstimo #${c.activeLoan.id} de ${BRL(c.activeLoan.amount)}: ${c.activeLoan.paidInstallments} parcela(s) paga(s), ${c.activeLoan.remainingInstallments} restante(s)${c.activeLoan.overdueInstallments ? ', ' + c.activeLoan.overdueInstallments + ' vencida(s)' : ''} · ainda deve ${BRL(c.activeLoan.remaining)}.</p>` : ''}
+      ${c.contract ? `<p class="small">Contrato do empréstimo #${c.contract.loanId}: ${c.contract.status === 'signed' ? 'assinado em ' + new Date(c.contract.signedAt).toLocaleString('pt-BR') + ' por ' + esc(c.contract.signedName || '') : 'aguardando assinatura do cliente'}.</p>` : ''}
       <p class="small">Empréstimos ativos: ${c.activeLoans} · ainda deve: ${BRL(c.remaining)} · limite: ${c.limit_amount ? BRL(c.limit_amount) : 'não definido'}</p>
       <div class="row">
-        <input type="number" min="10" max="500" step="0.01" placeholder="Limite R$ 10–500" id="lim-${c.id}" value="${c.limit_amount || ''}" style="width:170px">
+        ${c.id ? `<input type="number" min="10" max="500" step="0.01" placeholder="Limite R$ 10–500" id="lim-${c.id}" value="${c.limit_amount || ''}" style="width:170px">
         <button class="btn sm" data-limit="${c.id}">Definir limite</button>
-        <button class="btn ghost sm" data-notapp="${c.id}">Marcar não aprovado</button>
-        <button class="btn ghost sm" data-del="${c.id}">Excluir</button>
+        <button class="btn ghost sm" data-notapp="${c.id}">Marcar não aprovado</button>` : '<span class="small">Ainda sem cadastro de cliente (só conta/pedido) — defina o limite pela ficha.</span>'}
+        <button class="btn ghost sm" data-ficha="${esc(c.cpf)}">Ver ficha</button>
+        ${c.contract ? `<button class="btn ghost sm" data-contract-view="${c.contract.loanId}">Ver contrato</button>` : ''}
+        ${c.contract && c.contract.status === 'pending' ? `<button class="btn ghost sm" data-contract-resend="${c.contract.loanId}">Reenviar e-mail do contrato</button>` : ''}
+        <button class="btn ghost sm" data-del-cpf="${esc(c.cpf)}">Excluir</button>
       </div>
     </div>`).join('');
 }
@@ -2179,14 +2308,15 @@ function bindClientRows(body, r) {
     try { await api('/api/set-client-limit', { method: 'POST', body: JSON.stringify({ clientId: Number(b.dataset.notapp), limit: null, approved: false }) }); renderAdminClients(body); }
     catch (err) { showErr(err.message); }
   });
-  $$('[data-del]', body).forEach((b) => b.onclick = () => {
+  $$('[data-del-cpf]', body).forEach((b) => b.onclick = () => {
     // Exclusão completa, igual à da ficha do cliente: cancela os
-    // empréstimos ativos (com as cobranças Pix do Asaas) e apaga perfil,
-    // conta de acesso, pedidos e conversas, com confirmação digitando
-    // EXCLUIR. Apagar só a linha da lista deixava a conta ativa.
-    const c = (r.clients || []).find((x) => String(x.id) === b.dataset.del);
-    openDeleteClientModal(c ? c.cpf : '');
+    // empréstimos ativos (com as cobranças Pix/boleto do Asaas) e apaga
+    // perfil, conta de acesso, pedidos e conversas, com confirmação
+    // digitando EXCLUIR. Apagar só a linha da lista deixava a conta ativa.
+    openDeleteClientModal(b.dataset.delCpf);
   });
+  $$('[data-ficha]', body).forEach((b) => b.onclick = () => openCustomerOverview(b.dataset.ficha));
+  bindContractButtons(body, () => renderAdminClients(body));
 }
 
 // ------------------------------------------------- consulta de crédito (Serasa via Asaas)
@@ -2324,6 +2454,15 @@ async function openCustomerOverview(cpf) {
   <h3>Empréstimos</h3>
   ${ov.loans.length === 0 ? '<p class="small">Nenhum empréstimo.</p>' : ov.loans.map((l) => `<p class="small">Empréstimo #${l.id} · ${BRL(l.amount)} em ${l.installments}x de ${BRL(l.installment_amount)} · pago ${BRL(l.paid)} · restante ${BRL(l.remaining)} · ${l.status === 'paid' ? 'Quitado' : l.status === 'cancelled' ? 'Cancelado' : 'Ativo'}</p>`).join('')}
   <p><strong>Total emprestado: ${BRL(ov.totals.totalBorrowed)} · total pago: ${BRL(ov.totals.totalPaid)} · ainda deve: ${BRL(ov.totals.totalRemaining)}</strong></p>
+  <h3>Contrato de empréstimo</h3>
+  ${ov.contract ? `<p>${ov.contract.status === 'signed'
+      ? `<span class="badge synced">Contrato assinado ✓</span> Empréstimo #${ov.contract.loanId} · assinado em ${new Date(ov.contract.signedAt).toLocaleString('pt-BR')} por ${esc(ov.contract.signedName || '')} (CPF ${esc(fmtCPF(ov.contract.signedCpf || ''))}).`
+      : `<span class="badge pending">Contrato pendente</span> Empréstimo #${ov.contract.loanId} · aguardando a assinatura do cliente${ov.contract.emailSentAt ? ' · envio do e-mail com o link em ' + new Date(ov.contract.emailSentAt).toLocaleString('pt-BR') : ''}.`}</p>
+    <div class="row">
+      <button class="btn ghost sm" data-contract-view="${ov.contract.loanId}">Ver contrato</button>
+      ${ov.contract.status === 'pending' ? `<button class="btn ghost sm" data-contract-resend="${ov.contract.loanId}">Reenviar e-mail do contrato</button>` : ''}
+    </div>`
+    : '<p class="small">Nenhum contrato gerado ainda (o contrato é criado automaticamente quando um empréstimo é aprovado).</p>'}
   <h3>Limite de crédito</h3>
   <p class="small">Limite atual: ${lim && lim.amount ? BRL(lim.amount) : 'não definido'} · análise: ${lim ? (lim.approvedStatus === 'approved' ? 'Aprovado' : lim.approvedStatus === 'not_approved' ? 'Não aprovado' : 'Em análise') : 'Em análise'}</p>
   <div class="row">
@@ -2352,6 +2491,7 @@ async function openCustomerOverview(cpf) {
   };
   const oc = $('#ov-credit');
   if (oc) bindCreditCheck(oc, ov.cpf, () => openCustomerOverview(ov.cpf));
+  bindContractButtons($('#modal-box'), () => openCustomerOverview(ov.cpf));
   $('#btn-ov-limit').onclick = async () => {
     const v = Number($('#ov-limit').value);
     const st = $('#ov-approved').value;

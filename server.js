@@ -3880,11 +3880,13 @@ route('GET', '/api/summary', async (req, res) => {
   const receivedMonth = round2((await db.prepare("SELECT COALESCE(SUM(amount),0) AS t FROM payments WHERE paid_at >= ?").get(todayStr().slice(0, 8) + '01T00:00:00')).t);
   const open = round2(loans.reduce((s, l) => s + l.remaining, 0));
   const overdue = round2(loans.reduce((s, l) => s + l.overdue, 0));
-  const pending = (await db.prepare("SELECT COUNT(*) AS n FROM loan_applications WHERE status = 'pending'").get()).n;
-  const unseenPending = (await db.prepare("SELECT COUNT(*) AS n FROM loan_applications WHERE status = 'pending' AND (seen_by_admin IS NULL OR seen_by_admin = 0)").get()).n;
-  const unseenChatOrders = (await db.prepare("SELECT COUNT(*) AS n FROM loan_applications WHERE status = 'pending' AND source = 'chat' AND (seen_by_admin IS NULL OR seen_by_admin = 0)").get()).n;
+  const appCounts = applicationCountsFromRows(
+    await db.prepare('SELECT id, status, seen_by_admin, source FROM loan_applications').all());
   const pendingRefunds = (await db.prepare("SELECT COUNT(*) AS n FROM refund_requests WHERE status = 'pending'").get()).n;
-  sendJSON(res, 200, { ok: true, dueToday, receivedToday, receivedMonth, open, overdue, pending, unseenPending, unseenChatOrders, pendingRefunds, loans });
+  sendJSON(res, 200, { ok: true, dueToday, receivedToday, receivedMonth, open, overdue,
+    pending: appCounts.counts.pending, unseenPending: appCounts.unseenPending,
+    unseenChatOrders: appCounts.unseenChatOrders, counts: appCounts.counts,
+    pendingRefunds, loans, updatedAt: nowISO() });
 });
 
 // Contagem de pedidos por situação, para as sub-abas da seção Pedidos do
@@ -3895,17 +3897,34 @@ route('GET', '/api/summary', async (req, res) => {
 // enviado para pagamento) e 'rejected' (recusado pelo administrador ou
 // cancelado quando o cliente recusa a contraproposta — nesse caso
 // acceptance_choice = 'declined').
-async function applicationStatusCounts() {
-  const rows = await db.prepare('SELECT status, COUNT(*) AS n FROM loan_applications GROUP BY status').all();
+// Fonte única dos contadores de pedidos: UMA consulta deriva contadores
+// das sub-abas, pendentes, não vistos e último pedido. Antes cada número
+// vinha de uma consulta separada e, com mudança no meio, o selo da aba
+// podia mostrar um número que a lista de pedidos não tinha (selo fantasma
+// relatado em 25/12/2026). 'cancelled' legado conta em Recusados e
+// cancelados, igual à lista. Aceita linhas já carregadas (listagem) para
+// contador e lista nascerem exatamente dos mesmos registros.
+function applicationCountsFromRows(rows) {
   const counts = { pending: 0, awaitingAcceptance: 0, approved: 0, rejected: 0, total: 0 };
+  let unseenPending = 0, unseenChatOrders = 0, latestApplicationId = 0;
   for (const row of rows) {
-    counts.total += row.n;
-    if (row.status === 'pending') counts.pending = row.n;
-    else if (row.status === 'awaiting_acceptance') counts.awaitingAcceptance = row.n;
-    else if (row.status === 'approved') counts.approved = row.n;
-    else if (row.status === 'rejected') counts.rejected = row.n;
+    counts.total++;
+    if (row.id > latestApplicationId) latestApplicationId = row.id;
+    if (row.status === 'pending') {
+      counts.pending++;
+      if (!row.seen_by_admin) {
+        unseenPending++;
+        if (row.source === 'chat') unseenChatOrders++;
+      }
+    } else if (row.status === 'awaiting_acceptance') counts.awaitingAcceptance++;
+    else if (row.status === 'approved') counts.approved++;
+    else if (row.status === 'rejected' || row.status === 'cancelled') counts.rejected++;
   }
-  return counts;
+  return { counts, unseenPending, unseenChatOrders, latestApplicationId };
+}
+async function applicationStatusCounts() {
+  const rows = await db.prepare('SELECT id, status, seen_by_admin, source FROM loan_applications').all();
+  return applicationCountsFromRows(rows).counts;
 }
 
 route('GET', '/api/applications', async (req, res) => {
@@ -3947,11 +3966,13 @@ route('GET', '/api/applications', async (req, res) => {
       } : null,
     };
   });
-  const unseenPending = (await db.prepare("SELECT COUNT(*) AS n FROM loan_applications WHERE status = 'pending' AND (seen_by_admin IS NULL OR seen_by_admin = 0)").get()).n;
-  const unseenChatOrders = (await db.prepare("SELECT COUNT(*) AS n FROM loan_applications WHERE status = 'pending' AND source = 'chat' AND (seen_by_admin IS NULL OR seen_by_admin = 0)").get()).n;
+  // Contadores derivados das MESMAS linhas devolvidas na lista: selo,
+  // sub-abas e itens visíveis nunca divergem.
+  const appCounts = applicationCountsFromRows(rows);
   const pendingRefunds = (await db.prepare("SELECT COUNT(*) AS n FROM refund_requests WHERE status = 'pending'").get()).n;
-  const counts = await applicationStatusCounts();
-  sendJSON(res, 200, { ok: true, applications: apps, unseenPending, unseenChatOrders, pendingRefunds, counts });
+  sendJSON(res, 200, { ok: true, applications: apps,
+    unseenPending: appCounts.unseenPending, unseenChatOrders: appCounts.unseenChatOrders,
+    pendingRefunds, counts: appCounts.counts, updatedAt: nowISO() });
 });
 
 route('GET', '/api/application/:id', async (req, res, params) => {
@@ -5330,12 +5351,14 @@ route('POST', '/api/push/test', async (req, res) => {
 // precisa redesenhar a aba atual.
 async function adminLiveSummary() {
   const count = async (sql, ...args) => (await db.prepare(sql).get(...args)).n;
-  const pending = await count("SELECT COUNT(*) AS n FROM loan_applications WHERE status = 'pending'");
-  const unseenPending = await count("SELECT COUNT(*) AS n FROM loan_applications WHERE status = 'pending' AND (seen_by_admin IS NULL OR seen_by_admin = 0)");
-  const unseenChatOrders = await count("SELECT COUNT(*) AS n FROM loan_applications WHERE status = 'pending' AND source = 'chat' AND (seen_by_admin IS NULL OR seen_by_admin = 0)");
+  const appCounts = applicationCountsFromRows(
+    await db.prepare('SELECT id, status, seen_by_admin, source FROM loan_applications').all());
+  const counts = appCounts.counts;
+  const pending = counts.pending;
+  const unseenPending = appCounts.unseenPending;
+  const unseenChatOrders = appCounts.unseenChatOrders;
   const pendingRefunds = await count("SELECT COUNT(*) AS n FROM refund_requests WHERE status = 'pending'");
-  const counts = await applicationStatusCounts();
-  const latest = await db.prepare('SELECT MAX(id) AS id FROM loan_applications').get();
+  const latest = { id: appCounts.latestApplicationId };
   // Empréstimos/parcelas: vencidas, a receber hoje e total em aberto.
   const activeLoans = await db.prepare("SELECT * FROM loans WHERE status = 'active'").all();
   let overdueInstallments = 0, overdueAmount = 0, dueTodayAmount = 0, openAmount = 0;

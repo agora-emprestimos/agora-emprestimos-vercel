@@ -199,6 +199,7 @@ async function initDb() {
     provider_payment_id TEXT,
     provider_status TEXT,
     installments_json TEXT,
+    pix_qr_image TEXT,
     created_at TEXT NOT NULL,
     UNIQUE (loan_id, installment, method)
   );
@@ -371,6 +372,11 @@ async function initDb() {
   // cobertas (ex.: '[1,2,3,4]'); cobranças antigas ficam NULL e valem
   // só para a parcela da coluna installment.
   try { await db.exec('ALTER TABLE installment_charges ADD COLUMN installments_json TEXT'); } catch {}
+  // Imagem do QR Code Pix retornada pelo Asaas (encodedImage), guardada
+  // para a tela de pagamento mostrar o QR também ao reaproveitar a
+  // cobrança pendente. Cobranças antigas ficam NULL e a tela gera o QR
+  // a partir do código copia-e-cola.
+  try { await db.exec('ALTER TABLE installment_charges ADD COLUMN pix_qr_image TEXT'); } catch {}
   // Data de nascimento do cliente (cadastro). Perfis antigos ficam sem a
   // data (NULL) até o cliente completar em "Meus dados" ou no próximo pedido.
   try { await db.exec('ALTER TABLE client_profiles ADD COLUMN birth_date TEXT'); } catch {}
@@ -727,6 +733,318 @@ function buildPixPayload({ key, name, city, amount, description }) {
   payload += crc16ccitt(payload);
   return payload;
 }
+
+// ---- QR Code Pix gerado pelo próprio app (JS puro, sem dependência) ----
+// Codifica o payload BR Code (chave aleatória do Caixa, valor,
+// recebedor, cidade e descrição) em modo byte com correção de erro M,
+// versões 1 a 20, e devolve um SVG em data URL para a tela de
+// pagamento exibir a imagem grande para escanear com o app do banco.
+// Sem CDN nem biblioteca externa: funciona no deploy serverless e
+// offline de terceiros. A imagem do Asaas (encodedImage) continua
+// sendo usada quando existe; este gerador cobre o Pix local e serve
+// de reserva para cobrança do Asaas sem imagem salva.
+// Tabela de blocos (nível M): por versão, grupos de
+// [nº de blocos, codewords totais por bloco, codewords de dados por bloco].
+const QR_EC_BLOCKS_M = [
+  null,
+  [[1, 26, 16]], [[1, 44, 28]], [[1, 70, 44]], [[2, 50, 32]],
+  [[2, 67, 43]], [[4, 43, 27]], [[4, 49, 31]],
+  [[2, 60, 38], [2, 61, 39]], [[3, 58, 36], [2, 59, 37]],
+  [[4, 69, 43], [1, 70, 44]], [[1, 80, 50], [4, 81, 51]],
+  [[6, 58, 36], [2, 59, 37]], [[8, 59, 37], [1, 60, 38]],
+  [[4, 64, 40], [5, 65, 41]], [[5, 65, 41], [5, 66, 42]],
+  [[7, 73, 45], [3, 74, 46]], [[10, 74, 46], [1, 75, 47]],
+  [[9, 69, 43], [4, 70, 44]], [[3, 70, 44], [11, 71, 45]],
+  [[3, 67, 41], [13, 68, 42]],
+];
+const QR_ALIGNMENT_CENTERS = [
+  null, [], [6, 18], [6, 22], [6, 26], [6, 30], [6, 34],
+  [6, 22, 38], [6, 24, 42], [6, 26, 46], [6, 28, 50], [6, 30, 54],
+  [6, 32, 58], [6, 34, 62], [6, 26, 46, 66], [6, 26, 48, 70],
+  [6, 26, 50, 74], [6, 30, 54, 78], [6, 30, 56, 82],
+  [6, 30, 58, 86], [6, 34, 62, 90],
+];
+const QR_REMAINDER_BITS = [0, 0, 7, 7, 7, 7, 7, 0, 0, 0, 0, 0, 0, 0, 3, 3, 3, 3, 3, 3, 3];
+// Tabelas do corpo de Galois GF(256) com polinômio primitivo 0x11D.
+const QR_GF_EXP = new Array(512);
+const QR_GF_LOG = new Array(256);
+{
+  let x = 1;
+  for (let i = 0; i < 255; i++) {
+    QR_GF_EXP[i] = x;
+    QR_GF_LOG[x] = i;
+    x <<= 1;
+    if (x & 0x100) x ^= 0x11d;
+  }
+  for (let i = 255; i < 512; i++) QR_GF_EXP[i] = QR_GF_EXP[i - 255];
+}
+function qrGfMul(a, b) {
+  return (a && b) ? QR_GF_EXP[QR_GF_LOG[a] + QR_GF_LOG[b]] : 0;
+}
+// Polinômio gerador Reed-Solomon do grau dado (coeficientes sem o líder).
+function qrRsDivisor(degree) {
+  const result = new Array(degree).fill(0);
+  result[degree - 1] = 1;
+  let root = 1;
+  for (let i = 0; i < degree; i++) {
+    for (let j = 0; j < result.length; j++) {
+      result[j] = qrGfMul(result[j], root);
+      if (j + 1 < result.length) result[j] ^= result[j + 1];
+    }
+    root = qrGfMul(root, 0x02);
+  }
+  return result;
+}
+function qrRsRemainder(data, divisor) {
+  const result = new Array(divisor.length).fill(0);
+  for (const b of data) {
+    const factor = b ^ result.shift();
+    result.push(0);
+    for (let i = 0; i < divisor.length; i++) result[i] ^= qrGfMul(divisor[i], factor);
+  }
+  return result;
+}
+// Codewords finais (dados + correção intercalados por bloco) do texto.
+function qrCodewords(text) {
+  const bytes = Array.from(Buffer.from(String(text), 'utf8'));
+  for (let version = 1; version <= 20; version++) {
+    const groups = QR_EC_BLOCKS_M[version];
+    const dataCapacity = groups.reduce((s, g) => s + g[0] * g[2], 0);
+    const lengthBits = version <= 9 ? 8 : 16;
+    if (4 + lengthBits + bytes.length * 8 > dataCapacity * 8) continue;
+    // Fluxo de bits: modo byte (0100) + tamanho + dados + terminador.
+    const bits = [];
+    const pushBits = (value, length) => {
+      for (let i = length - 1; i >= 0; i--) bits.push((value >>> i) & 1);
+    };
+    pushBits(0b0100, 4);
+    pushBits(bytes.length, lengthBits);
+    for (const b of bytes) pushBits(b, 8);
+    const capacityBits = dataCapacity * 8;
+    for (let i = 0; i < 4 && bits.length < capacityBits; i++) bits.push(0);
+    while (bits.length % 8) bits.push(0);
+    const data = [];
+    for (let i = 0; i < bits.length; i += 8) {
+      let byte = 0;
+      for (let j = 0; j < 8; j++) byte = (byte << 1) | bits[i + j];
+      data.push(byte);
+    }
+    for (let pad = 0xec; data.length < dataCapacity; pad ^= 0xec ^ 0x11) data.push(pad);
+    // Divide nos blocos, calcula a correção de cada um e intercala.
+    const blocks = [];
+    let offset = 0;
+    for (const [count, totalPerBlock, dataPerBlock] of groups) {
+      const ecLength = totalPerBlock - dataPerBlock;
+      const divisor = qrRsDivisor(ecLength);
+      for (let i = 0; i < count; i++) {
+        const blockData = data.slice(offset, offset + dataPerBlock);
+        offset += dataPerBlock;
+        blocks.push({ data: blockData, ec: qrRsRemainder(blockData, divisor) });
+      }
+    }
+    const result = [];
+    const maxData = Math.max(...blocks.map((b) => b.data.length));
+    for (let i = 0; i < maxData; i++) {
+      for (const b of blocks) if (i < b.data.length) result.push(b.data[i]);
+    }
+    const maxEc = Math.max(...blocks.map((b) => b.ec.length));
+    for (let i = 0; i < maxEc; i++) {
+      for (const b of blocks) if (i < b.ec.length) result.push(b.ec[i]);
+    }
+    return { version, codewords: result };
+  }
+  return null; // texto longo demais para a versão 20-M
+}
+// Matriz de módulos (true = escuro) com a melhor máscara pela
+// pontuação de penalidade padrão do QR Code.
+function qrMatrix(text) {
+  const encoded = qrCodewords(text);
+  if (!encoded) return null;
+  const { version, codewords } = encoded;
+  const size = version * 4 + 17;
+  const modules = Array.from({ length: size }, () => new Array(size).fill(false));
+  const isFunction = Array.from({ length: size }, () => new Array(size).fill(false));
+  const setFunction = (x, y, dark) => {
+    if (x >= 0 && x < size && y >= 0 && y < size) {
+      modules[y][x] = !!dark;
+      isFunction[y][x] = true;
+    }
+  };
+  // Linhas de tempo (timing) primeiro: os padrões de localização
+  // desenham por cima nos cantos.
+  // Linhas de tempo (timing).
+  for (let i = 0; i < size; i++) {
+    setFunction(6, i, i % 2 === 0);
+    setFunction(i, 6, i % 2 === 0);
+  }
+  // Padrões de localização (cantos) com separadores.
+  const drawFinder = (cx, cy) => {
+    for (let dy = -4; dy <= 4; dy++) {
+      for (let dx = -4; dx <= 4; dx++) {
+        const dist = Math.max(Math.abs(dx), Math.abs(dy));
+        setFunction(cx + dx, cy + dy, dist !== 2 && dist !== 4);
+      }
+    }
+  };
+  drawFinder(3, 3);
+  drawFinder(size - 4, 3);
+  drawFinder(3, size - 4);
+  // Padrões de alinhamento.
+  const centers = QR_ALIGNMENT_CENTERS[version];
+  for (const cy of centers) {
+    for (const cx of centers) {
+      const nearFinder = (cx === centers[0] && cy === centers[0])
+        || (cx === centers[0] && cy === centers[centers.length - 1])
+        || (cx === centers[centers.length - 1] && cy === centers[0]);
+      if (centers.length > 1 && nearFinder) continue;
+      for (let dy = -2; dy <= 2; dy++) {
+        for (let dx = -2; dx <= 2; dx++) {
+          setFunction(cx + dx, cy + dy, Math.max(Math.abs(dx), Math.abs(dy)) !== 1);
+        }
+      }
+    }
+  }
+  // Reserva das informações de formato (preenchidas por máscara) e o
+  // módulo escuro fixo.
+  const drawFormatBits = (mask) => {
+    const data = mask; // nível M = 00 nos 2 bits altos
+    let rem = data;
+    for (let i = 0; i < 10; i++) rem = (rem << 1) ^ ((rem >>> 9) * 0x537);
+    const bits = ((data << 10) | rem) ^ 0x5412;
+    const getBit = (i) => ((bits >>> i) & 1) !== 0;
+    for (let i = 0; i <= 5; i++) setFunction(8, i, getBit(i));
+    setFunction(8, 7, getBit(6));
+    setFunction(8, 8, getBit(7));
+    setFunction(7, 8, getBit(8));
+    for (let i = 9; i < 15; i++) setFunction(14 - i, 8, getBit(i));
+    for (let i = 0; i < 8; i++) setFunction(size - 1 - i, 8, getBit(i));
+    for (let i = 8; i < 15; i++) setFunction(8, size - 15 + i, getBit(i));
+    setFunction(8, size - 8, true);
+  };
+  drawFormatBits(0);
+  // Informações de versão (versão 7 em diante).
+  if (version >= 7) {
+    let rem = version;
+    for (let i = 0; i < 12; i++) rem = (rem << 1) ^ ((rem >>> 11) * 0x1f25);
+    const bits = (version << 12) | rem;
+    for (let i = 0; i < 18; i++) {
+      const dark = ((bits >>> i) & 1) !== 0;
+      setFunction(size - 11 + (i % 3), Math.floor(i / 3), dark);
+      setFunction(Math.floor(i / 3), size - 11 + (i % 3), dark);
+    }
+  }
+  // Dados em zigue-zague a partir do canto inferior direito.
+  const totalBits = codewords.length * 8 + QR_REMAINDER_BITS[version];
+  let bitIndex = 0;
+  for (let right = size - 1; right >= 1; right -= 2) {
+    if (right === 6) right = 5;
+    for (let vert = 0; vert < size; vert++) {
+      for (let j = 0; j < 2; j++) {
+        const x = right - j;
+        const upward = ((right + 1) & 2) === 0;
+        const y = upward ? size - 1 - vert : vert;
+        if (!isFunction[y][x] && bitIndex < totalBits) {
+          const byte = codewords[Math.floor(bitIndex / 8)] || 0;
+          modules[y][x] = ((byte >>> (7 - (bitIndex % 8))) & 1) !== 0;
+          bitIndex++;
+        }
+      }
+    }
+  }
+  // Máscaras: aplica, desenha o formato e pontua; fica a menor pena.
+  const maskCondition = (mask, x, y) => {
+    switch (mask) {
+      case 0: return (x + y) % 2 === 0;
+      case 1: return y % 2 === 0;
+      case 2: return x % 3 === 0;
+      case 3: return (x + y) % 3 === 0;
+      case 4: return (Math.floor(y / 2) + Math.floor(x / 3)) % 2 === 0;
+      case 5: { const p = x * y; return (p % 2) + (p % 3) === 0; }
+      case 6: { const p = x * y; return ((p % 2) + (p % 3)) % 2 === 0; }
+      default: return (((x + y) % 2) + ((x * y) % 3)) % 2 === 0;
+    }
+  };
+  const applyMask = (mask) => {
+    for (let y = 0; y < size; y++) {
+      for (let x = 0; x < size; x++) {
+        if (!isFunction[y][x] && maskCondition(mask, x, y)) modules[y][x] = !modules[y][x];
+      }
+    }
+  };
+  const penalty = () => {
+    let score = 0;
+    const lines = [];
+    for (let y = 0; y < size; y++) lines.push(modules[y]);
+    for (let x = 0; x < size; x++) lines.push(modules.map((row) => row[x]));
+    for (const line of lines) {
+      // Sequências longas da mesma cor.
+      let runColor = line[0];
+      let runLength = 1;
+      for (let i = 1; i <= size; i++) {
+        if (i < size && line[i] === runColor) { runLength++; continue; }
+        if (runLength >= 5) score += 3 + (runLength - 5);
+        if (i < size) { runColor = line[i]; runLength = 1; }
+      }
+      // Padrão parecido com o de localização com margem clara.
+      for (let i = 0; i + 7 <= size; i++) {
+        const pattern = line.slice(i, i + 7).map((v) => (v ? '1' : '0')).join('');
+        if (pattern !== '1011101') continue;
+        const before = i >= 4 && line.slice(i - 4, i).every((v) => !v);
+        const after = i + 11 <= size && line.slice(i + 7, i + 11).every((v) => !v);
+        if (before || after) score += 40;
+      }
+    }
+    // Blocos 2x2 da mesma cor.
+    for (let y = 0; y < size - 1; y++) {
+      for (let x = 0; x < size - 1; x++) {
+        const c = modules[y][x];
+        if (c === modules[y][x + 1] && c === modules[y + 1][x] && c === modules[y + 1][x + 1]) score += 3;
+      }
+    }
+    // Proporção de módulos escuros longe de 50%.
+    let dark = 0;
+    for (const row of modules) for (const v of row) if (v) dark++;
+    const total = size * size;
+    const k = Math.ceil(Math.abs(dark * 20 - total * 10) / total) - 1;
+    if (k > 0) score += k * 10;
+    return score;
+  };
+  let bestMask = 0;
+  let bestPenalty = Infinity;
+  for (let mask = 0; mask < 8; mask++) {
+    applyMask(mask);
+    drawFormatBits(mask);
+    const score = penalty();
+    if (score < bestPenalty) { bestPenalty = score; bestMask = mask; }
+    applyMask(mask);
+  }
+  applyMask(bestMask);
+  drawFormatBits(bestMask);
+  return { version, size, modules };
+}
+// SVG do QR Code (fundo branco, zona de silêncio de 4 módulos) em
+// data URL, pronto para <img src>. Retorna null se não couber.
+function qrSvgDataUrl(text) {
+  const qr = qrMatrix(text);
+  if (!qr) return null;
+  const { size, modules } = qr;
+  const parts = [];
+  for (let y = 0; y < size; y++) {
+    let x = 0;
+    while (x < size) {
+      if (!modules[y][x]) { x++; continue; }
+      let run = 1;
+      while (x + run < size && modules[y][x + run]) run++;
+      parts.push(`M${x} ${y}h${run}v1h${-run}z`);
+      x += run;
+    }
+  }
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="-4 -4 ${size + 8} ${size + 8}">`
+    + `<rect x="-4" y="-4" width="${size + 8}" height="${size + 8}" fill="#ffffff"/>`
+    + `<path d="${parts.join('')}" fill="#000000"/></svg>`;
+  return 'data:image/svg+xml;base64,' + Buffer.from(svg, 'utf8').toString('base64');
+}
+
 function clientInstallment(amount, installments) {
   // Regra confirmada: parcela = (total / nº parcelas) + 7% do valor total
   return round2(amount / installments + 0.07 * amount);
@@ -3023,6 +3341,16 @@ route('DELETE', '/api/admin/support-answer/:key', async (req, res, params) => {
 function chargeResponse(row, extra = {}) {
   if (!row) return null;
   const covered = chargeInstallments(row);
+  // QR Code para a tela de pagamento: imagem do Asaas quando existe
+  // (guardada na cobrança, inclusive no reaproveitamento); senão, QR
+  // gerado pelo app a partir do código copia-e-cola (Pix local com a
+  // chave aleatória do Caixa, ou cobrança antiga sem imagem salva).
+  const storedQrImage = extra.pixQrImage || row.pix_qr_image || row.pixQrImage || null;
+  const pixQrCodeImage = row.method === 'pix' && row.code
+    ? (storedQrImage
+      ? (String(storedQrImage).startsWith('data:') ? storedQrImage : `data:image/png;base64,${storedQrImage}`)
+      : qrSvgDataUrl(row.code))
+    : null;
   return {
     id: row.id,
     loanId: row.loan_id !== undefined ? row.loan_id : row.loanId,
@@ -3041,7 +3369,10 @@ function chargeResponse(row, extra = {}) {
     identificationField: row.identification_field || row.identificationField || row.barcode || null,
     bankSlipUrl: row.bank_slip_url || row.bankSlipUrl || null,
     invoiceUrl: row.invoice_url || row.invoiceUrl || null,
-    pixQrImage: extra.pixQrImage || row.pixQrImage || null,
+    pixQrImage: storedQrImage,
+    pixQrCodeImage,
+    pixQrPayload: row.method === 'pix' ? (row.code || null) : null,
+    pixQrSource: pixQrCodeImage ? (storedQrImage ? 'asaas' : 'app') : null,
     provider: row.provider,
     providerPaymentId: row.provider_payment_id || row.providerPaymentId || null,
     providerStatus: row.provider_status || row.providerStatus || null,
@@ -3185,11 +3516,11 @@ route('POST', '/api/generate-charge', async (req, res) => {
         }
       }
       const row = await db.prepare(`INSERT INTO installment_charges
-        (loan_id, installment, amount, due_date, method, code, barcode, identification_field, bank_slip_url, invoice_url, provider, provider_payment_id, provider_status, installments_json, created_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'asaas', ?, ?, ?, ?)`)
+        (loan_id, installment, amount, due_date, method, code, barcode, identification_field, bank_slip_url, invoice_url, provider, provider_payment_id, provider_status, installments_json, pix_qr_image, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'asaas', ?, ?, ?, ?, ?)`)
         .run(loanId, group[0], amount, dueDate, method, code, identificationField,
           identificationField, bankSlipUrl, invoiceUrl, pay.id, pay.status || 'PENDING',
-          JSON.stringify(group), nowISO());
+          JSON.stringify(group), pixQrImage, nowISO());
       const saved = await db.prepare('SELECT * FROM installment_charges WHERE id = ?').get(Number(row.lastInsertRowid));
       return sendJSON(res, 200, {
         ok: true,

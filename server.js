@@ -2447,24 +2447,69 @@ route('GET', '/api/summary', async (req, res) => {
   sendJSON(res, 200, { ok: true, dueToday, receivedToday, open, overdue, pending, unseenPending, unseenChatOrders, pendingRefunds, loans });
 });
 
+// Contagem de pedidos por situação, para as sub-abas da seção Pedidos do
+// administrador (Pendentes / Aguardando aceite do cliente / Enviados para
+// pagamento / Recusados e cancelados / Todos). Status reais no banco:
+// 'pending' (aguardando análise), 'awaiting_acceptance' (contraproposta
+// aguardando o cliente aceitar/recusar), 'approved' (empréstimo criado e
+// enviado para pagamento) e 'rejected' (recusado pelo administrador ou
+// cancelado quando o cliente recusa a contraproposta — nesse caso
+// acceptance_choice = 'declined').
+async function applicationStatusCounts() {
+  const rows = await db.prepare('SELECT status, COUNT(*) AS n FROM loan_applications GROUP BY status').all();
+  const counts = { pending: 0, awaitingAcceptance: 0, approved: 0, rejected: 0, total: 0 };
+  for (const row of rows) {
+    counts.total += row.n;
+    if (row.status === 'pending') counts.pending = row.n;
+    else if (row.status === 'awaiting_acceptance') counts.awaitingAcceptance = row.n;
+    else if (row.status === 'approved') counts.approved = row.n;
+    else if (row.status === 'rejected') counts.rejected = row.n;
+  }
+  return counts;
+}
+
 route('GET', '/api/applications', async (req, res) => {
   const a = await adminFromSession(req, res); if (!a) return;
-  const apps = (await db.prepare('SELECT * FROM loan_applications ORDER BY id DESC').all()).map((x) => ({
-    ...x,
-    source: x.source || 'form',
-    seenByAdmin: !!x.seen_by_admin,
-    approvedAmount: x.approved_amount || null,
-    approvedInstallments: x.approved_installments || null,
-    installmentAmount: clientInstallment(x.amount, x.installments),
-    totalToPay: round2(clientInstallment(x.amount, x.installments) * x.installments),
-    hasProof: !!(x.proof_data || x.proof_path),
-    hasIdDocument: !!x.id_document_data,
-    hasSelfie: !!x.selfie_data,
-  }));
+  const rows = await db.prepare('SELECT * FROM loan_applications ORDER BY id DESC').all();
+  // Último envio Pix de cada pedido aprovado, para a sub-aba "Enviados
+  // para pagamento" mostrar a situação real do envio (pendente, feito ou
+  // falhou) sem inventar dado que não existe no sistema.
+  const transfers = await db.prepare('SELECT * FROM loan_transfers WHERE application_id IS NOT NULL ORDER BY id DESC').all();
+  const lastTransferByApp = new Map();
+  for (const t of transfers) {
+    if (!lastTransferByApp.has(t.application_id)) lastTransferByApp.set(t.application_id, t);
+  }
+  const apps = rows.map((x) => {
+    const t = lastTransferByApp.get(x.id) || null;
+    const approvedAmount = x.approved_amount || null;
+    const approvedInstallments = x.approved_installments || null;
+    return {
+      ...x,
+      createdAt: x.created_at,
+      source: x.source || 'form',
+      seenByAdmin: !!x.seen_by_admin,
+      approvedAmount,
+      approvedInstallments,
+      installmentAmount: clientInstallment(x.amount, x.installments),
+      totalToPay: round2(clientInstallment(x.amount, x.installments) * x.installments),
+      approvedInstallmentAmount: approvedAmount
+        ? clientInstallment(approvedAmount, approvedInstallments || x.installments) : null,
+      approvedTotalToPay: approvedAmount
+        ? round2(clientInstallment(approvedAmount, approvedInstallments || x.installments) * (approvedInstallments || x.installments)) : null,
+      hasProof: !!(x.proof_data || x.proof_path),
+      hasIdDocument: !!x.id_document_data,
+      hasSelfie: !!x.selfie_data,
+      transfer: t ? {
+        status: t.status, provider: t.provider, providerStatus: t.provider_status,
+        errorMessage: t.error_message, amount: t.amount, createdAt: t.created_at,
+      } : null,
+    };
+  });
   const unseenPending = (await db.prepare("SELECT COUNT(*) AS n FROM loan_applications WHERE status = 'pending' AND (seen_by_admin IS NULL OR seen_by_admin = 0)").get()).n;
   const unseenChatOrders = (await db.prepare("SELECT COUNT(*) AS n FROM loan_applications WHERE status = 'pending' AND source = 'chat' AND (seen_by_admin IS NULL OR seen_by_admin = 0)").get()).n;
   const pendingRefunds = (await db.prepare("SELECT COUNT(*) AS n FROM refund_requests WHERE status = 'pending'").get()).n;
-  sendJSON(res, 200, { ok: true, applications: apps, unseenPending, unseenChatOrders, pendingRefunds });
+  const counts = await applicationStatusCounts();
+  sendJSON(res, 200, { ok: true, applications: apps, unseenPending, unseenChatOrders, pendingRefunds, counts });
 });
 
 route('GET', '/api/application/:id', async (req, res, params) => {
@@ -3499,8 +3544,11 @@ route('GET', '/api/admin/badges', async (req, res) => {
   const unseenChatOrders = (await db.prepare("SELECT COUNT(*) AS n FROM loan_applications WHERE status = 'pending' AND source = 'chat' AND (seen_by_admin IS NULL OR seen_by_admin = 0)").get()).n;
   const pendingRefunds = (await db.prepare("SELECT COUNT(*) AS n FROM refund_requests WHERE status = 'pending'").get()).n;
   const latest = await db.prepare('SELECT MAX(id) AS id FROM loan_applications').get();
+  // Contagens por situação para os contadores das sub-abas de Pedidos,
+  // atualizados no mesmo polling leve (só números, sem dados do cliente).
+  const counts = await applicationStatusCounts();
   sendJSON(res, 200, {
-    ok: true, pending, unseenPending, unseenChatOrders, pendingRefunds,
+    ok: true, pending, unseenPending, unseenChatOrders, pendingRefunds, counts,
     latestApplicationId: latest && latest.id ? latest.id : 0,
   });
 });

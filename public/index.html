@@ -1113,6 +1113,16 @@ function chargeDueText(r) {
     ? `Vencimento da cobrança: ${due} (a parcela venceu em ${original}; a cobrança foi gerada com vencimento para hoje)`
     : `Vencimento ${due}`;
 }
+// QR Code Pix grande para escanear com o app do banco, junto do
+// código copia-e-cola. A imagem vem pronta do servidor: do Asaas
+// quando a cobrança é dele, ou gerada pelo app a partir do código
+// com a chave aleatória do Caixa (Pix local).
+function pixQrHTML(r) {
+  const img = r.pixQrCodeImage || (r.pixQrImage ? 'data:image/png;base64,' + r.pixQrImage : '');
+  if (!img) return '';
+  return `<p><strong>Escaneie o QR Code ou copie o código Pix</strong> — ${BRL(r.amount)}</p>`
+    + `<p style="text-align:center"><img src="${img}" alt="QR Code Pix de ${BRL(r.amount)}" style="width:min(280px,80vw);height:auto;background:#fff;padding:8px;border:1px solid #ddd;border-radius:12px"></p>`;
+}
 async function openChargeModal(loanId, inst, method) {
   const r = await api('/api/generate-charge', { method: 'POST', body: JSON.stringify({ loanId: Number(loanId), installment: Number(inst), method, today: new Date().toISOString().slice(0, 10) }) });
   if (method === 'boleto') {
@@ -1134,7 +1144,7 @@ async function openChargeModal(loanId, inst, method) {
     <p class="small">${chargeDueText(r)} · ${r.provider === 'asaas' ? 'Cobrança real do Asaas' + (r.asaasEnvironment ? ' (' + (r.asaasEnvironment === 'production' ? 'Produção' : 'Testes/Sandbox') + ')' : '') : 'Código gerado pelo app'}</p>
     ${chargeGroupText(r) ? `<p class="small">${chargeGroupText(r)}</p>` : ''}
     ${r.warning ? `<p class="small">${esc(r.warning)}</p>` : ''}
-    ${r.pixQrImage ? `<p><img src="data:image/png;base64,${r.pixQrImage}" alt="QR Code Pix" style="max-width:220px"></p>` : ''}
+    ${pixQrHTML(r)}
     <p>Pix copia e cola:</p><code class="pix">${esc(r.code || '')}</code>
     <div class="row" style="margin-top:10px"><button class="btn" onclick="navigator.clipboard.writeText(${JSON.stringify(r.code || '')});this.textContent='Copiado!'">Copiar código</button><button class="btn ghost" onclick="document.querySelector('#modal').classList.remove('open')">Fechar</button></div>
     <p class="small">Depois do pagamento, a baixa acontece pela sincronização do Asaas ou pelo registro do administrador.</p>`);
@@ -2316,7 +2326,7 @@ async function openLoanDetail(id) {
         const link = c.bankSlipUrl || c.invoiceUrl || '';
         $('#loan-msg').innerHTML = `<p class="ok">${chargeTitle(c, 'boleto', inst)} gerado no Asaas${c.asaasEnvironment ? ' (' + (c.asaasEnvironment === 'production' ? 'Produção' : 'Testes/Sandbox') + ')' : ''}. ${chargeDueText(c)}.</p>${chargeGroupText(c) ? `<p class="small">${chargeGroupText(c)}</p>` : ''}${line ? `<code class="pix">${esc(line)}</code>` : ''}<div class="row" style="margin-top:8px">${line ? `<button class="btn sm" onclick="navigator.clipboard.writeText(${JSON.stringify(line)});this.textContent='Copiado!'">Copiar linha digitável</button>` : ''}${link ? `<a class="btn ghost sm" href="${esc(link)}" target="_blank" rel="noopener">Abrir boleto</a>` : ''}</div>`;
       } else {
-        $('#loan-msg').innerHTML = `<p class="ok">${chargeTitle(c, 'pix', inst)} gerado (${c.provider === 'asaas' ? 'Asaas' : 'app'}). ${chargeDueText(c)}.</p>${chargeGroupText(c) ? `<p class="small">${chargeGroupText(c)}</p>` : ''}${c.warning ? `<p class="err">${esc(c.warning)}</p>` : ''}<code class="pix">${esc(c.code || '')}</code><div class="row" style="margin-top:8px"><button class="btn sm" onclick="navigator.clipboard.writeText(${JSON.stringify(c.code || '')});this.textContent='Copiado!'">Copiar código</button></div>`;
+        $('#loan-msg').innerHTML = `<p class="ok">${chargeTitle(c, 'pix', inst)} gerado (${c.provider === 'asaas' ? 'Asaas' : 'app'}). ${chargeDueText(c)}.</p>${chargeGroupText(c) ? `<p class="small">${chargeGroupText(c)}</p>` : ''}${c.warning ? `<p class="err">${esc(c.warning)}</p>` : ''}${pixQrHTML(c)}<code class="pix">${esc(c.code || '')}</code><div class="row" style="margin-top:8px"><button class="btn sm" onclick="navigator.clipboard.writeText(${JSON.stringify(c.code || '')});this.textContent='Copiado!'">Copiar código</button></div>`;
       }
     } catch (err) { $('#loan-msg').innerHTML = `<div class="err">${esc(err.message)}</div>`; }
   });

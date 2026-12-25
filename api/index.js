@@ -8,9 +8,10 @@
 const { handleRequest } = require('../server.js');
 
 module.exports = async (req, res) => {
-  // A função só atende a API; o resto (páginas e arquivos) é servido pela
-  // CDN da Vercel a partir de public/ (vercel.json).
-  if (!req.url || !req.url.startsWith('/api/')) {
+  // A função atende a API e a página pública de assinatura do contrato
+  // (/contrato/<token>, link enviado por e-mail); o resto (páginas e
+  // arquivos) é servido pela CDN da Vercel a partir de public/.
+  if (!req.url || !(req.url.startsWith('/api/') || req.url.startsWith('/contrato/'))) {
     res.writeHead(404, { 'Content-Type': 'application/json; charset=utf-8' });
     res.end(JSON.stringify({ ok: false, error: 'Rota não encontrada.' }));
     return;

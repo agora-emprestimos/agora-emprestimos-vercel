@@ -349,6 +349,16 @@ async function initDb() {
   try { await db.exec('ALTER TABLE loan_applications ADD COLUMN selfie_data TEXT'); } catch {}
   try { await db.exec('ALTER TABLE loan_applications ADD COLUMN selfie_filename TEXT'); } catch {}
   try { await db.exec('ALTER TABLE loan_applications ADD COLUMN selfie_mimetype TEXT'); } catch {}
+  // Aviso de aprovação por e-mail: marca quando o e-mail de aprovação já
+  // foi enviado para este pedido, para a notificação retroativa aos
+  // aprovados não duplicar. Pedidos antigos ficam NULL (ainda não
+  // avisados por esta função) até o administrador enviar.
+  try { await db.exec('ALTER TABLE loan_applications ADD COLUMN approval_email_sent_at TEXT'); } catch {}
+  // Cobrança por boleto no Asaas: linha digitável e links retornados
+  // pela API, guardados para reaproveitar a mesma cobrança pendente.
+  try { await db.exec('ALTER TABLE installment_charges ADD COLUMN identification_field TEXT'); } catch {}
+  try { await db.exec('ALTER TABLE installment_charges ADD COLUMN bank_slip_url TEXT'); } catch {}
+  try { await db.exec('ALTER TABLE installment_charges ADD COLUMN invoice_url TEXT'); } catch {}
   // Data de nascimento do cliente (cadastro). Perfis antigos ficam sem a
   // data (NULL) até o cliente completar em "Meus dados" ou no próximo pedido.
   try { await db.exec('ALTER TABLE client_profiles ADD COLUMN birth_date TEXT'); } catch {}
@@ -473,7 +483,7 @@ const DEFAULT_SUPPORT_ANSWERS = [
     answer: 'Se esqueceu a senha, toque em “Esqueci minha senha” na tela de entrada e informe CPF, e-mail e telefone do mesmo cadastro para criar uma nova senha. Se trocou de número, use “Troquei meu número” com e-mail, CPF e senha. Na aba “Minha conta” você também pode trocar nome, telefone e senha.' },
   { key: 'cancelar', topic: 'Cancelar empréstimo',
     keywords: 'cancelar,cancelamento,desistir,quero cancelar',
-    answer: 'Para cancelar um empréstimo, toque no assunto “Cancelar empréstimo” aqui no chat, escolha o empréstimo ativo e confirme. O cancelamento para as cobranças futuras — inclusive as cobranças Pix pendentes no Asaas — e o empréstimo fica registrado no histórico como cancelado. O administrador é avisado na hora. Se já pagou alguma parcela e quer o valor de volta, use o assunto “Devolução de valores / estorno”: o pedido vai para a análise do administrador e só é estornado depois que ele aprovar.' },
+    answer: 'Para cancelar um empréstimo, toque no assunto “Cancelar empréstimo” aqui no chat, escolha o empréstimo ativo e confirme. O cancelamento para as cobranças futuras — inclusive as cobranças Pix e boleto pendentes no Asaas — e o empréstimo fica registrado no histórico como cancelado. O administrador é avisado na hora. Se já pagou alguma parcela e quer o valor de volta, use o assunto “Devolução de valores / estorno”: o pedido vai para a análise do administrador e só é estornado depois que ele aprovar.' },
   { key: 'devolucao', topic: 'Devolução de valores / estorno',
     keywords: 'devolucao,estorno,devolver,reembolso,quero meu dinheiro de volta,valor pago',
     answer: 'Para pedir a devolução de um valor pago, toque no assunto “Devolução de valores / estorno” aqui no chat, escolha a parcela paga e informe o motivo. O pedido fica pendente para o administrador analisar: ele aprova ou recusa. Se aprovar, o estorno é feito no Asaas para o mesmo Pix usado no pagamento e o valor sai do caixa; se o estorno falhar (por exemplo, sem chave do Asaas configurada), o administrador é avisado e o pedido fica como erro para ele resolver. Você acompanha o estado do pedido aqui no chat e na aba “Acompanhar”.' },
@@ -709,21 +719,36 @@ async function createSession(role, accountId) {
 // para o documento de identificação com foto. Limite de 3 MB: o corpo da
 // requisição na Vercel grátis aceita no máximo 4,5 MB e o base64 aumenta o
 // tamanho em ~33% (3 MB de arquivo viram ~4 MB de JSON).
-function saveUpload(file, label) {
+function saveUpload(file, label, options = {}) {
   if (!file || !file.dataBase64) return null;
-  const buf = Buffer.from(file.dataBase64, 'base64');
-  if (buf.length > 3 * 1024 * 1024) throw new Error(`${label} muito grande (máx. 3 MB).`);
-  return { data: file.dataBase64, filename: file.fileName || label.toLowerCase(), mimetype: file.mimeType || 'application/octet-stream' };
+  const raw = String(file.dataBase64).replace(/^data:[^;]+;base64,/, '').replace(/\s/g, '');
+  if (!raw || !/^[A-Za-z0-9+/]+={0,2}$/.test(raw)) {
+    throw new Error(`${label}: arquivo inválido. Envie uma foto legível${options.allowPdf ? ' ou PDF' : ''} de até 3 MB.`);
+  }
+  const buf = Buffer.from(raw, 'base64');
+  if (!buf.length) throw new Error(`${label}: arquivo vazio. Envie uma foto legível${options.allowPdf ? ' ou PDF' : ''} de até 3 MB.`);
+  if (buf.length > 3 * 1024 * 1024) throw new Error(`${label} muito grande (máx. 3 MB). Escolha uma foto menor ou comprima o arquivo e tente de novo.`);
+  const filename = String(file.fileName || label.toLowerCase());
+  const mime = String(file.mimeType || '').toLowerCase();
+  const ext = (filename.toLowerCase().match(/\.([a-z0-9]+)$/) || [])[1] || '';
+  const isImage = mime.startsWith('image/') || ['jpg', 'jpeg', 'png', 'webp', 'heic', 'heif', 'gif', 'bmp'].includes(ext);
+  const isPdf = mime === 'application/pdf' || ext === 'pdf';
+  if (!isImage && !(options.allowPdf && isPdf)) {
+    throw new Error(options.allowPdf
+      ? `${label}: formato não aceito. Envie foto (JPG, PNG ou similar) ou PDF, de até 3 MB.`
+      : `${label}: formato não aceito. Envie uma foto (JPG, PNG ou similar), de até 3 MB.`);
+  }
+  return { data: raw, filename, mimetype: mime || (isPdf ? 'application/pdf' : 'image/jpeg') };
 }
 // Comprovante de endereço: o conteúdo vai para o banco em base64
 // (coluna proof_data), nunca para arquivo em disco.
 function saveProof(proof) {
-  return saveUpload(proof, 'Comprovante');
+  return saveUpload(proof, 'Comprovante de endereço', { allowPdf: true });
 }
 // Documento de identificação com foto (RG ou CNH), nos mesmos moldes do
 // comprovante (coluna id_document_data).
 function saveIdDocument(doc) {
-  return saveUpload(doc, 'Documento de identificação');
+  return saveUpload(doc, 'Documento de identificação', { allowPdf: true });
 }
 // Selfie com o documento (prova de identidade), nos mesmos moldes
 // (coluna selfie_data).
@@ -1268,7 +1293,7 @@ async function buildCustomerOverview(cpfRaw) {
       pixKey: src ? src.pix_key : null,
       birthDate: profile ? profile.birth_date || null : null,
       age: profile && profile.birth_date ? ageFromBirthDate(profile.birth_date) : null,
-      hasProof: !!((profile && (profile.proof_data || profile.proof_path)) || (lastApp && (lastApp.proof_data || lastApp.proof_path))),
+      hasProof: !!((profile && profile.proof_data) || (lastApp && lastApp.proof_data)),
       proofFileName: (profile && profile.proof_filename) || (lastApp && lastApp.proof_filename) || null,
       hasIdDocument: !!((profile && profile.id_document_data) || (lastApp && lastApp.id_document_data)),
       idDocumentFileName: (profile && profile.id_document_filename) || (lastApp && lastApp.id_document_filename) || null,
@@ -1489,7 +1514,7 @@ route('GET', '/api/my-account', async (req, res) => {
       addressNeighborhood: profile.address_neighborhood, addressCity: profile.address_city,
       addressState: profile.address_state, pixKey: profile.pix_key,
       birthDate: profile.birth_date || null,
-      hasProof: !!(profile.proof_data || profile.proof_path), proofFileName: profile.proof_filename,
+      hasProof: !!(profile.proof_data), proofFileName: profile.proof_filename,
       hasIdDocument: !!profile.id_document_data, idDocumentFileName: profile.id_document_filename,
       hasSelfie: !!profile.selfie_data, selfieFileName: profile.selfie_filename,
     } : null,
@@ -1609,6 +1634,7 @@ route('POST', '/api/client/applications/:id/respond-acceptance', async (req, res
     .run('client_acceptance', null, result.loanId, chosenAmount,
       `Cliente ${app.full_name} aceitou o valor aprovado de R$ ${chosenAmount.toFixed(2)} em ${chosenInstallments}x (pedido R$ ${app.amount.toFixed(2)} em ${app.installments}x). Empréstimo #${result.loanId} criado.`, nowISO());
   await Promise.all([
+    sendApprovalEmail(app, chosenAmount, chosenInstallments),
     notifyAdminByEmail(`Contraproposta aceita — ${app.full_name}`, [
       'Olá!',
       `${app.full_name} aceitou o valor aprovado de ${fmtBRL(chosenAmount)} em ${chosenInstallments}x do pedido #${app.id}. O empréstimo #${result.loanId} foi criado.`,
@@ -1702,13 +1728,13 @@ route('POST', '/api/update-client-profile', async (req, res) => {
       pix_key: row.pix_key,
     });
   } catch {}
-  sendJSON(res, 200, { ok: true, profile: { ...row, birthDate: row.birth_date, hasProof: !!(row.proof_data || row.proof_path), hasIdDocument: !!row.id_document_data, hasSelfie: !!row.selfie_data } });
+  sendJSON(res, 200, { ok: true, profile: { ...row, birthDate: row.birth_date, hasProof: !!row.proof_data, hasIdDocument: !!row.id_document_data, hasSelfie: !!row.selfie_data } });
 });
 
 route('GET', '/api/my-proof', async (req, res) => {
   const c = await clientFromSession(req, res); if (!c) return;
   const p = await profileRow(c.id);
-  if (!p || !(p.proof_data || p.proof_path)) return sendError(res, 404, 'Nenhum comprovante salvo.');
+  if (!p || !(p.proof_data)) return sendError(res, 404, 'Nenhum comprovante salvo.');
   sendProof(res, p);
 });
 
@@ -1825,10 +1851,10 @@ route('POST', '/api/submit-application', async (req, res) => {
   let proof = null;
   if (b.proof) {
     try { proof = saveProof(b.proof); } catch (e) { return sendError(res, 400, e.message); }
-  } else if (profile && (profile.proof_data || profile.proof_path)) {
+  } else if (profile && (profile.proof_data)) {
     proof = { data: profile.proof_data, filename: profile.proof_filename, mimetype: profile.proof_mimetype };
   } else {
-    return sendError(res, 400, 'Envie o comprovante de endereço (foto ou PDF).');
+    return sendError(res, 400, 'Falta anexar o comprovante de endereço (foto ou PDF). A solicitação não avança sem esse documento.');
   }
   let idDocument = null;
   if (b.idDocument) {
@@ -1836,7 +1862,7 @@ route('POST', '/api/submit-application', async (req, res) => {
   } else if (profile && profile.id_document_data) {
     idDocument = { data: profile.id_document_data, filename: profile.id_document_filename, mimetype: profile.id_document_mimetype };
   } else {
-    return sendError(res, 400, 'Envie o documento de identificação com foto (RG ou CNH).');
+    return sendError(res, 400, 'Falta anexar o documento de identificação com foto (RG ou CNH). A solicitação não avança sem esse documento.');
   }
   // Selfie com o documento: cliente antigo, sem a selfie salva, precisa
   // enviar aqui no pedido (ou completar antes em "Meus dados").
@@ -1846,7 +1872,7 @@ route('POST', '/api/submit-application', async (req, res) => {
   } else if (profile && profile.selfie_data) {
     selfie = { data: profile.selfie_data, filename: profile.selfie_filename, mimetype: profile.selfie_mimetype };
   } else {
-    return sendError(res, 400, 'Envie a selfie segurando o documento, com o rosto visível. Você pode enviar aqui no pedido ou completar em “Meus dados”.');
+    return sendError(res, 400, 'Falta anexar a selfie segurando o documento, com o rosto visível. A solicitação não avança sem esse documento. Você pode enviar aqui no pedido ou completar em “Meus dados”.');
   }
   const info = await db.prepare(`INSERT INTO loan_applications
     (client_account_id, full_name, cpf, email, phone, address_cep, address_street, address_number,
@@ -2000,7 +2026,7 @@ function profileMissingItems(profile) {
   const missing = [];
   if (!profile.address_cep || !profile.address_street || !profile.address_number || !profile.address_neighborhood || !profile.address_city || !profile.address_state) missing.push('endereço completo');
   if (!profile.pix_key) missing.push('chave Pix');
-  if (!(profile.proof_data || profile.proof_path)) missing.push('comprovante de endereço');
+  if (!(profile.proof_data)) missing.push('comprovante de endereço');
   if (!profile.id_document_data) missing.push('documento de identificação');
   if (!profile.selfie_data) missing.push('selfie com o documento');
   if (!profile.birth_date) missing.push('data de nascimento');
@@ -2072,7 +2098,7 @@ route('POST', '/api/support/cancel-loan', async (req, res) => {
   try {
     const result = await cancelLoanInternal(loan, { type: 'client', clientName: c.name });
     let msg = `Empréstimo #${loan.id} cancelado. As cobranças futuras param` +
-      (result.asaasCancelled.length ? ` — inclusive ${result.asaasCancelled.length} cobrança(s) Pix cancelada(s) no Asaas` : '') +
+      (result.asaasCancelled.length ? ` — inclusive ${result.asaasCancelled.length} cobrança(s) Pix/boleto cancelada(s) no Asaas` : '') +
       ` — e o registro fica no histórico. O administrador foi avisado.`;
     if (result.asaasFailures.length) {
       msg += ` Atenção: ${result.asaasFailures.length} cobrança(s) no Asaas não pôde(ram) ser cancelada(s) e o administrador foi avisado: ${result.asaasFailures.map((f) => `parcela ${f.installment} (${f.error})`).join('; ')}`;
@@ -2314,6 +2340,37 @@ route('DELETE', '/api/admin/support-answer/:key', async (req, res, params) => {
 });
 
 // ---- Pix / boleto da parcela (cliente ou admin)
+// O cliente escolhe Pix ou boleto. Com o Asaas conectado, a cobrança é
+// criada no Asaas (billingType PIX ou BOLETO) e reaproveitada enquanto
+// estiver pendente/vencida, sem duplicar cobrança do mesmo tipo para a
+// mesma parcela. Sem Asaas, o Pix pode cair para o código gerado pelo
+// app com a chave de recebimento do Caixa; boleto NÃO é inventado pelo
+// app — sem Asaas, a resposta orienta pagar via Pix ou falar com o
+// administrador, sem erro técnico cru para o cliente.
+function chargeResponse(row, extra = {}) {
+  if (!row) return null;
+  return {
+    id: row.id,
+    loanId: row.loan_id !== undefined ? row.loan_id : row.loanId,
+    installment: row.installment,
+    amount: row.amount,
+    dueDate: row.due_date || row.dueDate,
+    originalDueDate: extra.originalDueDate || row.due_date || row.dueDate,
+    dueDateAdjusted: !!extra.dueDateAdjusted,
+    method: row.method,
+    code: row.code || null,
+    barcode: row.barcode || row.identification_field || null,
+    identificationField: row.identification_field || row.identificationField || row.barcode || null,
+    bankSlipUrl: row.bank_slip_url || row.bankSlipUrl || null,
+    invoiceUrl: row.invoice_url || row.invoiceUrl || null,
+    pixQrImage: extra.pixQrImage || row.pixQrImage || null,
+    provider: row.provider,
+    providerPaymentId: row.provider_payment_id || row.providerPaymentId || null,
+    providerStatus: row.provider_status || row.providerStatus || null,
+    asaasEnvironment: extra.asaasEnvironment || null,
+    reused: !!extra.reused,
+  };
+}
 route('POST', '/api/generate-charge', async (req, res) => {
   const s = await getSession(req);
   if (!s) return sendError(res, 401, 'Entre novamente.');
@@ -2329,22 +2386,51 @@ route('POST', '/api/generate-charge', async (req, res) => {
     return sendError(res, 403, 'Este empréstimo não é seu.');
   }
   if (installment < 1 || installment > loan.installments) return sendError(res, 400, 'Parcela inválida.');
-  const existing = await db.prepare('SELECT * FROM installment_charges WHERE loan_id = ? AND installment = ? AND method = ?')
-    .get(loanId, installment, method);
-  if (existing && existing.provider === 'asaas') return sendJSON(res, 200, { ok: true, ...existing });
-  if (existing) {
-    // Cobrança local antiga: apaga e gera de novo. O código local antigo
-    // era inválido (EMV com comprimentos errados, sem chave e sem CRC) e
-    // a chave de recebimento pode ter mudado desde então.
-    await db.prepare('DELETE FROM installment_charges WHERE id = ?').run(existing.id);
+  const paid = await db.prepare('SELECT COALESCE(SUM(amount),0) AS total FROM payments WHERE loan_id = ? AND installment = ?').get(loanId, installment);
+  if (paid && paid.total >= loan.installment_amount - 0.005) {
+    return sendError(res, 400, 'Esta parcela já está paga e não precisa de nova cobrança.');
   }
-  const dueDate = addDays(loan.start_date, installment - 1);
+  const originalDueDate = addDays(loan.start_date, installment - 1);
+  // O Asaas não aceita vencimento no passado: parcela vencida gera a
+  // cobrança com vencimento para hoje (data válida mais próxima), e a
+  // tela avisa o ajuste.
+  const dueDate = originalDueDate < today ? today : originalDueDate;
+  const dueDateAdjusted = dueDate !== originalDueDate;
   const amount = loan.installment_amount;
   const settings = await getAsaasSettings();
+  const asaasConnected = !!(settings && settings.api_key);
+  const existing = await db.prepare('SELECT * FROM installment_charges WHERE loan_id = ? AND installment = ? AND method = ?')
+    .get(loanId, installment, method);
+  if (existing && existing.provider === 'asaas') {
+    const status = String(existing.provider_status || 'PENDING').toUpperCase();
+    const usable = ['PENDING', 'OVERDUE'].includes(status)
+      && (method === 'pix' ? !!existing.code : !!(existing.identification_field || existing.bank_slip_url || existing.invoice_url));
+    if (usable) {
+      return sendJSON(res, 200, {
+        ok: true,
+        ...chargeResponse(existing, {
+          originalDueDate, dueDateAdjusted: existing.due_date !== originalDueDate,
+          asaasEnvironment: asaasConnected ? settings.environment : null, reused: true,
+        }),
+      });
+    }
+    // Cobrança antiga cancelada/excluída/incompleta: apaga o registro
+    // local e gera outra, sem reaproveitar código inválido.
+    await db.prepare('DELETE FROM installment_charges WHERE id = ?').run(existing.id);
+  } else if (existing && method === 'boleto') {
+    // Boleto local antigo era só um número inventado pelo app: apaga e
+    // exige cobrança real do Asaas.
+    await db.prepare('DELETE FROM installment_charges WHERE id = ?').run(existing.id);
+  } else if (existing && method === 'pix' && asaasConnected) {
+    // Com o Asaas conectado, troca o código local pela cobrança real.
+    await db.prepare('DELETE FROM installment_charges WHERE id = ?').run(existing.id);
+  } else if (existing && method === 'pix') {
+    return sendJSON(res, 200, { ok: true, ...chargeResponse(existing, { originalDueDate, reused: true }) });
+  }
+
   let asaasFailed = false;
-  if (method === 'pix' && settings && settings.api_key) {
+  if (asaasConnected) {
     try {
-      // Cria/atualiza o cliente no Asaas e gera a cobrança Pix real.
       const app = await db.prepare('SELECT * FROM loan_applications WHERE loan_id = ? ORDER BY id DESC LIMIT 1').get(loanId);
       const cust = await syncAsaasCustomer({
         name: loan.client_name, cpf: loan.client_cpf,
@@ -2358,56 +2444,81 @@ route('POST', '/api/generate-charge', async (req, res) => {
       const customerId = cust.asaasCustomerId;
       if (!customerId) throw new Error('Não foi possível criar o cliente no Asaas.');
       const pay = await asaasRequest(settings, 'POST', '/payments', {
-        customer: customerId, billingType: 'PIX', value: amount, dueDate,
+        customer: customerId,
+        billingType: method === 'boleto' ? 'BOLETO' : 'PIX',
+        value: amount,
+        dueDate,
         description: `Parcela ${installment} — Agora Empréstimos`,
+        externalReference: `agora-loan-${loanId}-installment-${installment}-${method}`,
       });
-      const qr = await asaasRequest(settings, 'GET', `/payments/${pay.id}/pixQrCode`);
+      let code = null;
+      let pixQrImage = null;
+      let identificationField = pay.identificationField || null;
+      const bankSlipUrl = pay.bankSlipUrl || null;
+      const invoiceUrl = pay.invoiceUrl || null;
+      if (method === 'pix') {
+        const qr = await asaasRequest(settings, 'GET', `/payments/${pay.id}/pixQrCode`);
+        code = qr.payload || null;
+        pixQrImage = qr.encodedImage || null;
+        if (!code) throw new Error('O Asaas não retornou o código Pix.');
+      } else if (!identificationField) {
+        try {
+          const slip = await asaasRequest(settings, 'GET', `/payments/${pay.id}/identificationField`);
+          identificationField = slip.identificationField || slip.barCode || null;
+        } catch { /* o link do boleto ainda pode ser usado */ }
+        if (!identificationField && !bankSlipUrl && !invoiceUrl) {
+          throw new Error('O Asaas não retornou a linha digitável nem o link do boleto.');
+        }
+      }
       const row = await db.prepare(`INSERT INTO installment_charges
-        (loan_id, installment, amount, due_date, method, code, barcode, provider, provider_payment_id, provider_status, created_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, 'asaas', ?, ?, ?)`)
-        .run(loanId, installment, amount, dueDate, method, qr.payload || null, null, pay.id, pay.status || 'PENDING', nowISO());
+        (loan_id, installment, amount, due_date, method, code, barcode, identification_field, bank_slip_url, invoice_url, provider, provider_payment_id, provider_status, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'asaas', ?, ?, ?)`)
+        .run(loanId, installment, amount, dueDate, method, code, identificationField,
+          identificationField, bankSlipUrl, invoiceUrl, pay.id, pay.status || 'PENDING', nowISO());
+      const saved = await db.prepare('SELECT * FROM installment_charges WHERE id = ?').get(Number(row.lastInsertRowid));
       return sendJSON(res, 200, {
-        ok: true, id: Number(row.lastInsertRowid), loanId, installment, amount, dueDate, method,
-        code: qr.payload || null, pixQrImage: qr.encodedImage || null,
-        provider: 'asaas', providerPaymentId: pay.id, providerStatus: pay.status || 'PENDING',
+        ok: true,
+        ...chargeResponse(saved, { originalDueDate, dueDateAdjusted, pixQrImage, asaasEnvironment: settings.environment }),
       });
     } catch (e) {
-      // Cai para o código gerado pelo app se o Asaas falhar.
-      console.error('Asaas Pix falhou, usando código do app:', e.message);
+      console.error(`Asaas ${method} falhou:`, e.message);
       asaasFailed = true;
+      if (method === 'boleto') {
+        return sendError(res, 400, s.role === 'admin'
+          ? `Não foi possível gerar o boleto no Asaas (${settings.environment === 'production' ? 'Produção' : 'Testes/Sandbox'}): ${e.message}`
+          : 'Não foi possível gerar o boleto agora. Tente pagar via Pix ou fale com o administrador.');
+      }
     }
+  } else if (method === 'boleto') {
+    return sendError(res, 400, s.role === 'admin'
+      ? 'Asaas não conectado: conecte a chave do Asaas na aba Asaas para gerar cobranças por boleto. Sem o Asaas, o cliente só consegue pagar via Pix com a chave de recebimento do Caixa.'
+      : 'O pagamento por boleto está indisponível no momento. Pague via Pix ou fale com o administrador.');
   }
-  // Código gerado pelo próprio app (BR Code Pix válido, com a chave de
-  // recebimento cadastrada pelo administrador na aba Caixa). Sem a chave
-  // não há como gerar um código que pague alguém — o erro é claro em vez
-  // de mostrar um código que nenhum banco aceita.
-  let code = null; let barcode = null;
-  if (method === 'pix') {
-    const appSettings = await getAppSettings();
-    if (!appSettings || !appSettings.receive_pix_key) {
-      return sendError(res, 400, asaasFailed
+
+  // Pix gerado pelo próprio app (BR Code válido, com a chave de
+  // recebimento cadastrada pelo administrador na aba Caixa), quando o
+  // Asaas não está conectado ou falhou.
+  const appSettings = await getAppSettings();
+  if (!appSettings || !appSettings.receive_pix_key) {
+    return sendError(res, 400, s.role === 'admin'
+      ? (asaasFailed
         ? 'O Asaas não gerou a cobrança Pix agora e a chave Pix para receber pagamentos não está configurada. Cadastre a chave na aba Caixa para gerar o código pelo app.'
-        : 'Chave Pix para receber pagamentos não configurada. O administrador precisa cadastrá-la na aba Caixa — sem ela, o código Pix não pode ser gerado.');
-    }
-    code = buildPixPayload({
-      key: appSettings.receive_pix_key,
-      name: appSettings.receive_pix_name,
-      city: appSettings.receive_pix_city,
-      amount,
-      description: `Parcela ${installment} - Agora Emprestimos`,
-    });
-  } else {
-    barcode = `34191.79001 01043.510047 91020.150004 8 ${String(Math.round(amount * 100)).padStart(14, '0')}`;
-    code = barcode;
+        : 'Asaas não conectado e chave Pix para receber pagamentos não configurada. Conecte o Asaas ou cadastre a chave na aba Caixa.')
+      : 'Não foi possível gerar o código Pix agora. Fale com o administrador.');
   }
+  const code = buildPixPayload({
+    key: appSettings.receive_pix_key,
+    name: appSettings.receive_pix_name,
+    city: appSettings.receive_pix_city,
+    amount,
+    description: `Parcela ${installment} - Agora Emprestimos`,
+  });
   const row = await db.prepare(`INSERT INTO installment_charges
     (loan_id, installment, amount, due_date, method, code, barcode, provider, provider_payment_id, provider_status, created_at)
     VALUES (?, ?, ?, ?, ?, ?, ?, 'local', NULL, NULL, ?)`)
-    .run(loanId, installment, amount, dueDate, method, code, barcode, nowISO());
-  sendJSON(res, 200, {
-    ok: true, id: Number(row.lastInsertRowid), loanId, installment, amount, dueDate, method,
-    code, barcode, provider: 'local',
-  });
+    .run(loanId, installment, amount, dueDate, method, code, null, nowISO());
+  const saved = await db.prepare('SELECT * FROM installment_charges WHERE id = ?').get(Number(row.lastInsertRowid));
+  sendJSON(res, 200, { ok: true, ...chargeResponse(saved, { originalDueDate, dueDateAdjusted }) });
 });
 
 route('GET', '/api/receipt/:id', async (req, res, params) => {
@@ -2498,9 +2609,10 @@ route('GET', '/api/applications', async (req, res) => {
         ? clientInstallment(approvedAmount, approvedInstallments || x.installments) : null,
       approvedTotalToPay: approvedAmount
         ? round2(clientInstallment(approvedAmount, approvedInstallments || x.installments) * (approvedInstallments || x.installments)) : null,
-      hasProof: !!(x.proof_data || x.proof_path),
+      hasProof: !!(x.proof_data),
       hasIdDocument: !!x.id_document_data,
       hasSelfie: !!x.selfie_data,
+      approvalEmailSentAt: x.approval_email_sent_at || null,
       transfer: t ? {
         status: t.status, provider: t.provider, providerStatus: t.provider_status,
         errorMessage: t.error_message, amount: t.amount, createdAt: t.created_at,
@@ -2527,7 +2639,7 @@ route('GET', '/api/application/:id', async (req, res, params) => {
       approvedInstallments: app.approved_installments || null,
       installmentAmount: clientInstallment(app.amount, app.installments),
       totalToPay: round2(clientInstallment(app.amount, app.installments) * app.installments),
-      hasProof: !!(app.proof_data || app.proof_path),
+      hasProof: !!(app.proof_data),
       hasIdDocument: !!app.id_document_data,
       hasSelfie: !!app.selfie_data,
     },
@@ -2538,7 +2650,7 @@ route('GET', '/api/application/:id', async (req, res, params) => {
 route('GET', '/api/application/:id/proof', async (req, res, params) => {
   const a = await adminFromSession(req, res); if (!a) return;
   const app = await db.prepare('SELECT * FROM loan_applications WHERE id = ?').get(params.id);
-  if (!app || !(app.proof_data || app.proof_path)) return sendError(res, 404, 'Comprovante não encontrado.');
+  if (!app || !(app.proof_data)) return sendError(res, 404, 'Comprovante não encontrado.');
   sendProof(res, app);
 });
 
@@ -2562,9 +2674,9 @@ route('GET', '/api/admin/proof/:cpf', async (req, res, params) => {
   const cpf = digits(params.cpf);
   const account = await db.prepare('SELECT * FROM client_accounts WHERE cpf = ?').get(cpf);
   const profile = account ? await profileRow(account.id) : null;
-  if (profile && (profile.proof_data || profile.proof_path)) return sendProof(res, profile);
-  const lastApp = await db.prepare('SELECT * FROM loan_applications WHERE cpf = ? AND (proof_data IS NOT NULL OR proof_path IS NOT NULL) ORDER BY id DESC LIMIT 1').get(cpf);
-  if (lastApp && (lastApp.proof_data || lastApp.proof_path)) return sendProof(res, lastApp);
+  if (profile && (profile.proof_data)) return sendProof(res, profile);
+  const lastApp = await db.prepare('SELECT * FROM loan_applications WHERE cpf = ? AND (proof_data IS NOT NULL) ORDER BY id DESC LIMIT 1').get(cpf);
+  if (lastApp && lastApp.proof_data) return sendProof(res, lastApp);
   return sendError(res, 404, 'Comprovante não encontrado.');
 });
 
@@ -2690,11 +2802,7 @@ route('POST', '/api/review-application', async (req, res) => {
   }
   const result = await createLoanFromApproval(app, approvedAmount, approvedInstallments);
   await Promise.all([
-    notificationEmail(app.email, 'Pedido aprovado — Agora Empréstimos', [
-      `Olá, ${app.full_name}!`,
-      `Seu pedido de empréstimo foi aprovado: valor liberado de ${fmtBRL(approvedAmount)} em ${approvedInstallments} parcela(s).`,
-      'O valor é enviado para a chave Pix do seu cadastro. Acompanhe as parcelas e os vencimentos pelo site.',
-    ]),
+    sendApprovalEmail(app, approvedAmount, approvedInstallments),
     notifyClientPushFor(app, 'Pedido aprovado', `Seu empréstimo de ${fmtBRL(approvedAmount)} em ${approvedInstallments}x foi aprovado. Acompanhe pelo site.`),
   ]);
   sendJSON(res, 200, { ok: true, status: 'approved', loanId: result.loanId, approvedAmount, approvedInstallments, disbursement: result.disbursement });
@@ -2776,7 +2884,7 @@ route('DELETE', '/api/client/:id', async (req, res, params) => {
   const c = await db.prepare('SELECT * FROM clients WHERE id = ?').get(params.id);
   if (!c) return sendError(res, 404, 'Cliente não encontrado.');
   // Exclusão completa, igual à da ficha do cliente: cancela os
-  // empréstimos ativos (com as cobranças Pix do Asaas) e apaga perfil,
+  // empréstimos ativos (com as cobranças Pix e boleto do Asaas) e apaga perfil,
   // conta de acesso, pedidos, empréstimos e conversas. Apagar só a linha
   // da tabela deixava a conta de acesso ativa e os empréstimos órfãos.
   const result = await deleteClientFully(c.cpf, a.admin.id);
@@ -2865,7 +2973,7 @@ async function deleteLoanFully(loanId) {
 // Cancela um empréstimo e para as cobranças futuras dele. Usado pelo
 // administrador e pelo cancelamento pedido pelo cliente no chat.
 // Além de marcar o empréstimo como cancelado, cancela também as
-// cobranças Pix pendentes no Asaas (DELETE /v3/payments/{id}) e marca
+// cobranças Pix e boleto pendentes no Asaas (DELETE /v3/payments/{id}) e marca
 // as cobranças geradas pelo app como canceladas. Falhas no Asaas não
 // impedem o cancelamento local, mas ficam registradas na auditoria e
 // são devolvidas na resposta para o administrador ver.
@@ -2899,7 +3007,7 @@ async function cancelLoanInternal(loan, actor) {
     }
   }
   const detail = `Empréstimo #${loan.id} de ${loan.client_name} cancelado ${actor.type === 'client' ? 'a pedido do cliente (chat de atendimento)' : 'pelo administrador'}. As cobranças futuras param e o registro fica no histórico.` +
-    (asaasCancelled.length ? ` ${asaasCancelled.length} cobrança(s) Pix cancelada(s) no Asaas.` : '') +
+    (asaasCancelled.length ? ` ${asaasCancelled.length} cobrança(s) Pix/boleto cancelada(s) no Asaas.` : '') +
     (localCancelled ? ` ${localCancelled} cobrança(s) gerada(s) pelo app cancelada(s).` : '') +
     (asaasFailures.length ? ` ATENÇÃO: ${asaasFailures.length} cobrança(s) no Asaas não pôde(ram) ser cancelada(s): ${asaasFailures.map((f) => `parcela ${f.installment} (${f.error})`).join('; ')}` : '');
   await auditLoan(actor.adminId || null, 'cancel_loan', loan, detail);
@@ -2953,7 +3061,7 @@ route('POST', '/api/delete-cancelled-loans', async (req, res) => {
 // pedidos, empréstimos (com parcelas, cobranças, pagamentos, envios e
 // lançamentos de caixa), conversas de atendimento, pedidos de devolução e
 // registro de sincronização. Empréstimos ativos são cancelados antes com
-// cancelLoanInternal, o que cancela as cobranças Pix pendentes no Asaas.
+// cancelLoanInternal, o que cancela as cobranças Pix e boleto pendentes no Asaas.
 // O cadastro no Asaas NÃO é apagado: é registro financeiro e fica lá.
 async function deleteClientFully(cpf, adminId) {
   const d = digits(cpf);
@@ -2991,7 +3099,7 @@ async function deleteClientFully(cpf, adminId) {
     await tx.prepare('DELETE FROM credit_checks WHERE cpf = ?').run(d);
     await tx.prepare('DELETE FROM asaas_customer_syncs WHERE cpf = ?').run(d);
   });
-  const details = `Cliente ${name} (CPF ${fmtCPF(d)}) excluído com todos os dados do app: ${loans.length} empréstimo(s) (${cancelledLoans} ativo(s) cancelado(s) antes, com cancelamento das cobranças Pix pendentes no Asaas), ${appCount} pedido(s), ${refundCount} pedido(s) de devolução, conversa de atendimento, perfil e conta de acesso. O cadastro no Asaas NÃO foi apagado.` +
+  const details = `Cliente ${name} (CPF ${fmtCPF(d)}) excluído com todos os dados do app: ${loans.length} empréstimo(s) (${cancelledLoans} ativo(s) cancelado(s) antes, com cancelamento das cobranças Pix e boleto pendentes no Asaas), ${appCount} pedido(s), ${refundCount} pedido(s) de devolução, conversa de atendimento, perfil e conta de acesso. O cadastro no Asaas NÃO foi apagado.` +
     (cancelWarnings.length ? ` Atenção: ${cancelWarnings.join('; ')}` : '');
   await db.prepare('INSERT INTO admin_audit (action, admin_id, target_loan_id, amount, details, created_at) VALUES (?, ?, NULL, NULL, ?, ?)')
     .run('delete_client', adminId, details, nowISO());
@@ -3255,6 +3363,23 @@ async function clientEmailForLoan(loan) {
     return null;
   }
 }
+// E-mail de aprovação ao cliente (valor liberado + nº de parcelas, sem
+// juros/parcela/total). Marca approval_email_sent_at só quando o Brevo
+// confirma o envio; sem Brevo configurado, fica sem marca para o
+// administrador poder notificar depois pela ação retroativa.
+async function sendApprovalEmail(app, approvedAmount, approvedInstallments) {
+  if (!app || app.approval_email_sent_at) return { ok: false, alreadyNotified: true };
+  const r = await notificationEmail(app.email, 'Pedido aprovado — Agora Empréstimos', [
+    `Olá, ${app.full_name}!`,
+    `Seu pedido de empréstimo foi aprovado: valor liberado de ${fmtBRL(approvedAmount)} em ${approvedInstallments} parcela(s).`,
+    'O valor é enviado para a chave Pix do seu cadastro. Acompanhe as parcelas e os vencimentos pelo site.',
+  ]);
+  if (r && r.ok) {
+    await db.prepare('UPDATE loan_applications SET approval_email_sent_at = ? WHERE id = ? AND approval_email_sent_at IS NULL')
+      .run(nowISO(), app.id);
+  }
+  return r;
+}
 function emailSettingsPublic(s) {
   return {
     configured: !!(s && s.brevo_api_key),
@@ -3301,6 +3426,70 @@ route('POST', '/api/admin/email-settings/test', async (req, res) => {
   ]);
   if (!r.ok) return sendError(res, 400, 'Não foi possível enviar o e-mail de teste. Confira a chave do Brevo e se o e-mail remetente está verificado no Brevo.');
   sendJSON(res, 200, { ok: true, sentTo: to });
+});
+
+// Notificação retroativa aos clientes já aprovados: prévia de quantos
+// seriam avisados e envio uma única vez por pedido aprovado. A marca
+// approval_email_sent_at impede duplicar em cliques repetidos; quem foi
+// aprovado depois desta função já recebe o e-mail automático e também
+// fica marcado.
+async function approvedEmailNotificationPreview() {
+  const settings = await getAppSettings();
+  const rows = await db.prepare("SELECT id, email, approval_email_sent_at FROM loan_applications WHERE status = 'approved' ORDER BY id ASC").all();
+  let alreadyNotified = 0, eligible = 0, invalidEmail = 0;
+  for (const row of rows) {
+    if (row.approval_email_sent_at) alreadyNotified++;
+    else if (validEmail(String(row.email || '').trim())) eligible++;
+    else invalidEmail++;
+  }
+  return {
+    brevoConfigured: !!(settings && settings.brevo_api_key),
+    totalApproved: rows.length,
+    alreadyNotified,
+    eligible,
+    invalidEmail,
+  };
+}
+route('GET', '/api/admin/approved-email-notifications', async (req, res) => {
+  const a = await adminFromSession(req, res); if (!a) return;
+  sendJSON(res, 200, { ok: true, preview: await approvedEmailNotificationPreview() });
+});
+route('POST', '/api/admin/approved-email-notifications/send', async (req, res) => {
+  const a = await adminFromSession(req, res); if (!a) return;
+  const settings = await getAppSettings();
+  if (!settings || !settings.brevo_api_key) {
+    return sendError(res, 400, 'Notificações por e-mail não configuradas: salve a chave do Brevo em Minha conta antes de notificar os clientes aprovados. Nenhum e-mail foi enviado.');
+  }
+  const rows = await db.prepare("SELECT * FROM loan_applications WHERE status = 'approved' ORDER BY id ASC").all();
+  const report = { totalApproved: rows.length, sent: 0, alreadyNotified: 0, invalidEmail: 0, failed: 0 };
+  for (const app of rows) {
+    if (app.approval_email_sent_at) { report.alreadyNotified++; continue; }
+    if (!validEmail(String(app.email || '').trim())) { report.invalidEmail++; continue; }
+    // Reserva a marca antes de enviar para cliques repetidos/concorrentes
+    // não duplicarem; se o envio falhar, desfaz a reserva para tentar
+    // de novo depois.
+    const claimAt = nowISO();
+    const claim = await db.prepare('UPDATE loan_applications SET approval_email_sent_at = ? WHERE id = ? AND approval_email_sent_at IS NULL')
+      .run(claimAt, app.id);
+    if (!claim || Number(claim.changes || 0) === 0) { report.alreadyNotified++; continue; }
+    const amount = app.approved_amount || app.amount;
+    const installments = app.approved_installments || app.installments;
+    const r = await notificationEmail(app.email, 'Pedido aprovado — Agora Empréstimos', [
+      `Olá, ${app.full_name}!`,
+      `Seu pedido de empréstimo foi aprovado: valor liberado de ${fmtBRL(amount)} em ${installments} parcela(s).`,
+      'O valor é enviado para a chave Pix do seu cadastro. Acompanhe as parcelas e os vencimentos pelo site.',
+    ]);
+    if (r && r.ok) report.sent++;
+    else {
+      await db.prepare('UPDATE loan_applications SET approval_email_sent_at = NULL WHERE id = ? AND approval_email_sent_at = ?')
+        .run(app.id, claimAt);
+      report.failed++;
+    }
+  }
+  await db.prepare('INSERT INTO admin_audit (action, admin_id, target_loan_id, amount, details, created_at) VALUES (?, ?, ?, ?, ?, ?)')
+    .run('approved_email_notifications', a.admin.id, null, null,
+      `Administrador notificou clientes aprovados por e-mail: ${report.sent} enviado(s), ${report.alreadyNotified} já notificado(s), ${report.invalidEmail} sem e-mail válido, ${report.failed} falha(s), de ${report.totalApproved} pedido(s) aprovado(s).`, nowISO());
+  sendJSON(res, 200, { ok: true, report, preview: await approvedEmailNotificationPreview() });
 });
 
 // ---- Notificações diretas no navegador/aplicativo (Web Push)
@@ -3662,9 +3851,13 @@ route('POST', '/api/send-transfer', async (req, res) => {
   const b = await readBody(req);
   const loan = await db.prepare('SELECT * FROM loans WHERE id = ?').get(b.loanId);
   if (!loan) return sendError(res, 404, 'Empréstimo não encontrado.');
-  const last = await db.prepare('SELECT * FROM loan_transfers WHERE loan_id = ? ORDER BY id DESC LIMIT 1').get(loan.id);
-  if (last && (last.status === 'done' || last.provider_status === 'PENDING' || last.provider_status === 'PROCESSING')) {
-    return sendError(res, 400, 'Este envio já está concluído ou em processamento no Asaas.');
+  if (loan.status === 'cancelled') return sendError(res, 400, 'Este empréstimo está cancelado e não deve receber novo envio.');
+  const transfers = await db.prepare('SELECT * FROM loan_transfers WHERE loan_id = ? ORDER BY id DESC').all(loan.id);
+  if (transfers.some((t) => t.status === 'done' || ['DONE', 'CONFIRMED', 'COMPLETED'].includes(String(t.provider_status || '').toUpperCase()))) {
+    return sendError(res, 400, 'Este envio já foi concluído. Não é permitido enviar de novo para não duplicar o pagamento ao cliente.');
+  }
+  if (transfers.some((t) => t.provider === 'asaas' && t.provider_transfer_id && ['PENDING', 'PROCESSING'].includes(String(t.provider_status || '').toUpperCase()))) {
+    return sendError(res, 400, 'Este envio já está em processamento no Asaas. Sincronize os envios antes de tentar de novo para não duplicar o pagamento.');
   }
   const app = await db.prepare('SELECT * FROM loan_applications WHERE loan_id = ? ORDER BY id DESC LIMIT 1').get(loan.id)
     || { id: null, pix_key: '' };
@@ -3684,14 +3877,15 @@ route('POST', '/api/sync-asaas-payments', async (req, res) => {
     try {
       const pay = await asaasRequest(s, 'GET', `/payments/${ch.provider_payment_id}`);
       const status = (pay.status || '').toUpperCase();
-      if (status === 'RECEIVED' || status === 'CONFIRMED') {
+      if (status === 'RECEIVED' || status === 'CONFIRMED' || status === 'RECEIVED_IN_CASH') {
         await db.prepare('UPDATE installment_charges SET provider_status = ? WHERE id = ?').run(status, ch.id);
         const exists = await db.prepare('SELECT id FROM payments WHERE loan_id = ? AND installment = ?').get(ch.loan_id, ch.installment);
         if (!exists) {
-          await db.prepare("INSERT INTO payments (loan_id, installment, amount, method, paid_at, created_at) VALUES (?, ?, ?, 'Pix', ?, ?)")
-            .run(ch.loan_id, ch.installment, ch.amount, nowISO(), nowISO());
-          await db.prepare("INSERT INTO cash_entries (type, amount, method, description, date, loan_id, created_at) VALUES ('in', ?, 'Pix', ?, ?, ?, ?)")
-            .run(ch.amount, `Pix recebido (Asaas) — parcela ${ch.installment}`, todayStr(), ch.loan_id, nowISO());
+          const payMethod = ch.method === 'boleto' ? 'Boleto' : 'Pix';
+          await db.prepare("INSERT INTO payments (loan_id, installment, amount, method, paid_at, created_at) VALUES (?, ?, ?, ?, ?, ?)")
+            .run(ch.loan_id, ch.installment, ch.amount, payMethod, nowISO(), nowISO());
+          await db.prepare("INSERT INTO cash_entries (type, amount, method, description, date, loan_id, created_at) VALUES ('in', ?, ?, ?, ?, ?, ?)")
+            .run(ch.amount, payMethod, `${payMethod} recebido (Asaas) — parcela ${ch.installment}`, todayStr(), ch.loan_id, nowISO());
           const loan = await db.prepare('SELECT * FROM loans WHERE id = ?').get(ch.loan_id);
           const after = await loanSummary(loan);
           if (after.remaining <= 0) await db.prepare("UPDATE loans SET status = 'paid' WHERE id = ?").run(ch.loan_id);
@@ -3703,19 +3897,19 @@ route('POST', '/api/sync-asaas-payments', async (req, res) => {
             if (clientEmail) {
               emailNotifications.push(notificationEmail(clientEmail, 'Pagamento confirmado — Agora Empréstimos', [
                 `Olá, ${loan.client_name}!`,
-                `Confirmamos o pagamento via Pix de ${fmtBRL(ch.amount)} referente à parcela ${ch.installment} de ${loan.installments} do seu empréstimo.`,
+                `Confirmamos o pagamento via ${payMethod} de ${fmtBRL(ch.amount)} referente à parcela ${ch.installment} de ${loan.installments} do seu empréstimo.`,
                 after.remaining <= 0
                   ? 'Seu empréstimo está totalmente quitado. Obrigado!'
                   : `Saldo restante do empréstimo: ${fmtBRL(after.remaining)}. Acompanhe as próximas parcelas pelo site.`,
               ]));
             }
             emailNotifications.push(notifyClientPushFor(loan, 'Pagamento confirmado', after.remaining <= 0
-              ? `Parcela ${ch.installment} de ${fmtBRL(ch.amount)} confirmada via Pix. Empréstimo totalmente quitado!`
-              : `Parcela ${ch.installment} de ${fmtBRL(ch.amount)} confirmada via Pix. Saldo restante: ${fmtBRL(after.remaining)}.`));
-            emailNotifications.push(notifyAdminPush('Pagamento recebido', `${loan.client_name} pagou ${fmtBRL(ch.amount)} via Pix (parcela ${ch.installment} de ${loan.installments}).`));
+              ? `Parcela ${ch.installment} de ${fmtBRL(ch.amount)} confirmada via ${payMethod}. Empréstimo totalmente quitado!`
+              : `Parcela ${ch.installment} de ${fmtBRL(ch.amount)} confirmada via ${payMethod}. Saldo restante: ${fmtBRL(after.remaining)}.`));
+            emailNotifications.push(notifyAdminPush('Pagamento recebido', `${loan.client_name} pagou ${fmtBRL(ch.amount)} via ${payMethod} (parcela ${ch.installment} de ${loan.installments}).`));
             emailNotifications.push(notifyAdminByEmail(`Pagamento recebido — ${loan.client_name}`, [
               'Olá!',
-              `Pagamento via Pix confirmado na sincronização com o Asaas: ${loan.client_name} pagou ${fmtBRL(ch.amount)} (parcela ${ch.installment} de ${loan.installments} do empréstimo #${loan.id}).`,
+              `Pagamento via ${payMethod} confirmado na sincronização com o Asaas: ${loan.client_name} pagou ${fmtBRL(ch.amount)} (parcela ${ch.installment} de ${loan.installments} do empréstimo #${loan.id}).`,
               after.remaining <= 0
                 ? 'O empréstimo ficou totalmente quitado.'
                 : `Saldo restante do empréstimo: ${fmtBRL(after.remaining)}.`,

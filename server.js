@@ -366,7 +366,7 @@ async function initDb() {
   try { await db.exec('ALTER TABLE installment_charges ADD COLUMN bank_slip_url TEXT'); } catch {}
   try { await db.exec('ALTER TABLE installment_charges ADD COLUMN invoice_url TEXT'); } catch {}
   // Agrupamento de parcelas na cobrança: o Asaas tem valor mínimo por
-  // cobrança (boleto R$ 10,00; Pix R$ 5,00), então parcelas pequenas são
+  // cobrança (boleto e Pix: R$ 10,00), então parcelas pequenas são
   // agrupadas numa cobrança só. installments_json guarda as parcelas
   // cobertas (ex.: '[1,2,3,4]'); cobranças antigas ficam NULL e valem
   // só para a parcela da coluna installment.
@@ -656,13 +656,14 @@ function fmtBRL(n) {
   return Number(n || 0).toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' });
 }
 
-// Valor mínimo por cobrança no Asaas: boleto só a partir de R$ 10,00 e
-// cobrança Pix só a partir de R$ 5,00. Parcela abaixo do mínimo do
+// Valor mínimo por cobrança no Asaas: boleto e cobrança Pix só a
+// partir de R$ 10,00 (confirmado ao vivo em 25/12/2026: Pix agrupado
+// de R$ 5,40 foi recusado). Parcela abaixo do mínimo do
 // método escolhido é agrupada com as parcelas seguintes ainda não
 // pagas até o total atingir o mínimo (escolha do Diego em 25/12/2026,
 // depois de a parcela de R$ 2,70 não gerar boleto nem cobrança Pix).
 const ASAAS_MIN_BOLETO = 10;
-const ASAAS_MIN_PIX = 5;
+const ASAAS_MIN_PIX = 10;
 function asaasMinForMethod(method) {
   return method === 'boleto' ? ASAAS_MIN_BOLETO : ASAAS_MIN_PIX;
 }
@@ -2736,7 +2737,7 @@ route('DELETE', '/api/admin/support-answer/:key', async (req, res, params) => {
 // criada no Asaas (billingType PIX ou BOLETO) e reaproveitada enquanto
 // estiver pendente/vencida, sem duplicar cobrança do mesmo tipo para a
 // mesma parcela. O Asaas tem valor mínimo por cobrança (boleto
-// R$ 10,00; Pix R$ 5,00): parcela abaixo do mínimo é agrupada com as
+// R$ 10,00 para boleto e Pix): parcela abaixo do mínimo é agrupada com as
 // parcelas seguintes ainda não pagas até o total atingir o mínimo, e a
 // cobrança cobre todas elas (installments_json). Se nem o saldo
 // restante atingir o mínimo, tenta o Asaas com o total restante mesmo

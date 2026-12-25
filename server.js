@@ -3547,6 +3547,31 @@ route('POST', '/api/delete-cancelled-loans', async (req, res) => {
   sendJSON(res, 200, { ok: true, deleted });
 });
 
+// Exclui um pedido de empréstimo (ex.: recusado ou sem empréstimo criado).
+// Pedido com empréstimo vinculado ainda existente NÃO é excluído aqui, para
+// não deixar o empréstimo órfão: excluir o empréstimo já apaga o pedido
+// ligado a ele (deleteLoanFully). A conta/perfil da cliente e o cadastro no
+// Asaas não são tocados. Fica registro na auditoria.
+route('DELETE', '/api/admin/application/:id', async (req, res, params) => {
+  const a = await adminFromSession(req, res); if (!a) return;
+  const b = await readBody(req).catch(() => ({}));
+  if (String((b && b.confirmation) || '').trim() !== 'EXCLUIR') {
+    return sendError(res, 400, 'Para excluir, digite EXCLUIR na confirmação.');
+  }
+  const app = await db.prepare('SELECT * FROM loan_applications WHERE id = ?').get(params.id);
+  if (!app) return sendError(res, 404, 'Pedido não encontrado.');
+  if (app.loan_id) {
+    const loan = await db.prepare('SELECT id FROM loans WHERE id = ?').get(app.loan_id);
+    if (loan) return sendError(res, 400, 'Exclua primeiro o empréstimo vinculado a este pedido.');
+  }
+  await db.prepare('DELETE FROM loan_applications WHERE id = ?').run(app.id);
+  await db.prepare('INSERT INTO admin_audit (action, admin_id, target_loan_id, amount, details, created_at) VALUES (?, ?, NULL, ?, ?, ?)')
+    .run('delete_application', a.admin.id, app.amount,
+      `Pedido #${app.id} de ${app.full_name} (${fmtBRL(app.amount)} em ${app.installments}x, status ${app.status}) excluído pelo administrador. A conta da cliente e o cadastro no Asaas foram mantidos.`,
+      nowISO());
+  sendJSON(res, 200, { ok: true, deletedApplicationId: app.id });
+});
+
 // Apaga o cliente e TODOS os dados dele no app: perfil, conta de acesso,
 // pedidos, empréstimos (com parcelas, cobranças, pagamentos, envios e
 // lançamentos de caixa), conversas de atendimento, pedidos de devolução e

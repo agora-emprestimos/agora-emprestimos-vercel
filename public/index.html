@@ -151,6 +151,47 @@ code.pix{background:#f1f5f2;border:1px solid var(--border);border-radius:8px;pad
 .app-card.st-awaiting_acceptance{border-left-color:#2f6fd0}
 .app-card.st-approved{border-left-color:var(--green)}
 .app-card.st-rejected{border-left-color:var(--red)}
+/* ---------- painel intuitivo e ao vivo ---------- */
+.tabs.admin-tabs{flex-wrap:nowrap;overflow-x:auto;-webkit-overflow-scrolling:touch;scrollbar-width:thin;padding-bottom:10px}
+.tabs.admin-tabs button{flex:0 0 auto;display:inline-flex;align-items:center;gap:6px;padding:10px 14px;font-size:14px;white-space:nowrap}
+.tabs.admin-tabs button.active{box-shadow:0 4px 14px rgba(11,122,62,.35)}
+.tab-icon{font-size:16px;line-height:1}
+.tab-badge{background:var(--red);color:#fff;border-radius:999px;min-width:20px;text-align:center;padding:1px 7px;font-size:12px;font-weight:800}
+.tab-badge.warn{background:#b26a00}
+.tabs button.active .tab-badge{background:#fff;color:var(--red)}
+.live-bar{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin:4px 0 10px}
+.live-dot{width:10px;height:10px;border-radius:50%;background:#22c55e;box-shadow:0 0 0 0 rgba(34,197,94,.5);animation:livePulse 1.8s infinite}
+@keyframes livePulse{0%{box-shadow:0 0 0 0 rgba(34,197,94,.45)}70%{box-shadow:0 0 0 8px rgba(34,197,94,0)}100%{box-shadow:0 0 0 0 rgba(34,197,94,0)}}
+.admin-search{display:flex;gap:8px;flex-wrap:wrap;margin:8px 0}
+.admin-search input{flex:1;min-width:200px;padding:12px;border-radius:12px;font-size:16px}
+.admin-search-results{display:grid;gap:8px;margin:8px 0}
+.admin-search-results button{text-align:left;background:#fff;border:1.5px solid var(--border);border-radius:12px;padding:12px;font-size:15px}
+.kpi .card.clickable{cursor:pointer;text-align:left;transition:transform .12s,box-shadow .12s}
+.kpi .card.clickable:hover{transform:translateY(-2px);box-shadow:0 8px 20px rgba(18,64,40,.12)}
+.kpi .v.big{font-size:30px}
+.kpi .go{color:var(--green);font-weight:800;font-size:13px}
+.task-queue{display:grid;gap:8px}
+.task-item{display:flex;gap:10px;align-items:center;width:100%;text-align:left;background:#fff;border:1.5px solid var(--border);border-left:6px solid var(--gold);border-radius:12px;padding:13px 14px;font-size:15px}
+.task-item.urgent{border-left-color:var(--red);background:#fff5f5}
+.task-item.info{border-left-color:#2f6fd0}
+.task-item .task-icon{font-size:20px}
+.task-item .task-count{margin-left:auto;font-size:22px;font-weight:800;color:var(--green-d)}
+.empty-state{text-align:center;padding:22px 14px;color:var(--muted);font-size:16px}
+.badge.approved{background:#e7f6ec;color:var(--green-d)}
+.badge.rejected{background:#fdecea;color:var(--red)}
+.badge.overdue{background:var(--red);color:#fff}
+.badge.due-today{background:#fff3cd;color:#7a5b00}
+.timeline{display:grid;gap:0;margin:10px 0}
+.timeline .tl-step{display:flex;gap:10px;align-items:flex-start;padding:7px 0;position:relative}
+.timeline .tl-dot{flex:0 0 auto;width:24px;height:24px;border-radius:50%;background:#eef3f0;color:var(--muted);display:flex;align-items:center;justify-content:center;font-size:13px;font-weight:800;z-index:1}
+.timeline .tl-step.done .tl-dot{background:var(--green);color:#fff}
+.timeline .tl-step.now .tl-dot{background:var(--gold);color:#3a2d00}
+.timeline .tl-step.bad .tl-dot{background:var(--red);color:#fff}
+.timeline .tl-step:not(:last-child)::before{content:"";position:absolute;left:11px;top:32px;bottom:-4px;width:2px;background:var(--border)}
+.timeline .tl-label{font-weight:700}
+.timeline .tl-sub{font-size:13px;color:var(--muted)}
+.toast-live{position:fixed;left:50%;transform:translateX(-50%);bottom:18px;z-index:80;background:var(--green-d);color:#fff;border-radius:999px;padding:12px 18px;font-weight:700;box-shadow:0 10px 28px rgba(0,0,0,.28);max-width:92vw;text-align:center}
+@media(max-width:640px){.kpi{grid-template-columns:1fr 1fr}.kpi .v.big{font-size:24px}.btn{padding:12px 16px}.tabs.admin-tabs{margin-left:-16px;margin-right:-16px;padding-left:16px;padding-right:16px}}
 </style>
 </head>
 <body>
@@ -180,7 +221,7 @@ code.pix{background:#f1f5f2;border:1px solid var(--border);border-radius:8px;pad
 <script>
 'use strict';
 // ------------------------------------------------------------------ estado
-const state = { token: localStorage.getItem('ae_token') || '', role: '', name: '', hasAdmin: null, adminTab: 'hoje', clientTab: 'solicitar', cashPeriod: 'all', apps: [], lastAppsAt: null, seenAppIds: new Set(), summary: null, loans: [], clients: [], asaas: null, asaasCustomerCpf: '', chatMessages: [], supportTopics: [], flashMsg: '', appsQuery: '', appsTab: 'pendentes', appsCounts: null, clientsQuery: '', adminBadges: null };
+const state = { token: localStorage.getItem('ae_token') || '', role: '', name: '', hasAdmin: null, adminTab: 'hoje', clientTab: 'solicitar', cashPeriod: 'all', apps: [], lastAppsAt: null, seenAppIds: new Set(), summary: null, loans: [], clients: [], asaas: null, asaasCustomerCpf: '', chatMessages: [], supportTopics: [], flashMsg: '', appsQuery: '', appsTab: 'pendentes', appsCounts: null, clientsQuery: '', adminBadges: null, adminQuery: '', adminLiveAt: 0, adminLivePending: false };
 const $ = (s, el) => (el || document).querySelector(s);
 const $$ = (s, el) => Array.from((el || document).querySelectorAll(s));
 const BRL = (n) => Number(n || 0).toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' });
@@ -289,6 +330,20 @@ async function authFileURL(path) {
   const cd = res.headers.get('content-disposition') || '';
   const m = cd.match(/filename="([^"]+)"/);
   return { url: URL.createObjectURL(blob), type: blob.type || '', name: m ? m[1] : 'arquivo' };
+}
+// Baixa o PDF do contrato (cliente dono ou administrador) com o token de
+// sessão, salvando com o nome que o servidor manda no Content-Disposition.
+async function downloadContractPdf(path) {
+  try {
+    const f = await authFileURL(path);
+    const a = document.createElement('a');
+    a.href = f.url;
+    a.download = f.name || 'contrato-agora-emprestimos.pdf';
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(f.url), 4000);
+  } catch (err) { showErr(err.message); }
 }
 // Exibe um documento (imagem ou PDF) dentro de um elemento, carregando com
 // o token. Usado na análise do pedido, na ficha do cliente e em Meus dados.
@@ -814,12 +869,14 @@ function contractCardHTML(contract) {
     return `<div class="card" style="border-left:4px solid var(--green)"><h2>Contrato de empréstimo</h2>
     <p><span class="badge synced">Contrato assinado ✓</span> Empréstimo #${contract.loanId}</p>
     <p class="small">Contrato assinado em ${new Date(contract.signedAt).toLocaleString('pt-BR')} por ${esc(contract.signedName || '')}.</p>
-    <div class="row"><a class="btn ghost sm" href="${esc(contract.signPath)}" target="_blank" rel="noopener" style="text-decoration:none">Ver contrato</a></div></div>`;
+    <div class="row"><a class="btn ghost sm" href="${esc(contract.signPath)}" target="_blank" rel="noopener" style="text-decoration:none">Ver contrato</a>
+    <button class="btn ghost sm" onclick="downloadContractPdf('/api/my-contract/${contract.loanId}/pdf')">Baixar contrato em PDF</button></div></div>`;
   }
   return `<div class="card" style="border:2px solid #b26a00;background:#fff8e1"><h2>Contrato de empréstimo</h2>
   <p><span class="badge pending">Contrato pendente de assinatura</span> Empréstimo #${contract.loanId}</p>
-  <p class="small">Seu contrato foi gerado e o link de assinatura foi enviado para o seu e-mail. Você também pode assinar agora:</p>
-  <div class="row"><a class="btn sm" href="${esc(contract.signPath)}" target="_blank" rel="noopener" style="text-decoration:none">Assinar contrato</a></div></div>`;
+  <p class="small">Seu contrato foi gerado, o PDF foi anexado ao e-mail e o link de assinatura online também foi enviado para o seu e-mail. Você também pode assinar agora:</p>
+  <div class="row"><a class="btn sm" href="${esc(contract.signPath)}" target="_blank" rel="noopener" style="text-decoration:none">Assinar contrato</a>
+  <button class="btn ghost sm" onclick="downloadContractPdf('/api/my-contract/${contract.loanId}/pdf')">Baixar contrato em PDF</button></div></div>`;
 }
 function requestBlockCardHTML() {
   const b = myData.requestBlock || {};
@@ -1036,7 +1093,7 @@ function renderClientRequest(body) {
 }
 
 // Cobrança agrupada (parcela abaixo do mínimo do Asaas: boleto
-// R$ 10,00, Pix R$ 5,00) cobre várias parcelas numa cobrança só.
+// R$ 10,00 para boleto e Pix) cobre várias parcelas numa cobrança só.
 function chargeGroupText(r) {
   const list = r.installments || [r.installment];
   if (!r.grouped && list.length <= 1) return '';
@@ -1129,7 +1186,7 @@ function renderClientTrack(body) {
     <div class="card">
       <div class="row" style="justify-content:space-between">
         <div><strong>Empréstimo #${l.id}</strong> — ${BRL(l.amount)} em ${l.installments}x de ${BRL(l.installment_amount)}</div>
-        <span class="badge ${l.status === 'paid' ? 'synced' : l.status === 'cancelled' ? 'failed' : 'pending'}">${l.status === 'paid' ? 'Quitado' : l.status === 'cancelled' ? 'Cancelado' : 'Ativo'}</span>
+        ${l.status === 'paid' ? statusBadgeHTML('paid', '✓ Quitado') : l.status === 'cancelled' ? statusBadgeHTML('cancelled', 'Cancelado') : (l.overdue > 0 ? statusBadgeHTML('overdue', '⏰ Com parcela vencida') : statusBadgeHTML('approved', 'Ativo · em dia'))}
       </div>
       <p class="small">Pago ${BRL(l.paid)} · restante ${BRL(l.remaining)} · total ${BRL(l.total_to_pay)}</p>
       <table><tr><th>Parcela</th><th>Vencimento</th><th>Valor</th><th>Status</th><th></th></tr>
@@ -1452,32 +1509,47 @@ function renderClientAccount(body) {
 // -------------------------------------------------------------- administrador
 let adminTimer = null;
 let clientTimer = null;
+// Navegação do administrador: ícone + nome curto + ajuda de uma linha.
+// A ordem é o fluxo do dia: ver o resumo, analisar pedidos, acompanhar
+// empréstimos e clientes, conferir caixa/Asaas, atender e ajustar a conta.
 const ADMIN_TABS = [
-  ['hoje', 'Visão geral', 'Comece por aqui: o que entra hoje, atrasos e avisos que precisam de você.'],
-  ['pedidos', 'Pedidos', 'Analise cada pedido em etapas: conferir, consultar, decidir e confirmar.'],
-  ['emprestimos', 'Empréstimos', 'Acompanhe parcelas, registre pagamentos e cancele ou exclua quando precisar.'],
-  ['clientes', 'Clientes', 'Ficha completa, limite de cada cliente e cadastro manual.'],
-  ['caixa', 'Caixa', 'Entradas, saídas e a chave Pix que recebe os pagamentos.'],
-  ['asaas', 'Asaas', 'Conexão, cobranças, envios e consulta Serasa.'],
-  ['atendimento', 'Atendimento', 'Conversas do chat e pedidos de devolução aguardando análise.'],
-  ['minha-conta', 'Minha conta', 'Seus dados, notificações por e-mail e notificações neste aparelho.'],
+  ['hoje', '🏠', 'Visão geral', 'Comece por aqui: tarefas do dia, o que entra hoje e atrasos.'],
+  ['pedidos', '📥', 'Pedidos', 'Analise cada pedido em etapas: conferir, consultar, decidir e confirmar.'],
+  ['emprestimos', '💸', 'Empréstimos', 'Parcelas, pagamentos, Pix/boleto e cancelamentos.'],
+  ['clientes', '👥', 'Clientes', 'Ficha completa, limite de cada cliente e cadastro manual.'],
+  ['caixa', '💰', 'Caixa', 'Entradas, saídas e a chave Pix que recebe os pagamentos.'],
+  ['asaas', '🏦', 'Asaas', 'Conexão, cobranças, envios e consulta Serasa.'],
+  ['atendimento', '💬', 'Atendimento', 'Conversas do chat e pedidos de devolução aguardando análise.'],
+  ['minha-conta', '⚙️', 'Minha conta', 'Seus dados, notificações por e-mail e notificações neste aparelho.'],
 ];
+function goAdminTab(tab, appsTab) {
+  state.adminTab = tab;
+  if (appsTab) state.appsTab = appsTab;
+  renderAdmin($('#app'));
+}
 async function renderAdmin(app) {
   const tabs = ADMIN_TABS;
-  const hint = (tabs.find(([k]) => k === state.adminTab) || tabs[0])[2];
+  const hint = (tabs.find(([k]) => k === state.adminTab) || tabs[0])[3];
   app.innerHTML = `
   <div id="msg"></div>
   <h1>Painel do administrador</h1>
-  <div class="tabs admin-tabs">${tabs.map(([k, l], i) => `<button data-t="${k}" class="${state.adminTab === k ? 'active' : ''}"><span class="step-num">${i + 1}</span>${l}${k === 'pedidos' ? ` <span class="badge" id="tab-badge-pedidos" style="display:none"></span>` : ''}${k === 'atendimento' ? ` <span class="badge" id="tab-badge-atendimento" style="display:none"></span>` : ''}</button>`).join('')}</div>
+  <div class="live-bar"><span class="live-dot" aria-hidden="true"></span><span class="small" id="admin-live-status">Ao vivo — atualizando sozinho a cada 10 segundos</span></div>
+  <div class="admin-search">
+    <input id="admin-global-search" type="search" placeholder="🔎 Buscar cliente ou pedido (nome, CPF ou nº)…" value="${esc(state.adminQuery || '')}" autocomplete="off">
+  </div>
+  <div id="admin-search-results"></div>
+  <div class="tabs admin-tabs">${tabs.map(([k, icon, l], i) => `<button data-t="${k}" class="${state.adminTab === k ? 'active' : ''}" aria-current="${state.adminTab === k ? 'page' : 'false'}"><span class="step-num">${i + 1}</span><span class="tab-icon">${icon}</span>${l}<span class="tab-badge" id="tab-badge-${k}" style="display:none"></span></button>`).join('')}</div>
   <p class="small admin-hint">${esc(hint)}</p>
   <div id="admin-news"></div>
   <div id="admin-body"></div>`;
   showFlash();
   updateAdminBadges(state.adminBadges || state.summary);
-  $$('.tabs button', app).forEach((b) => b.onclick = () => { state.adminTab = b.dataset.t; renderAdmin(app); });
+  $$('.tabs.admin-tabs button', app).forEach((b) => b.onclick = () => { state.adminTab = b.dataset.t; renderAdmin(app); });
+  bindAdminGlobalSearch();
   startAdminPolling();
   const body = $('#admin-body');
-  try { state.summary = await api('/api/summary'); updateAdminBadges(state.summary); } catch {}
+  try { state.summary = await api('/api/summary'); } catch {}
+  try { state.adminBadges = await api('/api/admin/live-summary'); updateAdminBadges(state.adminBadges); markAdminLive(); } catch { updateAdminBadges(state.summary); }
   if (state.adminTab === 'hoje') renderAdminHoje(body);
   else if (state.adminTab === 'pedidos') renderAdminPedidos(body);
   else if (state.adminTab === 'emprestimos') renderAdminLoans(body);
@@ -1488,20 +1560,27 @@ async function renderAdmin(app) {
   else renderAdminAccount(body);
 }
 
+// Selos ao vivo em TODAS as abas: pedidos pendentes, parcelas vencidas,
+// contratos aguardando assinatura, mensagens/devoluções aguardando e
+// pendências do Asaas. Atualizados a cada ciclo do polling, mesmo com
+// modal aberto ou campo focado.
 function updateAdminBadges(b) {
   if (!b) return;
-  const bp = document.getElementById('tab-badge-pedidos');
-  if (bp) {
-    const label = b.unseenPending ? `⚠ ${b.unseenPending} novo(s)` : (b.pending ? `${b.pending}` : '');
-    bp.textContent = label;
-    bp.style.display = label ? '' : 'none';
-  }
-  const ba = document.getElementById('tab-badge-atendimento');
-  if (ba) {
-    ba.textContent = b.pendingRefunds ? `⚠ ${b.pendingRefunds} devolução(ões)` : '';
-    ba.style.display = b.pendingRefunds ? '' : 'none';
-  }
-  // Contadores das sub-abas de Pedidos (mesmo polling leve de selos).
+  const set = (tab, value, warn) => {
+    const el = document.getElementById('tab-badge-' + tab);
+    if (!el) return;
+    el.textContent = value ? String(value) : '';
+    el.className = 'tab-badge' + (warn ? ' warn' : '');
+    el.style.display = value ? '' : 'none';
+    el.title = value ? `${value} item(ns) aguardando você nesta aba` : '';
+  };
+  set('pedidos', b.unseenPending ? `⚠ ${b.unseenPending}` : (b.pending || 0), !!b.unseenPending);
+  set('emprestimos', b.overdueInstallments || 0);
+  set('clientes', b.pendingContracts || 0, true);
+  set('asaas', (b.failedTransfers || 0) + (b.overdueCharges || 0));
+  set('atendimento', (b.pendingRefunds || 0) + (b.waitingChats || 0), !!(b.pendingRefunds || b.waitingChats));
+  set('hoje', (b.unseenPending || 0) + (b.pendingRefunds || 0), true);
+  // Contadores das sub-abas de Pedidos (mesmo resumo ao vivo).
   if (b.counts) {
     state.appsCounts = b.counts;
     document.querySelectorAll('[data-apps-count]').forEach((el) => {
@@ -1509,6 +1588,11 @@ function updateAdminBadges(b) {
       if (v !== undefined) el.textContent = v;
     });
   }
+}
+function markAdminLive() {
+  state.adminLiveAt = Date.now();
+  const el = document.getElementById('admin-live-status');
+  if (el) el.textContent = 'Ao vivo — atualizado agora mesmo · atualiza sozinho a cada 10 segundos';
 }
 function showAdminNews(text) {
   const box = document.getElementById('admin-news');
@@ -1519,64 +1603,207 @@ function showAdminNews(text) {
   $('#btn-admin-news-refresh').onclick = () => renderAdmin($('#app'));
   $('#btn-admin-news-close').onclick = () => { box.innerHTML = ''; };
 }
-// Atualização automática leve do painel: a cada 25 segundos, só com a aba
-// visível, confere os contadores. Atualiza os selos sempre; a lista só
-// redesenha se você não estiver digitando nem com uma janela aberta —
-// senão mostra o aviso "há novidades" sem interromper o que está fazendo.
+// Aviso breve (toast) de novidade, sem interromper o que ele está fazendo.
+let adminToastTimer = null;
+function showAdminToast(text) {
+  let el = document.getElementById('admin-toast');
+  if (!el) {
+    el = document.createElement('div');
+    el.id = 'admin-toast';
+    el.className = 'toast-live';
+    el.setAttribute('role', 'status');
+    document.body.appendChild(el);
+  }
+  el.textContent = '🔔 ' + text;
+  el.style.display = '';
+  clearTimeout(adminToastTimer);
+  adminToastTimer = setTimeout(() => { el.style.display = 'none'; }, 6000);
+}
+// Busca rápida global do painel: cliente ou pedido de qualquer aba.
+// Digitar não redesenha a aba atual; o resultado leva direto ao item.
+function bindAdminGlobalSearch() {
+  const input = document.getElementById('admin-global-search');
+  const box = document.getElementById('admin-search-results');
+  if (!input || !box) return;
+  let seq = 0;
+  input.addEventListener('input', async () => {
+    state.adminQuery = input.value;
+    const q = input.value.trim().toLowerCase();
+    const my = ++seq;
+    if (q.length < 2) { box.innerHTML = ''; return; }
+    try {
+      const [appsR, clientsR] = await Promise.all([
+        api('/api/applications').catch(() => ({ applications: [] })),
+        api('/api/clients').catch(() => ({ clients: [] })),
+      ]);
+      if (my !== seq) return;
+      const qd = onlyDigits(q);
+      const apps = (appsR.applications || []).filter((a) =>
+        String(a.id) === q.replace('#', '') || (a.full_name || '').toLowerCase().includes(q) || (qd && onlyDigits(a.cpf).includes(qd))).slice(0, 5);
+      const clients = (clientsR.clients || []).filter((c) =>
+        (c.name || '').toLowerCase().includes(q) || (qd && onlyDigits(c.cpf).includes(qd))).slice(0, 5);
+      if (!apps.length && !clients.length) {
+        box.innerHTML = '<p class="small">Nada encontrado com essa busca. Confira o nome, CPF ou nº do pedido.</p>';
+        return;
+      }
+      box.innerHTML = `<div class="admin-search-results">
+        ${apps.map((a) => `<button data-search-app="${a.id}">📥 <strong>Pedido #${a.id}</strong> — ${esc(a.full_name)} · ${BRL(a.amount)} em ${a.installments}x · ${appStatusBadge(a)}</button>`).join('')}
+        ${clients.map((c) => `<button data-search-client="${esc(c.cpf)}">👥 <strong>${esc(c.name)}</strong> · CPF ${esc(fmtCPF(c.cpf))} ${clientSignalBadges(c)}</button>`).join('')}
+      </div>`;
+      box.querySelectorAll('[data-search-app]').forEach((b) => b.onclick = () => {
+        state.appsQuery = String(b.dataset.searchApp);
+        state.appsTab = 'todos';
+        goAdminTab('pedidos');
+      });
+      box.querySelectorAll('[data-search-client]').forEach((b) => b.onclick = () => openCustomerOverview(b.dataset.searchClient));
+    } catch {}
+  });
+}
+// Linha do tempo do pedido/cliente (padrão de plataformas de empréstimo):
+// pedido → análise → contrato → envio Pix → parcelas, com o passo atual
+// destacado e o próximo passo sempre claro.
+function applicationTimelineHTML(a, contract, loan) {
+  const steps = [];
+  steps.push({ label: 'Pedido recebido', sub: (a.created_at || a.createdAt) ? new Date(a.created_at || a.createdAt).toLocaleString('pt-BR') : '', state: 'done' });
+  if (a.status === 'pending') steps.push({ label: 'Análise de crédito', sub: 'Próximo passo: analisar e aprovar ou recusar', state: 'now' });
+  else if (a.status === 'awaiting_acceptance') steps.push({ label: 'Aguardando aceite do cliente', sub: 'Contraproposta enviada — o cliente aceita ou recusa no site', state: 'now' });
+  else if (a.status === 'rejected') steps.push({ label: a.acceptance_choice === 'declined' ? 'Cancelado pelo cliente' : 'Recusado', sub: a.rejectionReason ? 'Motivo: ' + a.rejectionReason : '', state: 'bad' });
+  else steps.push({ label: 'Aprovado', sub: a.approvedAmount ? BRL(a.approvedAmount) + ' em ' + (a.approvedInstallments || a.installments) + 'x' : '', state: 'done' });
+  if (a.status === 'approved') {
+    if (contract && contract.status === 'signed') steps.push({ label: 'Contrato assinado ✓', sub: contract.signedAt ? new Date(contract.signedAt).toLocaleString('pt-BR') : '', state: 'done' });
+    else steps.push({ label: 'Contrato aguardando assinatura', sub: 'Link enviado por e-mail ao cliente', state: 'now' });
+    const t = a.transfer;
+    if (t && t.status === 'done') steps.push({ label: 'Valor enviado via Pix ✓', sub: new Date(t.createdAt).toLocaleString('pt-BR'), state: 'done' });
+    else if (t && t.status === 'failed') steps.push({ label: 'Envio Pix falhou', sub: t.errorMessage || 'Use “Tentar enviar novamente”', state: 'bad' });
+    else steps.push({ label: 'Envio Pix', sub: 'Aguardando confirmação do Asaas', state: 'now' });
+    if (loan) {
+      const paidN = loan.paidInstallments ?? loan.paid_installments;
+      steps.push({ label: 'Parcelas', sub: paidN !== undefined ? `${paidN} de ${loan.installments} paga(s)` : 'Acompanhar em Empréstimos', state: loan.status === 'paid' ? 'done' : 'now' });
+    }
+  }
+  const icon = { done: '✓', now: '●', bad: '✕', todo: '○' };
+  return `<div class="timeline" aria-label="Linha do tempo do pedido">${steps.map((st) => `
+    <div class="tl-step ${st.state}"><span class="tl-dot">${icon[st.state] || '○'}</span>
+    <span><span class="tl-label">${esc(st.label)}</span>${st.sub ? `<br><span class="tl-sub">${esc(st.sub)}</span>` : ''}</span></div>`).join('')}</div>`;
+}
+// Selos de status consistentes em todas as listas do painel.
+function statusBadgeHTML(kind, label) {
+  const cls = { pending: 'pending', approved: 'approved', rejected: 'rejected', overdue: 'overdue', waiting: 'waiting', dueToday: 'due-today', paid: 'synced', cancelled: 'cancelled' }[kind] || 'pending';
+  return `<span class="badge ${cls}">${esc(label)}</span>`;
+}
+// Redesenha só o corpo da aba atual, preservando aba/sub-aba, buscas
+// digitadas (guardadas no state) e a rolagem da página.
+function refreshAdminBody() {
+  const body = document.getElementById('admin-body');
+  if (!body || state.role !== 'admin') return;
+  const scrollY = window.scrollY;
+  const done = () => requestAnimationFrame(() => window.scrollTo(0, scrollY));
+  const render = {
+    hoje: () => renderAdminHoje(body),
+    pedidos: () => renderAdminPedidos(body),
+    emprestimos: () => renderAdminLoans(body),
+    clientes: () => renderAdminClients(body),
+    caixa: () => renderAdminCash(body),
+    asaas: () => renderAdminAsaas(body),
+    atendimento: () => renderAdminSupport(body),
+    'minha-conta': () => renderAdminAccount(body),
+  }[state.adminTab];
+  if (render) Promise.resolve(render()).then(done).catch(done);
+}
+// Atualização ao vivo de TODAS as abas: a cada 10 segundos, só com a aba
+// do navegador visível, busca o resumo leve (/api/admin/live-summary,
+// somente leitura). Selos e indicador atualizam sempre; o corpo da aba
+// redesenha quando algo mudou — mas nunca com modal aberto nem campo
+// focado/digitando (adia para o próximo ciclo, sem perder formulário,
+// busca, sub-aba ou rolagem). Pedido/mensagem nova gera toast breve.
+const ADMIN_LIVE_MS = 10000;
 function startAdminPolling() {
   clearInterval(adminTimer);
   adminTimer = setInterval(async () => {
     if (state.role !== 'admin' || document.hidden) return;
     try {
-      const b = await api('/api/admin/badges');
+      const b = await api('/api/admin/live-summary');
       const prev = state.adminBadges;
       state.adminBadges = b;
       updateAdminBadges(b);
-      if (!prev) return;
+      markAdminLive();
+      if (!prev || !prev.version) return;
       const news = [];
-      if ((b.latestApplicationId || 0) > (prev.latestApplicationId || 0)) news.push('Chegou pedido novo.');
-      if ((b.pendingRefunds || 0) > (prev.pendingRefunds || 0)) news.push('Chegou pedido de devolução.');
-      if (!news.length) return;
+      if ((b.latestApplicationId || 0) > (prev.latestApplicationId || 0)) news.push('Chegou pedido novo 📥');
+      if ((b.latestRefundId || 0) > (prev.latestRefundId || 0)) news.push('Chegou pedido de devolução 💬');
+      if (b.latestSupportAt && prev.latestSupportAt && b.latestSupportAt > prev.latestSupportAt) news.push('Mensagem nova no atendimento 💬');
+      if ((b.latestPaymentId || 0) > (prev.latestPaymentId || 0)) news.push('Pagamento registrado 💰');
+      if (news.length) showAdminToast(news.join(' · '));
+      if (b.version === prev.version) return;
       const typing = document.activeElement && ['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement.tagName);
-      const modalOpen = $('#modal') && $('#modal').classList.contains('open');
-      if (typing || modalOpen) { showAdminNews('Há novidades: ' + news.join(' ')); return; }
-      if (state.adminTab === 'pedidos') {
-        const body = $('#admin-body');
-        if (body) renderAdminPedidos(body);
-      } else if (state.adminTab === 'hoje') {
-        renderAdmin($('#app'));
-      } else {
-        showAdminNews('Há novidades: ' + news.join(' '));
+      const modalOpen = ($('#modal') && $('#modal').classList.contains('open'))
+        || document.getElementById('reject-modal');
+      if (typing || modalOpen) {
+        if (news.length) showAdminNews('Há novidades: ' + news.join(' '));
+        state.adminLivePending = true;
+        return;
       }
+      state.adminLivePending = false;
+      refreshAdminBody();
     } catch {}
-  }, 25000);
+  }, ADMIN_LIVE_MS);
 }
 
+// Visão geral = central de comando: fila de tarefas do dia ordenada por
+// urgência (cada item leva direto à aba certa) + cartões de indicadores
+// grandes e clicáveis. Os números vêm do resumo ao vivo quando houver.
 function renderAdminHoje(body) {
   const s = state.summary || {};
+  const live = state.adminBadges || {};
+  const dueToday = live.dueTodayAmount ?? s.dueToday ?? 0;
+  const receivedToday = live.receivedToday ?? s.receivedToday ?? 0;
+  const receivedMonth = live.receivedMonth ?? s.receivedMonth ?? 0;
+  const open = live.openAmount ?? s.open ?? 0;
+  const overdue = live.overdueAmount ?? s.overdue ?? 0;
+  // Fila de tarefas do dia, da mais urgente para a menos urgente.
+  const tasks = [];
+  if (live.unseenPending || s.unseenPending) tasks.push({ icon: '📥', cls: 'urgent', tab: 'pedidos', appsTab: 'pendentes', count: live.unseenPending || s.unseenPending, label: 'pedido(s) novo(s) esperando análise', sub: 'Toque para analisar agora' });
+  else if (live.pending || s.pending) tasks.push({ icon: '📥', cls: '', tab: 'pedidos', appsTab: 'pendentes', count: live.pending || s.pending, label: 'pedido(s) aguardando análise', sub: 'Toque para analisar' });
+  if (live.overdueInstallments) tasks.push({ icon: '⏰', cls: 'urgent', tab: 'emprestimos', count: live.overdueInstallments, label: `parcela(s) vencida(s) · ${BRL(overdue)}`, sub: 'Toque para cobrar / gerar Pix ou boleto' });
+  if (live.pendingRefunds || s.pendingRefunds) tasks.push({ icon: '↩️', cls: 'urgent', tab: 'atendimento', count: live.pendingRefunds || s.pendingRefunds, label: 'pedido(s) de devolução aguardando', sub: 'Nada é estornado sem a sua aprovação' });
+  if (live.failedTransfers) tasks.push({ icon: '🏦', cls: 'urgent', tab: 'asaas', count: live.failedTransfers, label: 'envio(s) Pix que falharam', sub: 'Confira o motivo e tente enviar novamente' });
+  if (dueToday > 0) tasks.push({ icon: '📅', cls: '', tab: 'emprestimos', count: BRL(dueToday), label: 'a receber hoje', sub: 'Parcelas vencendo hoje' });
+  if (live.pendingContracts) tasks.push({ icon: '✍️', cls: 'info', tab: 'clientes', count: live.pendingContracts, label: 'contrato(s) aguardando assinatura', sub: 'Reenvie o e-mail do contrato se precisar' });
+  if (live.waitingChats) tasks.push({ icon: '💬', cls: 'info', tab: 'atendimento', count: live.waitingChats, label: 'conversa(s) com mensagem do cliente', sub: 'Toque para ler o atendimento' });
+  if (live.awaitingAcceptance) tasks.push({ icon: '🤝', cls: 'info', tab: 'pedidos', appsTab: 'aguardando-aceite', count: live.awaitingAcceptance, label: 'contraproposta(s) aguardando aceite', sub: 'O cliente aceita ou recusa no site' });
   body.innerHTML = `
+  <div class="card"><h2>✅ Tarefas de agora</h2>
+    <p class="small">O que precisa de você, do mais urgente para o menos urgente. Toque em um item para ir direto à tela certa.</p>
+    ${tasks.length === 0
+      ? '<div class="empty-state">🎉 Nada pendente agora. Pedidos, vencimentos e mensagens aparecem aqui ao vivo.</div>'
+      : `<div class="task-queue">${tasks.map((t) => `
+        <button class="task-item ${t.cls}" data-task-tab="${t.tab}" ${t.appsTab ? `data-task-apps="${t.appsTab}"` : ''}>
+          <span class="task-icon">${t.icon}</span>
+          <span><strong>${esc(t.label)}</strong><br><span class="small">${esc(t.sub)}</span></span>
+          <span class="task-count">${esc(String(t.count))}</span>
+        </button>`).join('')}</div>`}
+  </div>
   <div class="kpi">
-    <div class="card"><div class="small">A receber hoje</div><div class="v">${BRL(s.dueToday || 0)}</div></div>
-    <div class="card"><div class="small">Recebido hoje</div><div class="v">${BRL(s.receivedToday || 0)}</div></div>
-    <div class="card"><div class="small">Total em aberto</div><div class="v">${BRL(s.open || 0)}</div></div>
-    <div class="card"><div class="small">Em atraso</div><div class="v">${BRL(s.overdue || 0)}</div></div>
+    <button class="card clickable" data-kpi-tab="emprestimos"><div class="small">📅 A receber hoje</div><div class="v big">${BRL(dueToday)}</div><div class="go">Ver empréstimos →</div></button>
+    <button class="card clickable" data-kpi-tab="caixa"><div class="small">💰 Recebido hoje</div><div class="v big">${BRL(receivedToday)}</div><div class="small">no mês: ${BRL(receivedMonth)}</div><div class="go">Ver caixa →</div></button>
+    <button class="card clickable" data-kpi-tab="emprestimos"><div class="small">⏰ Em atraso (inadimplência)</div><div class="v big" style="color:var(--red)">${BRL(overdue)}</div><div class="small">${live.delinquencyRate ? live.delinquencyRate + '% do total em aberto' : 'de ' + BRL(open) + ' em aberto'}</div><div class="go">Cobrar →</div></button>
+    <button class="card clickable" data-kpi-tab="asaas"><div class="small">🏦 Asaas</div><div class="v big">${live.asaasConnected ? 'Conectado' : 'Desconectado'}</div><div class="small">${live.asaasConnected ? (live.asaasEnvironment === 'production' ? 'Produção (conta real)' : 'Testes/Sandbox') + ' · ' + (live.pendingCharges || 0) + ' cobrança(s) pendente(s)' : 'Toque para conectar a chave'}</div><div class="go">Ver Asaas →</div></button>
+    <button class="card clickable" data-kpi-tab="caixa"><div class="small">🧾 Caixa do dia</div><div class="v big">${BRL(live.cashBalance ?? 0)}</div><div class="small">saldo atual · hoje entrou ${BRL(live.cashTodayIn ?? 0)}, saiu ${BRL(live.cashTodayOut ?? 0)}</div><div class="go">Ver caixa →</div></button>
+    <button class="card clickable" data-kpi-tab="pedidos" data-kpi-apps="pendentes"><div class="small">📥 Pedidos pendentes</div><div class="v big">${live.pending ?? s.pending ?? 0}</div><div class="small">${(live.unseenPending || s.unseenPending) ? (live.unseenPending || s.unseenPending) + ' novo(s) não visto(s)' : 'nenhum novo'}</div><div class="go">Analisar →</div></button>
+  </div>
+  <div id="hoje-push"></div>
+  <div class="card"><h2>💸 Empréstimos ativos</h2>
+  ${(s.loans || []).length === 0 ? '<div class="empty-state">Nenhum empréstimo ativo ainda. Quando aprovar um pedido, ele aparece aqui. 🎉</div>' : (s.loans || []).map((l) => `
+    <p><strong>${esc(l.client_name)}</strong> — ${BRL(l.amount)} em ${l.installments}x de ${BRL(l.installment_amount)} · restante ${BRL(l.remaining)} ${l.overdue > 0 ? statusBadgeHTML('overdue', 'atraso ' + BRL(l.overdue)) : statusBadgeHTML('approved', 'em dia')}
+    <button class="btn ghost sm" data-hoje-loan="${l.id}">Detalhes e pagamentos</button></p>`).join('')}
   </div>
   <div class="card info-card">
     <h3>Sobre o empréstimo</h3>
     <p>Empréstimos de <strong>R$ 10 a R$ 500, sob análise de crédito</strong>. Parcelas diárias, juros de 7% sobre o valor total em cada parcela. Exemplo: R$ 100,00 em 5x = R$ 27,00 por parcela, total R$ 135,00.</p>
-  </div>
-  ${s.unseenPending ? `<div class="card" style="border:2px solid #b26a00;background:#fff8e1"><strong>⚠ ${s.unseenPending} pedido(s) novo(s) não visto(s)${s.unseenChatOrders ? ` — ${s.unseenChatOrders} feito(s) pelo chat` : ''}.</strong> <button class="btn sm" id="go-pedidos">Ver Pedidos</button></div>` : ''}
-  ${s.pendingRefunds ? `<div class="card" style="border:2px solid #b26a00;background:#fff8e1"><strong>⚠ ${s.pendingRefunds} pedido(s) de devolução aguardando análise.</strong> <button class="btn sm" id="go-refunds">Ver devoluções</button></div>` : ''}
-  ${s.pending && !s.unseenPending ? `<div class="card"><strong>${s.pending} pedido(s) aguardando análise.</strong> <button class="btn sm" id="go-pedidos">Ver Pedidos</button></div>` : ''}
-  <div id="hoje-push"></div>
-  <div class="card"><h2>Empréstimos ativos</h2>
-  ${(s.loans || []).length === 0 ? '<p class="small">Nenhum empréstimo ativo.</p>' : (s.loans || []).map((l) => `
-    <p><strong>${esc(l.client_name)}</strong> — ${BRL(l.amount)} em ${l.installments}x de ${BRL(l.installment_amount)} · restante ${BRL(l.remaining)} ${l.overdue > 0 ? `· <span class="badge failed">atraso ${BRL(l.overdue)}</span>` : ''}</p>`).join('')}
   </div>`;
-  const g = $('#go-pedidos');
-  if (g) g.onclick = () => { state.adminTab = 'pedidos'; state.appsTab = 'pendentes'; renderAdmin($('#app')); };
-  const gr = $('#go-refunds');
-  if (gr) gr.onclick = () => { state.adminTab = 'atendimento'; renderAdmin($('#app')); };
+  $$('[data-task-tab]', body).forEach((b) => b.onclick = () => goAdminTab(b.dataset.taskTab, b.dataset.taskApps));
+  $$('[data-kpi-tab]', body).forEach((b) => b.onclick = () => goAdminTab(b.dataset.kpiTab, b.dataset.kpiApps));
+  $$('[data-hoje-loan]', body).forEach((b) => b.onclick = () => openLoanDetail(Number(b.dataset.hojeLoan)));
   // Atalho das notificações diretas: só aparece enquanto não estiverem
   // ativadas neste aparelho (o cartão completo fica em Minha conta).
   (async () => {
@@ -1626,14 +1853,14 @@ const APPS_SUBTABS = [
   ['todos', 'Todos', 'total', null],
 ];
 function appStatusBadge(a) {
-  if (a.status === 'approved') return '<span class="badge synced">Aprovado — enviado para pagamento</span>';
-  if (a.status === 'awaiting_acceptance') return '<span class="badge waiting">Aguardando aceite do cliente</span>';
+  if (a.status === 'approved') return statusBadgeHTML('approved', '✓ Aprovado — enviado para pagamento');
+  if (a.status === 'awaiting_acceptance') return statusBadgeHTML('waiting', 'Aguardando aceite do cliente');
   if (a.status === 'rejected') {
     return a.acceptance_choice === 'declined'
-      ? '<span class="badge cancelled">Cancelado</span>'
-      : '<span class="badge failed">Recusado</span>';
+      ? statusBadgeHTML('cancelled', 'Cancelado')
+      : statusBadgeHTML('rejected', 'Recusado');
   }
-  return '<span class="badge pending">Pendente de análise</span>';
+  return statusBadgeHTML('pending', 'Pendente de análise');
 }
 function waitingTimeText(createdAt) {
   const ms = Date.now() - new Date(createdAt).getTime();
@@ -1711,7 +1938,7 @@ async function renderAdminPedidos(body) {
       todos: 'Nenhum pedido ainda.',
     }[state.appsTab] || 'Nenhum pedido aqui.';
     $('#apps-list').innerHTML = shown.length === 0
-      ? `<p class="small">${q ? 'Nenhum pedido encontrado com essa busca nesta aba.' : emptyText}</p>`
+      ? `<div class="empty-state">${q ? '🔎 Nenhum pedido encontrado com essa busca nesta aba.' : emptyText}</div>`
       : shown.map((a) => {
       const isNew = a.status === 'pending' && (Date.now() - new Date(a.createdAt).getTime()) < 60000;
       const approvedLine = a.approvedAmount
@@ -1743,11 +1970,15 @@ async function renderAdminPedidos(body) {
         ${a.status === 'approved' && a.loan_id ? `<button class="btn ghost sm" data-loan-link="${a.loan_id}">Ver empréstimo #${a.loan_id}</button>` : ''}
         ${a.status === 'approved' && a.loan_id && a.transfer && a.transfer.status !== 'done' && !(a.transfer.provider === 'asaas' && ['PENDING','PROCESSING'].includes(String(a.transfer.providerStatus || '').toUpperCase())) ? `<button class="btn sm" data-retry-transfer="${a.loan_id}">Tentar enviar novamente</button>` : ''}
         ${a.status === 'approved' ? `<span class="small">${a.approvalEmailSentAt ? 'E-mail de aprovação já enviado.' : 'E-mail de aprovação ainda não enviado.'}</span>` : ''}
+        <button class="btn ghost sm" data-app-ficha="${esc(a.cpf)}">👥 Ficha do cliente</button>
+        <button class="btn ghost sm" data-app-chat="1">💬 Atendimento</button>
         <button class="btn danger sm" data-delete-app="${a.id}" data-delete-app-name="${esc(a.full_name)}">Excluir pedido</button>
       </div>
     </div>`;
     }).join('');
     $$('[data-detail]', body).forEach((b) => b.onclick = () => openApplicationDetail(Number(b.dataset.detail)));
+    $$('[data-app-ficha]', body).forEach((b) => b.onclick = () => openCustomerOverview(b.dataset.appFicha));
+    $$('[data-app-chat]', body).forEach((b) => b.onclick = () => goAdminTab('atendimento'));
     $$('[data-delete-app]', body).forEach((b) => b.onclick = () => openDeleteApplicationModal(Number(b.dataset.deleteApp), b.dataset.deleteAppName));
     $$('[data-loan-link]', body).forEach((b) => b.onclick = () => openLoanDetail(Number(b.dataset.loanLink)));
     $$('[data-retry-transfer]', body).forEach((b) => b.onclick = (e) => withBusy(e.currentTarget, async () => {
@@ -1767,6 +1998,14 @@ async function openApplicationDetail(id) {
   const r = await api('/api/application/' + id);
   const a = r.application;
   const pending = a.status === 'pending';
+  // Linha do tempo ao vivo: contrato e empréstimo (se já aprovado).
+  let tlContract = null, tlLoan = null;
+  if (a.loan_id) {
+    try { tlContract = (await api('/api/admin/contract/' + a.loan_id)).contract; } catch {}
+    try { const lr = await api('/api/loan/' + a.loan_id); tlLoan = lr.loan; tlLoan.paidInstallments = (lr.loan.installmentsDetail || []).filter((x) => x.status === 'paid').length; } catch {}
+    const lastT = (r.transfers || [])[0];
+    if (lastT && !a.transfer) a.transfer = { status: lastT.status, provider: lastT.provider, providerStatus: lastT.provider_status, errorMessage: lastT.error_message, createdAt: lastT.created_at };
+  }
   // Análise guiada em etapas: 1 conferir dados/documentos/selfie →
   // 2 consultar Serasa (se quiser) → 3 decidir valor/parcelas →
   // 4 confirmar. Todas as informações continuam acessíveis tocando nas
@@ -1787,6 +2026,8 @@ async function openApplicationDetail(id) {
   ${a.status === 'approved' && a.acceptance_choice ? `<p><strong>Escolha do cliente:</strong> recebeu ${BRL(a.approved_amount)} em ${a.approvedInstallments || a.installments}x (aceitou o valor aprovado)${a.acceptance_responded_at ? ' em ' + new Date(a.acceptance_responded_at).toLocaleString('pt-BR') : ''}.</p>` : ''}
   ${a.status === 'rejected' && a.acceptance_choice === 'declined' ? `<p><strong>O cliente recusou a contraproposta</strong>${a.acceptance_responded_at ? ' em ' + new Date(a.acceptance_responded_at).toLocaleString('pt-BR') : ''} — o pedido foi cancelado e nenhum empréstimo foi criado.</p>` : ''}
   ${a.status === 'rejected' && a.acceptance_choice !== 'declined' && (a.rejectionReason || a.rejection_reason) ? `<p><strong>Motivo da recusa:</strong> ${esc(a.rejectionReason || a.rejection_reason)}</p>` : ''}
+  <h3>🧭 Linha do tempo</h3>
+  ${applicationTimelineHTML(a, tlContract, tlLoan)}
   ${stepsNav}
   ${pending ? `<div class="row" style="margin:10px 0;justify-content:space-between">
     <span class="small">Não vai aprovar? Você pode recusar em qualquer etapa da análise — o motivo é pedido na tela seguinte.</span>
@@ -1984,7 +2225,7 @@ async function renderAdminLoans(body) {
   <div class="card"><h2>Empréstimos</h2>
   <div class="row" style="margin-bottom:10px"><button class="btn sm" id="btn-new-loan">Criar empréstimo (operador)</button><button class="btn danger sm" id="btn-del-cancelled">Limpar histórico</button></div>
   <div id="loan-extra"></div>
-  ${r.loans.length === 0 ? '<p class="small">Nenhum empréstimo ainda.</p>' : r.loans.map((l) => `
+  ${r.loans.length === 0 ? '<div class="empty-state">Nenhum empréstimo ainda. Aprove um pedido na aba Pedidos para começar. 🎉</div>' : r.loans.map((l) => `
     <div class="card">
       <div class="row" style="justify-content:space-between">
         <div><strong>#${l.id} — ${esc(l.client_name)}</strong> · ${BRL(l.amount)} em ${l.installments}x de ${BRL(l.installment_amount)} ${l.model === 'operator' ? '· (operador)' : ''}</div>
@@ -2188,7 +2429,7 @@ async function renderAdminSupport(body) {
   body.innerHTML = `
   <div class="card"><h2>Pedidos de devolução / estorno</h2>
     <p class="small">O cliente pede a devolução no chat; nada é estornado sozinho. Aprove para executar o estorno no Asaas ou recuse. Se o estorno falhar (sem chave do Asaas ou sem cobrança no Asaas para a parcela), o pedido fica como erro aqui — sem travar o resto.</p>
-    ${(refunds.refunds || []).length === 0 ? '<p class="small">Nenhum pedido de devolução.</p>' : (refunds.refunds || []).map((x) => `
+    ${(refunds.refunds || []).length === 0 ? '<div class="empty-state">Nenhum pedido de devolução. 🎉</div>' : (refunds.refunds || []).map((x) => `
     <div class="card">
       <div class="row" style="justify-content:space-between">
         <div><strong>Devolução #${x.id}</strong> — ${esc(x.clientName)} · parcela ${x.installment} do empréstimo #${x.loanId} · <strong>${BRL(x.amount)}</strong></div>
@@ -2202,7 +2443,7 @@ async function renderAdminSupport(body) {
   </div>
   <div class="card"><h2>Atendimento ao cliente — conversas</h2>
     <p class="small">O atendimento é automático: o cliente conversa com o bot e as conversas aparecem aqui só para leitura.</p>
-    ${chats.chats.length === 0 ? '<p class="small">Nenhuma conversa ainda.</p>' : chats.chats.map((c) => `
+    ${chats.chats.length === 0 ? '<div class="empty-state">Nenhuma conversa ainda. As mensagens dos clientes aparecem aqui ao vivo. 💬</div>' : chats.chats.map((c) => `
     <div class="card">
       <strong>${esc(c.clientName)}</strong> · CPF ${esc(fmtCPF(c.clientCpf))} · atualizado em ${new Date(c.updatedAt).toLocaleString('pt-BR')}
       <div style="max-height:220px;overflow:auto;margin-top:8px">${c.messages.map((m) => `<p class="small" style="margin:6px 0"><strong>${m.role === 'user' ? 'Cliente' : 'Atendimento'}:</strong> ${esc(m.text)}</p>`).join('')}</div>
@@ -2337,6 +2578,7 @@ async function openContractModal(loanId) {
   <p class="small">Código de verificação (hash SHA-256): <code style="word-break:break-all">${esc(ct.contractHash)}</code>${ct.emailSentAt ? '<br>Envio do e-mail com o link em ' + new Date(ct.emailSentAt).toLocaleString('pt-BR') + '.' : ''}</p>
   <pre style="white-space:pre-wrap;word-break:break-word;font-family:inherit;font-size:14px;line-height:1.6;background:#fbfdfb;border:1px solid var(--border);border-radius:10px;padding:14px">${esc(ct.contractText || '')}</pre>
   <div class="row" style="margin-top:12px">
+    <button class="btn ghost sm" data-contract-pdf="/api/admin/contract/${ct.loanId}/pdf">Baixar contrato em PDF</button>
     ${ct.status === 'pending' ? `<button class="btn sm" data-contract-resend="${ct.loanId}">Reenviar e-mail do contrato</button>` : ''}
     <button class="btn ghost" onclick="document.querySelector('#modal').classList.remove('open')">Fechar</button>
   </div>`, true);
@@ -2345,6 +2587,7 @@ async function openContractModal(loanId) {
 function bindContractButtons(container, reload) {
   if (!container) return;
   container.querySelectorAll('[data-contract-view]').forEach((b) => b.onclick = () => openContractModal(Number(b.dataset.contractView)));
+  container.querySelectorAll('[data-contract-pdf]').forEach((b) => b.onclick = () => downloadContractPdf(b.dataset.contractPdf));
   container.querySelectorAll('[data-contract-resend]').forEach((b) => b.onclick = async () => {
     try {
       const r = await api('/api/admin/contract/' + b.dataset.contractResend + '/resend-email', { method: 'POST', body: '{}' });
@@ -2392,8 +2635,8 @@ function clientsListHTML(clients) {
   const q = state.clientsQuery.trim().toLowerCase();
   const qDigits = onlyDigits(q);
   const shown = clients.filter((c) => !q || c.name.toLowerCase().includes(q) || (qDigits && onlyDigits(c.cpf).includes(qDigits)));
-  if (clients.length === 0) return '<p class="small">Nenhum cliente ainda.</p>';
-  if (shown.length === 0) return '<p class="small">Nenhum cliente encontrado com essa busca.</p>';
+  if (clients.length === 0) return '<div class="empty-state">Nenhum cliente ainda. Cadastre acima ou aguarde o primeiro pedido pelo site. 🎉</div>';
+  if (shown.length === 0) return '<div class="empty-state">🔎 Nenhum cliente encontrado com essa busca.</div>';
   return shown.map((c) => `
     <div class="card">
       <div class="row" style="justify-content:space-between">
@@ -2412,6 +2655,7 @@ function clientsListHTML(clients) {
         <button class="btn ghost sm" data-notapp="${c.id}">Marcar não aprovado</button>` : '<span class="small">Ainda sem cadastro de cliente (só conta/pedido) — defina o limite pela ficha.</span>'}
         <button class="btn ghost sm" data-ficha="${esc(c.cpf)}">Ver ficha</button>
         ${c.contract ? `<button class="btn ghost sm" data-contract-view="${c.contract.loanId}">Ver contrato</button>` : ''}
+        ${c.contract ? `<button class="btn ghost sm" data-contract-pdf="/api/admin/contract/${c.contract.loanId}/pdf">Baixar PDF</button>` : ''}
         ${c.contract && c.contract.status === 'pending' ? `<button class="btn ghost sm" data-contract-resend="${c.contract.loanId}">Reenviar e-mail do contrato</button>` : ''}
         <button class="btn ghost sm" data-del-cpf="${esc(c.cpf)}">Excluir</button>
       </div>
@@ -2568,6 +2812,8 @@ async function openCustomerOverview(cpf) {
   ${!d.asaasChecked && as.connected ? '<p class="small">Cobranças do Asaas não conferidas: este cliente ainda não tem cadastro sincronizado no Asaas.</p>' : ''}
   <h3>Consulta de crédito (Serasa)</h3>
   <div id="ov-credit">${creditCheckBlockHTML(ov.creditCheck, ov.cpf, { serasaDirectConfigured: ov.serasaDirectConfigured, asaasConnected: ov.asaas.connected })}</div>
+  <h3>🧭 Linha do tempo (pedido mais recente)</h3>
+  ${ov.applications.length === 0 ? '<p class="small">Nenhum pedido ainda.</p>' : applicationTimelineHTML(ov.applications[0], ov.contract, (() => { const l = (ov.loans || []).find((x) => x.id === ov.applications[0].loanId) || (ov.loans || [])[0]; if (l) l.paidInstallments = (l.installmentsDetail || []).filter((x) => x.status === 'paid').length; return l || null; })())}
   <h3>Pedidos</h3>
   ${ov.applications.length === 0 ? '<p class="small">Nenhum pedido.</p>' : ov.applications.map((a) => `<p class="small">Pedido #${a.id} · ${BRL(a.amount)} em ${a.installments}x${a.approvedAmount ? ' · aprovado ' + BRL(a.approvedAmount) + ' em ' + (a.approvedInstallments || a.installments) + 'x' : ''} · ${a.status === 'approved' ? 'Aprovado' : a.status === 'rejected' ? 'Recusado' : 'Aguardando análise'}${a.status === 'rejected' && a.rejectionReason ? ' · motivo: ' + esc(a.rejectionReason) : ''} · ${new Date(a.createdAt).toLocaleDateString('pt-BR')}</p>`).join('')}
   <h3>Empréstimos</h3>
@@ -2579,6 +2825,7 @@ async function openCustomerOverview(cpf) {
       : `<span class="badge pending">Contrato pendente</span> Empréstimo #${ov.contract.loanId} · aguardando a assinatura do cliente${ov.contract.emailSentAt ? ' · envio do e-mail com o link em ' + new Date(ov.contract.emailSentAt).toLocaleString('pt-BR') : ''}.`}</p>
     <div class="row">
       <button class="btn ghost sm" data-contract-view="${ov.contract.loanId}">Ver contrato</button>
+      <button class="btn ghost sm" data-contract-pdf="/api/admin/contract/${ov.contract.loanId}/pdf">Baixar contrato em PDF</button>
       ${ov.contract.status === 'pending' ? `<button class="btn ghost sm" data-contract-resend="${ov.contract.loanId}">Reenviar e-mail do contrato</button>` : ''}
     </div>`
     : '<p class="small">Nenhum contrato gerado ainda (o contrato é criado automaticamente quando um empréstimo é aprovado).</p>'}
@@ -2798,7 +3045,7 @@ async function renderAdminAccount(body) {
     <div id="email-settings-msg"></div>
     <hr>
     <h4>Contrato de teste por e-mail</h4>
-    <p class="small">Envia um contrato de exemplo completo (dados fictícios de teste, sem criar empréstimo e sem link de assinatura válido) para o e-mail informado, para conferir como o contrato chega ao cliente.</p>
+    <p class="small">Envia um contrato de exemplo completo (dados fictícios de teste, sem criar empréstimo e sem link de assinatura válido) para o e-mail informado, com o PDF anexado como no e-mail real, para conferir como o contrato chega ao cliente.</p>
     <label>E-mail para receber o contrato de teste</label>
     <input id="contract-test-email" type="email" value="diegoferreira200123@gmail.com">
     <div class="row" style="margin-top:10px"><button class="btn ghost" type="button" id="btn-contract-test">Enviar contrato de teste</button></div>

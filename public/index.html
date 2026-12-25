@@ -223,7 +223,8 @@ code.pix{background:#f1f5f2;border:1px solid var(--border);border-radius:8px;pad
 .payment-amount span{display:block;color:var(--muted);font-size:13px}.payment-amount strong{display:block;color:var(--green-d);font-size:32px;line-height:1.15}
 .pix-qr{text-align:center;margin:14px 0;color-scheme:only light}.pix-qr-frame{display:inline-block;background:#ffffff!important;padding:14px;border:1.5px solid #dfe7e1;border-radius:18px;box-shadow:0 10px 26px rgba(18,64,40,.12);forced-color-adjust:none}.pix-qr img{display:block;width:min(300px,78vw);height:auto;background:#ffffff!important;padding:0;border:0;border-radius:4px;filter:none!important;opacity:1!important;forced-color-adjust:none;color-scheme:only light}
 .pix-key-card{background:#fff8e1;border:1.5px solid #f2d98c;border-radius:16px;padding:15px;margin:14px 0}
-.pix-key-value{display:block;background:#fff;border:1px solid #ead9a3;border-radius:10px;padding:11px;margin:9px 0;word-break:break-all;font-weight:800;color:#5c4700}
+.pix-key-value{display:block;width:100%;box-sizing:border-box;background:#fff;border:1px solid #ead9a3;border-radius:10px;padding:12px;margin:9px 0;font:inherit;font-weight:800;color:#5c4700;text-align:center}
+.pix-key-card .payment-copy{font-weight:800}
 .payment-copy{width:100%;padding:15px;border-radius:13px;font-size:16px;margin-top:10px}
 @media(max-width:640px){.installments-summary{grid-template-columns:1fr}.pay-actions{grid-template-columns:1fr}.installment-row{grid-template-columns:auto 1fr}.installment-side{grid-column:2;text-align:left}.installment-pay{justify-content:flex-start}.loan-card{padding:16px}}
 </style>
@@ -1171,7 +1172,7 @@ function localTodayISO() {
 function pixKeyTypeLabel(type) {
   return { random: 'chave aleatória', email: 'e-mail', cpf: 'CPF', cnpj: 'CNPJ', phone: 'telefone' }[type] || 'chave Pix';
 }
-async function copyPaymentText(text, button) {
+async function copyPaymentText(text, button, successText) {
   const original = button ? button.textContent : '';
   try {
     if (navigator.clipboard && window.isSecureContext) await navigator.clipboard.writeText(text);
@@ -1186,7 +1187,7 @@ async function copyPaymentText(text, button) {
       area.remove();
     }
     if (button) {
-      button.textContent = 'Copiado! ✓';
+      button.textContent = successText || 'Copiado! ✓';
       setTimeout(() => { button.textContent = original; }, 2200);
     }
   } catch {
@@ -1197,11 +1198,14 @@ function pixKeyHTML(r) {
   const key = r.receivePixKey || (myData && myData.paymentPix && myData.paymentPix.key) || '';
   if (!key) return '';
   const type = r.receivePixKeyType || (myData && myData.paymentPix && myData.paymentPix.keyType) || '';
+  const list = r.installments || [r.installment];
+  const parcelas = list.length > 1 ? `parcelas ${list[0]} a ${list[list.length - 1]}` : `parcela ${list[0]}`;
+  const tipoChave = type === 'random' || !type ? 'chave Pix aleatória' : `chave Pix (${pixKeyTypeLabel(type)})`;
   return `<div class="pix-key-card">
-    <strong>🔑 Pagar direto pela ${pixKeyTypeLabel(type)}</strong>
-    <span class="pix-key-value">${esc(key)}</span>
-    <button class="btn ghost payment-copy" data-copy-payment="${esc(key)}">Copiar chave</button>
-    <p class="small">Se o QR Code ou o copia-e-cola não funcionar no seu banco, pague <strong>${BRL(r.amount)}</strong> para esta chave e guarde o comprovante. A baixa pode precisar da confirmação do administrador.</p>
+    <strong>🔑 Chave Pix para pagamento (copiar e colar)</strong>
+    <p class="small">Esta é a ${tipoChave} do Agora Empréstimos para pagamento das parcelas. Copie a chave, cole no app do seu banco em Pix → Pagar com chave, confira o recebedor e pague o valor exato de <strong>${BRL(r.amount)}</strong> (${parcelas}). Guarde o comprovante.</p>
+    <input class="pix-key-value" type="text" readonly value="${esc(key)}" aria-label="Chave Pix para pagamento" onclick="this.select()">
+    <button class="btn payment-copy" data-copy-payment="${esc(key)}" data-copy-success="Chave Pix copiada ✓">Copiar chave Pix</button>
   </div>`;
 }
 function pixQrHTML(r) {
@@ -1214,7 +1218,7 @@ function pixQrHTML(r) {
 }
 function bindPaymentCopyButtons(root) {
   $$('[data-copy-payment]', root || document).forEach((button) => {
-    button.onclick = () => copyPaymentText(button.dataset.copyPayment || '', button);
+    button.onclick = () => copyPaymentText(button.dataset.copyPayment || '', button, button.dataset.copySuccess || '');
   });
 }
 async function openChargeModal(loanId, inst, method) {

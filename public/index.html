@@ -136,6 +136,19 @@ code.pix{background:#f1f5f2;border:1px solid var(--border);border-radius:8px;pad
 .review-section{border:1.5px solid var(--border);border-radius:12px;padding:14px;margin:12px 0;background:#fbfdfb}
 .review-section h3{color:var(--green-d)}
 .push-card{border-left:4px solid var(--gold)}
+/* Sub-abas da seção Pedidos, por situação do pedido (roláveis no celular) */
+.subtabs{display:flex;gap:6px;overflow-x:auto;padding:4px 2px 8px;margin:6px 0 2px;-webkit-overflow-scrolling:touch;scrollbar-width:thin}
+.subtabs button{flex:0 0 auto;background:#fff;border:1.5px solid var(--border);border-radius:999px;padding:8px 13px;font-weight:700;color:var(--green-d);white-space:nowrap;cursor:pointer}
+.subtabs button.active{background:var(--green);color:#fff;border-color:var(--green)}
+.subtabs .count{display:inline-block;min-width:20px;text-align:center;background:#e7f6ec;color:var(--green-d);border-radius:999px;padding:1px 7px;font-size:12px;font-weight:800;margin-left:6px;vertical-align:1px}
+.subtabs button.active .count{background:#fff;color:var(--green-d)}
+.badge.waiting{background:#e3f0ff;color:#14509e}
+.badge.cancelled{background:#f0f0f0;color:#555}
+.app-card{border-left:4px solid var(--border)}
+.app-card.st-pending{border-left-color:var(--gold)}
+.app-card.st-awaiting_acceptance{border-left-color:#2f6fd0}
+.app-card.st-approved{border-left-color:var(--green)}
+.app-card.st-rejected{border-left-color:var(--red)}
 </style>
 </head>
 <body>
@@ -165,7 +178,7 @@ code.pix{background:#f1f5f2;border:1px solid var(--border);border-radius:8px;pad
 <script>
 'use strict';
 // ------------------------------------------------------------------ estado
-const state = { token: localStorage.getItem('ae_token') || '', role: '', name: '', hasAdmin: null, adminTab: 'hoje', clientTab: 'solicitar', cashPeriod: 'all', apps: [], lastAppsAt: null, seenAppIds: new Set(), summary: null, loans: [], clients: [], asaas: null, asaasCustomerCpf: '', chatMessages: [], supportTopics: [], flashMsg: '', appsQuery: '', appsStatus: 'todos', clientsQuery: '', adminBadges: null };
+const state = { token: localStorage.getItem('ae_token') || '', role: '', name: '', hasAdmin: null, adminTab: 'hoje', clientTab: 'solicitar', cashPeriod: 'all', apps: [], lastAppsAt: null, seenAppIds: new Set(), summary: null, loans: [], clients: [], asaas: null, asaasCustomerCpf: '', chatMessages: [], supportTopics: [], flashMsg: '', appsQuery: '', appsTab: 'pendentes', appsCounts: null, clientsQuery: '', adminBadges: null };
 const $ = (s, el) => (el || document).querySelector(s);
 const $$ = (s, el) => Array.from((el || document).querySelectorAll(s));
 const BRL = (n) => Number(n || 0).toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' });
@@ -1276,6 +1289,14 @@ function updateAdminBadges(b) {
     ba.textContent = b.pendingRefunds ? `⚠ ${b.pendingRefunds} devolução(ões)` : '';
     ba.style.display = b.pendingRefunds ? '' : 'none';
   }
+  // Contadores das sub-abas de Pedidos (mesmo polling leve de selos).
+  if (b.counts) {
+    state.appsCounts = b.counts;
+    document.querySelectorAll('[data-apps-count]').forEach((el) => {
+      const v = b.counts[el.dataset.appsCount];
+      if (v !== undefined) el.textContent = v;
+    });
+  }
 }
 function showAdminNews(text) {
   const box = document.getElementById('admin-news');
@@ -1341,7 +1362,7 @@ function renderAdminHoje(body) {
     <p><strong>${esc(l.client_name)}</strong> — ${BRL(l.amount)} em ${l.installments}x de ${BRL(l.installment_amount)} · restante ${BRL(l.remaining)} ${l.overdue > 0 ? `· <span class="badge failed">atraso ${BRL(l.overdue)}</span>` : ''}</p>`).join('')}
   </div>`;
   const g = $('#go-pedidos');
-  if (g) g.onclick = () => { state.adminTab = 'pedidos'; renderAdmin($('#app')); };
+  if (g) g.onclick = () => { state.adminTab = 'pedidos'; state.appsTab = 'pendentes'; renderAdmin($('#app')); };
   const gr = $('#go-refunds');
   if (gr) gr.onclick = () => { state.adminTab = 'atendimento'; renderAdmin($('#app')); };
   // Atalho das notificações diretas: só aparece enquanto não estiverem
@@ -1374,65 +1395,149 @@ async function loadApps() {
     pending: r.applications.filter((a) => a.status === 'pending').length,
     unseenPending: r.unseenPending || 0,
     pendingRefunds: r.pendingRefunds || 0,
+    counts: r.counts || null,
   });
   return r.applications;
 }
 
+// Sub-abas da seção Pedidos, por situação do pedido. O mapeamento usa os
+// status reais do banco: pending = aguardando análise do administrador;
+// awaiting_acceptance = contraproposta aguardando aceite do cliente;
+// approved = empréstimo criado e enviado para pagamento; rejected =
+// recusado pelo administrador ou cancelado pelo cliente ao recusar a
+// contraproposta (acceptance_choice = 'declined').
+const APPS_SUBTABS = [
+  ['pendentes', 'Pendentes', 'pending', 'pending'],
+  ['aguardando-aceite', 'Aguardando aceite do cliente', 'awaitingAcceptance', 'awaiting_acceptance'],
+  ['enviados', 'Enviados para pagamento', 'approved', 'approved'],
+  ['recusados', 'Recusados e cancelados', 'rejected', 'rejected'],
+  ['todos', 'Todos', 'total', null],
+];
+function appStatusBadge(a) {
+  if (a.status === 'approved') return '<span class="badge synced">Aprovado — enviado para pagamento</span>';
+  if (a.status === 'awaiting_acceptance') return '<span class="badge waiting">Aguardando aceite do cliente</span>';
+  if (a.status === 'rejected') {
+    return a.acceptance_choice === 'declined'
+      ? '<span class="badge cancelled">Cancelado</span>'
+      : '<span class="badge failed">Recusado</span>';
+  }
+  return '<span class="badge pending">Pendente de análise</span>';
+}
+function waitingTimeText(createdAt) {
+  const ms = Date.now() - new Date(createdAt).getTime();
+  if (!Number.isFinite(ms) || ms < 0) return '';
+  const min = Math.floor(ms / 60000);
+  if (min < 1) return 'agora mesmo';
+  if (min < 60) return `há ${min} min`;
+  const h = Math.floor(min / 60);
+  if (h < 24) return `há ${h}h${min % 60 ? ' ' + (min % 60) + 'min' : ''}`;
+  const d = Math.floor(h / 24);
+  return `há ${d} dia${d > 1 ? 's' : ''}`;
+}
+function transferStatusText(a) {
+  const t = a.transfer;
+  if (!t) return 'Envio Pix: sem registro de envio neste pedido.';
+  if (t.status === 'done') return `Envio Pix concluído${t.provider === 'asaas' ? ' pelo Asaas' : ''} (${new Date(t.createdAt).toLocaleString('pt-BR')}).`;
+  if (t.status === 'failed') return `Envio Pix falhou${t.errorMessage ? ': ' + esc(t.errorMessage) : '.'}`;
+  if (t.provider === 'asaas') return `Envio Pix em andamento no Asaas${t.providerStatus ? ' (status ' + esc(t.providerStatus) + ')' : ''} — confira em Empréstimos/Asaas.`;
+  return 'Envio Pix ainda não feito pelo Asaas — abra o empréstimo para enviar ou faça a transferência por fora.';
+}
+
 async function renderAdminPedidos(body) {
+  if (!APPS_SUBTABS.some(([k]) => k === state.appsTab)) state.appsTab = 'pendentes';
   body.innerHTML = `
   <div class="card">
     <div class="row" style="justify-content:space-between">
       <h2>Pedidos <span class="badge live">Ao vivo</span></h2>
       <div class="row"><span class="small" id="apps-updated"></span><button class="btn ghost sm" id="btn-refresh-apps">Atualizar agora</button></div>
     </div>
+    <div class="subtabs" id="apps-subtabs" role="tablist" aria-label="Pedidos por situação">
+      ${APPS_SUBTABS.map(([k, label, countKey]) => `<button data-apps-tab="${k}" class="${state.appsTab === k ? 'active' : ''}">${label}<span class="count" data-apps-count="${countKey}">${state.appsCounts && state.appsCounts[countKey] !== undefined ? state.appsCounts[countKey] : '–'}</span></button>`).join('')}
+    </div>
     <div class="search-row">
       <input id="apps-search" type="search" placeholder="Buscar por nome, CPF ou nº do pedido…" value="${esc(state.appsQuery)}">
-      <select id="apps-status">
-        <option value="todos" ${state.appsStatus === 'todos' ? 'selected' : ''}>Todos os status</option>
-        <option value="pending" ${state.appsStatus === 'pending' ? 'selected' : ''}>Aguardando análise</option>
-        <option value="awaiting_acceptance" ${state.appsStatus === 'awaiting_acceptance' ? 'selected' : ''}>Aguardando aceite</option>
-        <option value="approved" ${state.appsStatus === 'approved' ? 'selected' : ''}>Aprovados</option>
-        <option value="rejected" ${state.appsStatus === 'rejected' ? 'selected' : ''}>Recusados</option>
-      </select>
     </div>
     <div id="apps-alerts"></div>
     <div id="apps-list"><p class="small">Carregando pedidos…</p></div>
   </div>`;
   const draw = () => {
-    const pending = state.apps.filter((a) => a.status === 'pending');
     const meta = state.appsMeta || {};
+    // Contadores a partir da lista carregada (o polling de selos também
+    // atualiza os mesmos números entre uma carga e outra).
+    const counts = {
+      pending: state.apps.filter((a) => a.status === 'pending').length,
+      awaitingAcceptance: state.apps.filter((a) => a.status === 'awaiting_acceptance').length,
+      approved: state.apps.filter((a) => a.status === 'approved').length,
+      rejected: state.apps.filter((a) => a.status === 'rejected').length,
+      total: state.apps.length,
+    };
+    state.appsCounts = counts;
+    document.querySelectorAll('[data-apps-count]').forEach((el) => {
+      const v = counts[el.dataset.appsCount];
+      if (v !== undefined) el.textContent = v;
+    });
+    document.querySelectorAll('[data-apps-tab]').forEach((b) => {
+      b.classList.toggle('active', b.dataset.appsTab === state.appsTab);
+    });
     $('#apps-updated').textContent = state.lastAppsAt ? `Última atualização: ${state.lastAppsAt.toLocaleTimeString('pt-BR')}` : '';
     $('#apps-alerts').innerHTML = meta.unseenPending ? `<p><strong>⚠ ${meta.unseenPending} pedido(s) novo(s) não visto(s)${meta.unseenChatOrders ? ` — ${meta.unseenChatOrders} feito(s) pelo chat` : ''}.</strong> Abra o pedido para marcar como visto.</p>` : '';
+    const active = APPS_SUBTABS.find(([k]) => k === state.appsTab) || APPS_SUBTABS[0];
     const q = state.appsQuery.trim().toLowerCase();
     const qDigits = onlyDigits(q);
     const shown = state.apps.filter((a) => {
-      if (state.appsStatus !== 'todos' && a.status !== state.appsStatus) return false;
+      if (active[3] && a.status !== active[3]) return false;
       if (!q) return true;
       return a.full_name.toLowerCase().includes(q)
         || (qDigits && onlyDigits(a.cpf).includes(qDigits))
         || String(a.id) === qDigits;
     });
-    $('#apps-list').innerHTML = state.apps.length === 0 ? '<p class="small">Nenhum pedido ainda.</p>'
-      : shown.length === 0 ? '<p class="small">Nenhum pedido encontrado com essa busca/filtro.</p>' : shown.map((a) => {
+    const emptyText = {
+      pendentes: 'Nenhum pedido pendente de análise. 🎉',
+      'aguardando-aceite': 'Nenhum pedido aguardando aceite do cliente.',
+      enviados: 'Nenhum pedido aprovado/enviado para pagamento ainda.',
+      recusados: 'Nenhum pedido recusado ou cancelado.',
+      todos: 'Nenhum pedido ainda.',
+    }[state.appsTab] || 'Nenhum pedido aqui.';
+    $('#apps-list').innerHTML = shown.length === 0
+      ? `<p class="small">${q ? 'Nenhum pedido encontrado com essa busca nesta aba.' : emptyText}</p>`
+      : shown.map((a) => {
       const isNew = a.status === 'pending' && (Date.now() - new Date(a.createdAt).getTime()) < 60000;
-      return `<div class="card">
+      const approvedLine = a.approvedAmount
+        ? `<p><strong>Aprovado: ${BRL(a.approvedAmount)}</strong> em ${a.approvedInstallments || a.installments}x de ${BRL(a.approvedInstallmentAmount)} · total ${BRL(a.approvedTotalToPay)}</p>` : '';
+      const nextStep = a.status === 'pending'
+        ? '<p class="small"><strong>Próximo passo:</strong> analisar o pedido (conferir dados/documentos, decidir valor e parcelas).</p>'
+        : a.status === 'awaiting_acceptance'
+          ? '<p class="small"><strong>Próximo passo:</strong> aguardar o cliente aceitar ou recusar o valor aprovado no site. O empréstimo só é criado e o valor só é enviado depois do aceite.</p>'
+          : a.status === 'approved'
+            ? `<p class="small"><strong>Próximo passo:</strong> acompanhar as parcelas do empréstimo${a.loan_id ? ' #' + a.loan_id : ''} em Empréstimos.</p>`
+            : '';
+      return `<div class="card app-card st-${esc(a.status)}">
       <div class="row" style="justify-content:space-between">
         <div><strong>Pedido #${a.id}</strong> — ${esc(a.full_name)} ${isNew ? '<span class="badge new">NOVO</span>' : ''} ${a.source === 'chat' ? '<span class="badge new">Pelo chat</span>' : ''} ${a.status === 'pending' && !a.seenByAdmin ? '<span class="badge">Não visto</span>' : ''}</div>
-        <span class="badge ${a.status === 'approved' ? 'synced' : a.status === 'rejected' ? 'failed' : 'pending'}">${a.status === 'approved' ? 'Aprovado' : a.status === 'rejected' ? 'Recusado' : a.status === 'awaiting_acceptance' ? 'Aguardando aceite' : 'Aguardando análise'}</span>
+        ${appStatusBadge(a)}
       </div>
-      <p><strong>${BRL(a.amount)}</strong> em ${a.installments}x de ${BRL(a.installmentAmount)} · total ${BRL(a.totalToPay)}</p>
+      <p>Pedido: <strong>${BRL(a.amount)}</strong> em ${a.installments}x de ${BRL(a.installmentAmount)} · total ${BRL(a.totalToPay)}</p>
+      ${a.status !== 'pending' ? approvedLine : ''}
+      ${a.status === 'approved' ? `<p class="small">${transferStatusText(a)}</p>` : ''}
+      ${a.status === 'rejected' && a.acceptance_choice === 'declined' ? '<p class="small"><strong>Cancelado pelo cliente</strong> — contraproposta recusada, nenhum empréstimo criado e nenhum valor enviado.</p>' : ''}
+      ${a.status === 'rejected' && a.acceptance_choice !== 'declined' ? '<p class="small">Recusado na análise de crédito.</p>' : ''}
+      ${nextStep}
+      <p class="small">Pedido em ${new Date(a.createdAt).toLocaleString('pt-BR')}${a.status === 'pending' ? ` · aguardando ${waitingTimeText(a.createdAt)}` : ''}</p>
       <p class="small">CPF ${esc(fmtCPF(a.cpf))} · Tel ${esc(a.phone)} · ${esc(a.email)}</p>
       <p class="small">${esc(a.address_street)}, ${esc(a.address_number)} — ${esc(a.address_neighborhood)}, ${esc(a.address_city)}/${esc(a.address_state)} · CEP ${esc(a.address_cep)}</p>
       <p class="small">Comprovante: ${a.hasProof ? esc(a.proof_mimetype || '') + ' · ' + esc(a.proof_filename || '') : 'não enviado'} · Documento de identificação: ${a.hasIdDocument ? 'enviado' : 'não enviado'} · Selfie com o documento: ${a.hasSelfie ? 'enviada' : 'não enviada'} · Depósito via Pix: ${esc(a.pix_key || 'não informado')}</p>
-      ${a.status === 'rejected' && a.acceptance_choice === 'declined' ? '<p class="small"><strong>Recusado pelo cliente</strong> — contraproposta recusada, nenhum empréstimo criado.</p>' : ''}
-      <div class="row"><button class="btn sm" data-detail="${a.id}">Ver detalhes</button></div>
+      <div class="row">
+        <button class="btn sm" data-detail="${a.id}">${a.status === 'pending' ? 'Analisar pedido' : 'Ver detalhes'}</button>
+        ${a.status === 'approved' && a.loan_id ? `<button class="btn ghost sm" data-loan-link="${a.loan_id}">Ver empréstimo #${a.loan_id}</button>` : ''}
+      </div>
     </div>`;
     }).join('');
     $$('[data-detail]', body).forEach((b) => b.onclick = () => openApplicationDetail(Number(b.dataset.detail)));
+    $$('[data-loan-link]', body).forEach((b) => b.onclick = () => openLoanDetail(Number(b.dataset.loanLink)));
   };
+  $$('[data-apps-tab]', body).forEach((b) => b.onclick = () => { state.appsTab = b.dataset.appsTab; draw(); });
   $('#btn-refresh-apps').onclick = (e) => withBusy(e.currentTarget, async () => { await loadApps(); draw(); });
   $('#apps-search').addEventListener('input', (e) => { state.appsQuery = e.target.value; draw(); });
-  $('#apps-status').addEventListener('change', (e) => { state.appsStatus = e.target.value; draw(); });
   await loadApps(); draw();
 }
 

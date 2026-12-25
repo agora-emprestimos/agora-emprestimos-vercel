@@ -1375,6 +1375,11 @@ async function buildContractText(app, loan) {
     '6.1. As partes aceitam a assinatura eletrônica deste contrato, feita pelo link enviado ao e-mail do DEVEDOR, com o registro do nome, do CPF, da data e hora, do endereço IP e do navegador utilizados, bem como do código de verificação (hash SHA-256) do texto deste documento, nos termos do art. 10, § 2º, da Medida Provisória nº 2.200-2/2001.',
     '6.2. Ao assinar digitalmente, o DEVEDOR declara que leu e concorda com todas as cláusulas deste contrato.',
     '',
+    '7. COMUNICAÇÕES POR E-MAIL',
+    `7.1. Este contrato é enviado ao e-mail cadastrado do DEVEDOR (${app.email}), e a assinatura digital é feita pelo link enviado nesse e-mail.`,
+    `7.2. Todas as etapas do empréstimo são comunicadas ao DEVEDOR pelo e-mail cadastrado (${app.email}): o recebimento do pedido, a aprovação, a contraproposta ou a recusa do pedido, o envio deste contrato para assinatura, a confirmação da assinatura, a confirmação de cada pagamento de parcela e a quitação total do empréstimo.`,
+    '7.3. É responsabilidade do DEVEDOR manter o e-mail cadastrado atualizado e conferir a caixa de entrada (inclusive a pasta de spam/lixo eletrônico). O e-mail da conta pode ser trocado pelo próprio DEVEDOR na área "Meus dados" do site.',
+    '',
     `Surubim/PE, ${fmtDateBR(loan.start_date)}.`,
     '',
     'Agora Empréstimos (CREDOR)',
@@ -1908,6 +1913,11 @@ route('POST', '/api/client/applications/:id/respond-acceptance', async (req, res
       .run('client_declined_counteroffer', null, null, Number(proposed),
         `Cliente ${app.full_name} recusou a contraproposta de R$ ${Number(proposed).toFixed(2)} (pedido R$ ${app.amount.toFixed(2)}). Pedido #${app.id} cancelado: nenhum empréstimo criado e nenhum valor enviado.`, nowISO());
     await Promise.all([
+      notificationEmail(app.email, 'Pedido cancelado — Agora Empréstimos', [
+        `Olá, ${app.full_name}!`,
+        `Conforme sua escolha, o pedido de empréstimo #${app.id} foi cancelado: a contraproposta de ${fmtBRL(proposed)} não foi aceita, nenhum empréstimo foi criado e nenhum valor foi enviado.`,
+        'Você pode fazer um novo pedido pelo site quando quiser, sempre sob análise de crédito.',
+      ]),
       notifyAdminByEmail(`Contraproposta recusada — ${app.full_name}`, [
         'Olá!',
         `${app.full_name} recusou a contraproposta de ${fmtBRL(proposed)} do pedido #${app.id} (valor pedido: ${fmtBRL(app.amount)}). O pedido foi cancelado: nenhum empréstimo foi criado e nenhum valor foi enviado.`,
@@ -2549,6 +2559,11 @@ route('POST', '/api/support/order', async (req, res) => {
       'Olá!',
       `${c.name} fez um pedido de empréstimo pelo chat de atendimento: ${fmtBRL(amount)} em ${installments}x de ${fmtBRL(installmentAmount)} (total ${fmtBRL(round2(installmentAmount * installments))}).`,
       'Entre no painel do administrador para analisar o pedido.',
+    ]),
+    notificationEmail(c.email, 'Recebemos seu pedido — Agora Empréstimos', [
+      `Olá, ${c.name}!`,
+      `Recebemos seu pedido de empréstimo de ${fmtBRL(amount)} em ${installments} parcela(s), feito pelo chat de atendimento, sob análise de crédito.`,
+      'Seu pedido está sob análise de crédito. Assim que houver uma decisão, você será avisado por este e-mail e poderá acompanhar pelo site.',
     ]),
     notifyAdminPush('Novo pedido pelo chat', `${c.name} pediu ${fmtBRL(amount)} em ${installments}x pelo chat. Toque para analisar.`),
     notifyClientPush(c.id, 'Recebemos seu pedido', `Seu pedido de ${fmtBRL(amount)} em ${installments}x está sob análise de crédito.`),
@@ -3671,11 +3686,11 @@ route('POST', '/api/record-payment', async (req, res) => {
   // precisa de e-mail para si mesmo neste caminho).
   const clientEmail = await clientEmailForLoan(loan);
   await Promise.all([
-    clientEmail ? notificationEmail(clientEmail, 'Pagamento confirmado — Agora Empréstimos', [
+    clientEmail ? notificationEmail(clientEmail, after.remaining <= 0 ? 'Empréstimo quitado — Agora Empréstimos' : 'Pagamento confirmado — Agora Empréstimos', [
       `Olá, ${loan.client_name}!`,
       `Confirmamos o pagamento de ${fmtBRL(amount)} referente à parcela ${installment} de ${loan.installments} do seu empréstimo.`,
       after.remaining <= 0
-        ? 'Seu empréstimo está totalmente quitado. Obrigado!'
+        ? 'Seu empréstimo está totalmente quitado. Obrigado! Você já pode solicitar um novo empréstimo pelo site, sempre sob análise de crédito.'
         : `Saldo restante do empréstimo: ${fmtBRL(after.remaining)}. Acompanhe as próximas parcelas pelo site.`,
     ]) : Promise.resolve(),
     notifyClientPushFor(loan, 'Pagamento confirmado', after.remaining <= 0
@@ -3941,6 +3956,46 @@ route('POST', '/api/admin/email-settings/test', async (req, res) => {
     'Este é um e-mail de teste das notificações automáticas do Agora Empréstimos. Se você recebeu esta mensagem, os avisos por e-mail estão funcionando.',
   ]);
   if (!r.ok) return sendError(res, 400, 'Não foi possível enviar o e-mail de teste. Confira a chave do Brevo e se o e-mail remetente está verificado no Brevo.');
+  sendJSON(res, 200, { ok: true, sentTo: to });
+});
+// Contrato de TESTE por e-mail: envia um contrato de exemplo completo
+// (dados fictícios marcados como TESTE) para o endereço informado pelo
+// administrador, para conferir como o cliente recebe o contrato. Não
+// cria pedido, empréstimo nem contrato no banco e não tem link de
+// assinatura válido.
+route('POST', '/api/admin/email-settings/contract-test', async (req, res) => {
+  const a = await adminFromSession(req, res); if (!a) return;
+  const b = await readBody(req);
+  const to = String(b.email || '').trim().toLowerCase();
+  if (!validEmail(to)) return sendError(res, 400, 'Informe um e-mail válido para receber o contrato de teste.');
+  const s = await getAppSettings();
+  if (!s || !s.brevo_api_key) return sendError(res, 400, 'Nenhuma chave do Brevo salva. Salve a configuração das notificações por e-mail antes de enviar o contrato de teste.');
+  const exampleApp = {
+    id: 'TESTE',
+    full_name: 'Cliente de Teste (dados fictícios)',
+    cpf: '00000000000',
+    email: to,
+    phone: '(81) 90000-0000',
+    address_street: 'Rua de Teste', address_number: '123', address_complement: '',
+    address_neighborhood: 'Centro', address_city: 'Surubim', address_state: 'PE',
+    address_cep: '55750-000', pix_key: 'chave-pix-de-teste',
+  };
+  const exampleLoan = {
+    id: 'TESTE', amount: 100, installments: 5,
+    installment_amount: clientInstallment(100, 5),
+    total_to_pay: round2(clientInstallment(100, 5) * 5),
+    start_date: todayStr(),
+  };
+  const contractText = await buildContractText(exampleApp, exampleLoan);
+  const r = await notificationEmail(to, '[TESTE] Contrato de empréstimo de exemplo — Agora Empréstimos', [
+    'Olá!',
+    'Este é um CONTRATO DE TESTE do Agora Empréstimos, enviado pelo administrador para conferir como o contrato chega ao cliente por e-mail. Os dados abaixo são fictícios (exemplo de R$ 100,00 em 5 parcelas) e nenhum empréstimo foi criado.',
+    'Em um empréstimo real, o cliente recebe neste e-mail o link para assinar o contrato digitalmente. Neste teste não há link de assinatura válido — é só um exemplo, sem valor contratual.',
+    '----- INÍCIO DO CONTRATO DE TESTE -----',
+    contractText,
+    '----- FIM DO CONTRATO DE TESTE -----',
+  ]);
+  if (!r.ok) return sendError(res, 400, 'Não foi possível enviar o contrato de teste. Confira a chave do Brevo e se o e-mail remetente está verificado no Brevo.');
   sendJSON(res, 200, { ok: true, sentTo: to });
 });
 
@@ -4411,11 +4466,11 @@ route('POST', '/api/sync-asaas-payments', async (req, res) => {
           if (loan) {
             const clientEmail = await clientEmailForLoan(loan);
             if (clientEmail) {
-              emailNotifications.push(notificationEmail(clientEmail, 'Pagamento confirmado — Agora Empréstimos', [
+              emailNotifications.push(notificationEmail(clientEmail, after.remaining <= 0 ? 'Empréstimo quitado — Agora Empréstimos' : 'Pagamento confirmado — Agora Empréstimos', [
                 `Olá, ${loan.client_name}!`,
                 `Confirmamos o pagamento via ${payMethod} de ${fmtBRL(ch.amount)} referente à parcela ${ch.installment} de ${loan.installments} do seu empréstimo.`,
                 after.remaining <= 0
-                  ? 'Seu empréstimo está totalmente quitado. Obrigado!'
+                  ? 'Seu empréstimo está totalmente quitado. Obrigado! Você já pode solicitar um novo empréstimo pelo site, sempre sob análise de crédito.'
                   : `Saldo restante do empréstimo: ${fmtBRL(after.remaining)}. Acompanhe as próximas parcelas pelo site.`,
               ]));
             }

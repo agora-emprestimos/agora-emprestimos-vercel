@@ -17,7 +17,10 @@
 <noscript><style>body::before{content:"O Agora Empréstimos precisa de JavaScript ativado para funcionar. Ative o JavaScript no navegador e recarregue a página.";display:block;background:#fdecea;color:#c0392b;padding:14px 16px;font:600 15px system-ui,sans-serif;text-align:center}</style></noscript>
 <link rel="manifest" href="/manifest.webmanifest">
 <link rel="icon" href="/icon.svg" type="image/svg+xml">
-<link rel="apple-touch-icon" href="/icon.svg">
+<link rel="apple-touch-icon" href="/icon-192.png">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Agora Empréstimos">
 <style>
 :root{--green:#0b7a3e;--green-d:#075c2e;--gold:#f2b705;--bg:#f4f7f5;--card:#fff;--text:#14201a;--muted:#5b6b62;--border:#dfe7e1;--red:#c0392b;--blue:#2563eb}
 *{box-sizing:border-box}
@@ -119,6 +122,20 @@ code.pix{background:#f1f5f2;border:1px solid var(--border);border-radius:8px;pad
 .doc-saved{background:#e7f6ec;border:1px solid #bfe6cc;color:var(--green-d);border-radius:8px;padding:10px;margin:10px 0;font-size:14px}
 .doc-chosen{background:#fff8e1;border:1px solid #f2d98c;color:#6b5200;border-radius:8px;padding:10px;margin:10px 0 0;font-size:14px;word-break:break-all}
 .review-box{background:#f2faf5;border:1px solid #cfe3d6;border-radius:12px;padding:14px;margin:12px 0;line-height:1.7}
+/* ---------- painel do administrador fluido e por etapas ---------- */
+.tabs.admin-tabs{position:sticky;top:0;z-index:20;background:var(--bg);padding:10px 0 8px;margin:8px 0 4px}
+.tabs button .step-num{display:inline-flex;align-items:center;justify-content:center;width:20px;height:20px;border-radius:50%;background:#e7f6ec;color:var(--green-d);font-size:12px;font-weight:800;margin-right:6px;vertical-align:-4px}
+.tabs button.active .step-num{background:#fff;color:var(--green-d)}
+.admin-hint{margin:2px 0 10px}
+.news-banner{border:2px solid var(--gold);background:#fff8e1;border-radius:12px;padding:12px 14px;margin:12px 0;display:flex;gap:10px;flex-wrap:wrap;align-items:center;justify-content:space-between}
+.search-row{display:flex;gap:10px;flex-wrap:wrap;margin:10px 0}
+.search-row input{flex:2;min-width:180px}
+.search-row select{flex:1;min-width:150px;width:auto}
+.btn[disabled]{opacity:.55;cursor:wait}
+.review-steps .step-pill{cursor:pointer}
+.review-section{border:1.5px solid var(--border);border-radius:12px;padding:14px;margin:12px 0;background:#fbfdfb}
+.review-section h3{color:var(--green-d)}
+.push-card{border-left:4px solid var(--gold)}
 </style>
 </head>
 <body>
@@ -148,7 +165,7 @@ code.pix{background:#f1f5f2;border:1px solid var(--border);border-radius:8px;pad
 <script>
 'use strict';
 // ------------------------------------------------------------------ estado
-const state = { token: localStorage.getItem('ae_token') || '', role: '', name: '', hasAdmin: null, adminTab: 'hoje', clientTab: 'solicitar', cashPeriod: 'all', apps: [], lastAppsAt: null, seenAppIds: new Set(), summary: null, loans: [], clients: [], asaas: null, asaasCustomerCpf: '', chatMessages: [], supportTopics: [], flashMsg: '' };
+const state = { token: localStorage.getItem('ae_token') || '', role: '', name: '', hasAdmin: null, adminTab: 'hoje', clientTab: 'solicitar', cashPeriod: 'all', apps: [], lastAppsAt: null, seenAppIds: new Set(), summary: null, loans: [], clients: [], asaas: null, asaasCustomerCpf: '', chatMessages: [], supportTopics: [], flashMsg: '', appsQuery: '', appsStatus: 'todos', clientsQuery: '', adminBadges: null };
 const $ = (s, el) => (el || document).querySelector(s);
 const $$ = (s, el) => Array.from((el || document).querySelectorAll(s));
 const BRL = (n) => Number(n || 0).toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' });
@@ -269,11 +286,137 @@ $('#btn-logout').addEventListener('click', async () => {
   try { await api('/api/logout', { method: 'POST', body: '{}' }); } catch {}
   saveToken(''); state.role = ''; render();
 });
+// Feedback imediato: desabilita o botão e mostra "Aguarde…" enquanto a
+// ação roda, para o toque duplo não repetir a operação.
+async function withBusy(btn, fn) {
+  if (!btn || btn.disabled) return;
+  const original = btn.textContent;
+  btn.disabled = true; btn.textContent = 'Aguarde…';
+  try { return await fn(); }
+  finally { btn.disabled = false; btn.textContent = original; }
+}
+// ------------------------------------------------ notificações diretas (Web Push)
+// Avisos no celular/computador mesmo com o site fechado. O aparelho assina
+// uma vez ("Ativar notificações neste aparelho") e o servidor manda o
+// aviso nos eventos (novo pedido, aprovação, pagamento etc.).
+function pushSupported() {
+  return 'serviceWorker' in navigator && 'PushManager' in window && 'Notification' in window;
+}
+function urlBase64ToUint8Array(base64String) {
+  const padding = '='.repeat((4 - (base64String.length % 4)) % 4);
+  const base64 = (base64String + padding).replace(/-/g, '+').replace(/_/g, '/');
+  const raw = atob(base64);
+  const out = new Uint8Array(raw.length);
+  for (let i = 0; i < raw.length; i++) out[i] = raw.charCodeAt(i);
+  return out;
+}
+async function registerServiceWorker() {
+  if (!('serviceWorker' in navigator)) return null;
+  try { return await navigator.serviceWorker.register('/sw.js'); } catch { return null; }
+}
+async function currentPushSubscription() {
+  if (!pushSupported()) return null;
+  const reg = await registerServiceWorker();
+  if (!reg) return null;
+  try { return await reg.pushManager.getSubscription(); } catch { return null; }
+}
+async function enablePushNotifications() {
+  if (!pushSupported()) {
+    throw new Error('Este navegador não suporta notificações diretas. No iPhone, adicione o site à tela inicial (Compartilhar → Adicionar à Tela de Início) e abra pelo ícone; no Android e no computador, use o Chrome ou o Edge atualizado.');
+  }
+  const permission = await Notification.requestPermission();
+  if (permission !== 'granted') {
+    throw new Error('A permissão de notificações foi negada. Para ativar, libere as notificações deste site nas configurações do navegador/aplicativo e tente de novo.');
+  }
+  const reg = await registerServiceWorker();
+  if (!reg) throw new Error('Não foi possível preparar as notificações neste aparelho. Recarregue a página e tente de novo.');
+  const keyRes = await api('/api/push/public-key');
+  let sub = await reg.pushManager.getSubscription();
+  if (!sub) {
+    sub = await reg.pushManager.subscribe({
+      userVisibleOnly: true,
+      applicationServerKey: urlBase64ToUint8Array(keyRes.publicKey),
+    });
+  }
+  await api('/api/push/subscribe', { method: 'POST', body: JSON.stringify({ subscription: sub.toJSON() }) });
+  return sub;
+}
+async function disablePushNotifications() {
+  const sub = await currentPushSubscription();
+  if (sub) {
+    try { await api('/api/push/unsubscribe', { method: 'POST', body: JSON.stringify({ endpoint: sub.endpoint }) }); } catch {}
+    try { await sub.unsubscribe(); } catch {}
+  }
+}
+// Cartão "Notificações neste aparelho" (administrador e cliente).
+function pushCardHTML(role) {
+  const who = role === 'admin'
+    ? 'Você recebe aviso na hora de novo pedido (formulário e chat), pedido de devolução, pagamento confirmado e aceite ou recusa de contraproposta — mesmo com o site fechado.'
+    : 'Você recebe aviso na hora quando seu pedido for recebido, aprovado, aprovado com valor diferente, recusado ou quando um pagamento for confirmado — mesmo com o site fechado.';
+  return `<div class="card push-card"><h3>Notificações neste aparelho</h3>
+    <p class="small">${who} Ative em cada celular/computador que você usa. No iPhone, primeiro adicione o site à tela inicial e abra pelo ícone.</p>
+    <div id="push-status"><p class="small">Verificando este aparelho…</p></div>
+    <div class="row" style="margin-top:10px">
+      <button class="btn" id="btn-push-enable">Ativar notificações neste aparelho</button>
+      <button class="btn ghost" id="btn-push-test" style="display:none">Enviar notificação de teste</button>
+      <button class="btn ghost" id="btn-push-disable" style="display:none">Desativar neste aparelho</button>
+    </div>
+    <div id="push-msg"></div>
+  </div>`;
+}
+async function bindPushCard() {
+  const statusEl = $('#push-status');
+  if (!statusEl) return;
+  const btnEnable = $('#btn-push-enable');
+  const btnTest = $('#btn-push-test');
+  const btnDisable = $('#btn-push-disable');
+  const msg = $('#push-msg');
+  const refresh = async () => {
+    if (!pushSupported()) {
+      statusEl.innerHTML = '<p class="small"><span class="badge failed">Sem suporte neste navegador</span> No iPhone, adicione o site à tela inicial e abra pelo ícone; no Android/computador, use o Chrome ou o Edge atualizado.</p>';
+      btnEnable.style.display = 'none'; btnTest.style.display = 'none'; btnDisable.style.display = 'none';
+      return;
+    }
+    if (Notification.permission === 'denied') {
+      statusEl.innerHTML = '<p class="small"><span class="badge failed">Permissão negada</span> Libere as notificações deste site nas configurações do navegador/aplicativo e recarregue a página.</p>';
+      btnEnable.style.display = 'none'; btnTest.style.display = 'none'; btnDisable.style.display = 'none';
+      return;
+    }
+    const sub = await currentPushSubscription();
+    if (sub) {
+      statusEl.innerHTML = '<p class="small"><span class="badge synced">Ativadas neste aparelho</span></p>';
+      btnEnable.style.display = 'none'; btnTest.style.display = ''; btnDisable.style.display = '';
+    } else {
+      statusEl.innerHTML = '<p class="small"><span class="badge pending">Não ativadas neste aparelho</span></p>';
+      btnEnable.style.display = ''; btnTest.style.display = 'none'; btnDisable.style.display = 'none';
+    }
+  };
+  btnEnable.onclick = () => withBusy(btnEnable, async () => {
+    try {
+      await enablePushNotifications();
+      msg.innerHTML = '<div class="ok">Notificações ativadas neste aparelho. Você já recebe os avisos mesmo com o site fechado.</div>';
+    } catch (err) { msg.innerHTML = `<div class="err">${esc(err.message)}</div>`; }
+    await refresh();
+  });
+  btnTest.onclick = () => withBusy(btnTest, async () => {
+    try {
+      await api('/api/push/test', { method: 'POST', body: '{}' });
+      msg.innerHTML = '<div class="ok">Notificação de teste enviada. Ela deve aparecer neste aparelho em alguns segundos.</div>';
+    } catch (err) { msg.innerHTML = `<div class="err">${esc(err.message)}</div>`; }
+  });
+  btnDisable.onclick = () => withBusy(btnDisable, async () => {
+    await disablePushNotifications();
+    msg.innerHTML = '<div class="ok">Notificações desativadas neste aparelho.</div>';
+    await refresh();
+  });
+  await refresh();
+}
 </script>
 
 <script>
 // -------------------------------------------------------------- render raiz
 async function boot() {
+  registerServiceWorker();
   try {
     const s = await api('/api/auth-status');
     state.hasAdmin = s.hasAdmin;
@@ -1068,7 +1211,9 @@ function renderClientAccount(body) {
       <label>Nova senha</label><input name="newPassword" type="password" minlength="6">
       <div style="margin-top:14px"><button class="btn" type="submit">Salvar alterações</button></div>
     </form>
-  </div>`;
+  </div>
+  ${pushCardHTML('client')}`;
+  bindPushCard();
   $('#f-acc').addEventListener('submit', async (e) => {
     e.preventDefault();
     const fd = Object.fromEntries(new FormData(e.target));
@@ -1082,17 +1227,32 @@ function renderClientAccount(body) {
 // -------------------------------------------------------------- administrador
 let adminTimer = null;
 let clientTimer = null;
+const ADMIN_TABS = [
+  ['hoje', 'Visão geral', 'Comece por aqui: o que entra hoje, atrasos e avisos que precisam de você.'],
+  ['pedidos', 'Pedidos', 'Analise cada pedido em etapas: conferir, consultar, decidir e confirmar.'],
+  ['emprestimos', 'Empréstimos', 'Acompanhe parcelas, registre pagamentos e cancele ou exclua quando precisar.'],
+  ['clientes', 'Clientes', 'Ficha completa, limite de cada cliente e cadastro manual.'],
+  ['caixa', 'Caixa', 'Entradas, saídas e a chave Pix que recebe os pagamentos.'],
+  ['asaas', 'Asaas', 'Conexão, cobranças, envios e consulta Serasa.'],
+  ['atendimento', 'Atendimento', 'Conversas do chat e pedidos de devolução aguardando análise.'],
+  ['minha-conta', 'Minha conta', 'Seus dados, notificações por e-mail e notificações neste aparelho.'],
+];
 async function renderAdmin(app) {
-  const tabs = [['hoje', 'Hoje'], ['pedidos', 'Pedidos'], ['emprestimos', 'Empréstimos'], ['caixa', 'Caixa'], ['clientes', 'Clientes'], ['asaas', 'Asaas'], ['atendimento', 'Atendimento'], ['minha-conta', 'Minha conta']];
+  const tabs = ADMIN_TABS;
+  const hint = (tabs.find(([k]) => k === state.adminTab) || tabs[0])[2];
   app.innerHTML = `
   <div id="msg"></div>
   <h1>Painel do administrador</h1>
-  <div class="tabs">${tabs.map(([k, l]) => `<button data-t="${k}" class="${state.adminTab === k ? 'active' : ''}">${l}${k === 'pedidos' && state.summary ? ` <span class="badge" id="tab-badge-pedidos">${state.summary.unseenPending ? `⚠ ${state.summary.unseenPending} novo(s)` : state.summary.pending}</span>` : ''}${k === 'atendimento' && state.summary ? ` <span class="badge" id="tab-badge-atendimento" style="${state.summary.pendingRefunds ? '' : 'display:none'}">⚠ ${state.summary.pendingRefunds} devolução(ões)</span>` : ''}</button>`).join('')}</div>
+  <div class="tabs admin-tabs">${tabs.map(([k, l], i) => `<button data-t="${k}" class="${state.adminTab === k ? 'active' : ''}"><span class="step-num">${i + 1}</span>${l}${k === 'pedidos' ? ` <span class="badge" id="tab-badge-pedidos" style="display:none"></span>` : ''}${k === 'atendimento' ? ` <span class="badge" id="tab-badge-atendimento" style="display:none"></span>` : ''}</button>`).join('')}</div>
+  <p class="small admin-hint">${esc(hint)}</p>
+  <div id="admin-news"></div>
   <div id="admin-body"></div>`;
   showFlash();
-  $$('.tabs button', app).forEach((b) => b.onclick = () => { state.adminTab = b.dataset.t; clearInterval(adminTimer); renderAdmin(app); });
+  updateAdminBadges(state.adminBadges || state.summary);
+  $$('.tabs button', app).forEach((b) => b.onclick = () => { state.adminTab = b.dataset.t; renderAdmin(app); });
+  startAdminPolling();
   const body = $('#admin-body');
-  try { state.summary = await api('/api/summary'); } catch {}
+  try { state.summary = await api('/api/summary'); updateAdminBadges(state.summary); } catch {}
   if (state.adminTab === 'hoje') renderAdminHoje(body);
   else if (state.adminTab === 'pedidos') renderAdminPedidos(body);
   else if (state.adminTab === 'emprestimos') renderAdminLoans(body);
@@ -1101,6 +1261,62 @@ async function renderAdmin(app) {
   else if (state.adminTab === 'asaas') renderAdminAsaas(body);
   else if (state.adminTab === 'atendimento') renderAdminSupport(body);
   else renderAdminAccount(body);
+}
+
+function updateAdminBadges(b) {
+  if (!b) return;
+  const bp = document.getElementById('tab-badge-pedidos');
+  if (bp) {
+    const label = b.unseenPending ? `⚠ ${b.unseenPending} novo(s)` : (b.pending ? `${b.pending}` : '');
+    bp.textContent = label;
+    bp.style.display = label ? '' : 'none';
+  }
+  const ba = document.getElementById('tab-badge-atendimento');
+  if (ba) {
+    ba.textContent = b.pendingRefunds ? `⚠ ${b.pendingRefunds} devolução(ões)` : '';
+    ba.style.display = b.pendingRefunds ? '' : 'none';
+  }
+}
+function showAdminNews(text) {
+  const box = document.getElementById('admin-news');
+  if (!box) return;
+  box.innerHTML = `<div class="news-banner"><strong>🔔 ${esc(text)}</strong>
+    <span class="row"><button class="btn sm" id="btn-admin-news-refresh">Atualizar agora</button>
+    <button class="btn ghost sm" id="btn-admin-news-close">Depois</button></span></div>`;
+  $('#btn-admin-news-refresh').onclick = () => renderAdmin($('#app'));
+  $('#btn-admin-news-close').onclick = () => { box.innerHTML = ''; };
+}
+// Atualização automática leve do painel: a cada 25 segundos, só com a aba
+// visível, confere os contadores. Atualiza os selos sempre; a lista só
+// redesenha se você não estiver digitando nem com uma janela aberta —
+// senão mostra o aviso "há novidades" sem interromper o que está fazendo.
+function startAdminPolling() {
+  clearInterval(adminTimer);
+  adminTimer = setInterval(async () => {
+    if (state.role !== 'admin' || document.hidden) return;
+    try {
+      const b = await api('/api/admin/badges');
+      const prev = state.adminBadges;
+      state.adminBadges = b;
+      updateAdminBadges(b);
+      if (!prev) return;
+      const news = [];
+      if ((b.latestApplicationId || 0) > (prev.latestApplicationId || 0)) news.push('Chegou pedido novo.');
+      if ((b.pendingRefunds || 0) > (prev.pendingRefunds || 0)) news.push('Chegou pedido de devolução.');
+      if (!news.length) return;
+      const typing = document.activeElement && ['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement.tagName);
+      const modalOpen = $('#modal') && $('#modal').classList.contains('open');
+      if (typing || modalOpen) { showAdminNews('Há novidades: ' + news.join(' ')); return; }
+      if (state.adminTab === 'pedidos') {
+        const body = $('#admin-body');
+        if (body) renderAdminPedidos(body);
+      } else if (state.adminTab === 'hoje') {
+        renderAdmin($('#app'));
+      } else {
+        showAdminNews('Há novidades: ' + news.join(' '));
+      }
+    } catch {}
+  }, 25000);
 }
 
 function renderAdminHoje(body) {
@@ -1119,6 +1335,7 @@ function renderAdminHoje(body) {
   ${s.unseenPending ? `<div class="card" style="border:2px solid #b26a00;background:#fff8e1"><strong>⚠ ${s.unseenPending} pedido(s) novo(s) não visto(s)${s.unseenChatOrders ? ` — ${s.unseenChatOrders} feito(s) pelo chat` : ''}.</strong> <button class="btn sm" id="go-pedidos">Ver Pedidos</button></div>` : ''}
   ${s.pendingRefunds ? `<div class="card" style="border:2px solid #b26a00;background:#fff8e1"><strong>⚠ ${s.pendingRefunds} pedido(s) de devolução aguardando análise.</strong> <button class="btn sm" id="go-refunds">Ver devoluções</button></div>` : ''}
   ${s.pending && !s.unseenPending ? `<div class="card"><strong>${s.pending} pedido(s) aguardando análise.</strong> <button class="btn sm" id="go-pedidos">Ver Pedidos</button></div>` : ''}
+  <div id="hoje-push"></div>
   <div class="card"><h2>Empréstimos ativos</h2>
   ${(s.loans || []).length === 0 ? '<p class="small">Nenhum empréstimo ativo.</p>' : (s.loans || []).map((l) => `
     <p><strong>${esc(l.client_name)}</strong> — ${BRL(l.amount)} em ${l.installments}x de ${BRL(l.installment_amount)} · restante ${BRL(l.remaining)} ${l.overdue > 0 ? `· <span class="badge failed">atraso ${BRL(l.overdue)}</span>` : ''}</p>`).join('')}
@@ -1127,6 +1344,23 @@ function renderAdminHoje(body) {
   if (g) g.onclick = () => { state.adminTab = 'pedidos'; renderAdmin($('#app')); };
   const gr = $('#go-refunds');
   if (gr) gr.onclick = () => { state.adminTab = 'atendimento'; renderAdmin($('#app')); };
+  // Atalho das notificações diretas: só aparece enquanto não estiverem
+  // ativadas neste aparelho (o cartão completo fica em Minha conta).
+  (async () => {
+    const box = $('#hoje-push');
+    if (!box || !pushSupported() || Notification.permission === 'denied') return;
+    const sub = await currentPushSubscription();
+    if (sub || !document.body.contains(box)) return;
+    box.innerHTML = `<div class="news-banner"><span><strong>🔔 Receba aviso na hora</strong> de pedido novo, devolução e pagamento, mesmo com o site fechado.</span>
+      <button class="btn sm" id="btn-hoje-push">Ativar notificações neste aparelho</button></div>`;
+    $('#btn-hoje-push').onclick = (e) => withBusy(e.currentTarget, async () => {
+      try {
+        await enablePushNotifications();
+        showOk('Notificações ativadas neste aparelho.');
+        renderAdmin($('#app'));
+      } catch (err) { showErr(err.message); }
+    });
+  })();
 }
 
 async function loadApps() {
@@ -1136,14 +1370,11 @@ async function loadApps() {
   state.apps = r.applications;
   state.appsMeta = { unseenPending: r.unseenPending || 0, unseenChatOrders: r.unseenChatOrders || 0, pendingRefunds: r.pendingRefunds || 0 };
   state.lastAppsAt = now;
-  // Atualiza os selos das abas ao vivo (a lista de Pedidos atualiza a cada 4s).
-  const bp = document.getElementById('tab-badge-pedidos');
-  if (bp) bp.textContent = r.unseenPending ? `⚠ ${r.unseenPending} novo(s)` : `${r.applications.filter((a) => a.status === 'pending').length}`;
-  const ba = document.getElementById('tab-badge-atendimento');
-  if (ba) {
-    ba.textContent = r.pendingRefunds ? `⚠ ${r.pendingRefunds} devolução(ões)` : '';
-    ba.style.display = r.pendingRefunds ? '' : 'none';
-  }
+  updateAdminBadges({
+    pending: r.applications.filter((a) => a.status === 'pending').length,
+    unseenPending: r.unseenPending || 0,
+    pendingRefunds: r.pendingRefunds || 0,
+  });
   return r.applications;
 }
 
@@ -1154,6 +1385,16 @@ async function renderAdminPedidos(body) {
       <h2>Pedidos <span class="badge live">Ao vivo</span></h2>
       <div class="row"><span class="small" id="apps-updated"></span><button class="btn ghost sm" id="btn-refresh-apps">Atualizar agora</button></div>
     </div>
+    <div class="search-row">
+      <input id="apps-search" type="search" placeholder="Buscar por nome, CPF ou nº do pedido…" value="${esc(state.appsQuery)}">
+      <select id="apps-status">
+        <option value="todos" ${state.appsStatus === 'todos' ? 'selected' : ''}>Todos os status</option>
+        <option value="pending" ${state.appsStatus === 'pending' ? 'selected' : ''}>Aguardando análise</option>
+        <option value="awaiting_acceptance" ${state.appsStatus === 'awaiting_acceptance' ? 'selected' : ''}>Aguardando aceite</option>
+        <option value="approved" ${state.appsStatus === 'approved' ? 'selected' : ''}>Aprovados</option>
+        <option value="rejected" ${state.appsStatus === 'rejected' ? 'selected' : ''}>Recusados</option>
+      </select>
+    </div>
     <div id="apps-alerts"></div>
     <div id="apps-list"><p class="small">Carregando pedidos…</p></div>
   </div>`;
@@ -1162,7 +1403,17 @@ async function renderAdminPedidos(body) {
     const meta = state.appsMeta || {};
     $('#apps-updated').textContent = state.lastAppsAt ? `Última atualização: ${state.lastAppsAt.toLocaleTimeString('pt-BR')}` : '';
     $('#apps-alerts').innerHTML = meta.unseenPending ? `<p><strong>⚠ ${meta.unseenPending} pedido(s) novo(s) não visto(s)${meta.unseenChatOrders ? ` — ${meta.unseenChatOrders} feito(s) pelo chat` : ''}.</strong> Abra o pedido para marcar como visto.</p>` : '';
-    $('#apps-list').innerHTML = state.apps.length === 0 ? '<p class="small">Nenhum pedido ainda.</p>' : state.apps.map((a) => {
+    const q = state.appsQuery.trim().toLowerCase();
+    const qDigits = onlyDigits(q);
+    const shown = state.apps.filter((a) => {
+      if (state.appsStatus !== 'todos' && a.status !== state.appsStatus) return false;
+      if (!q) return true;
+      return a.full_name.toLowerCase().includes(q)
+        || (qDigits && onlyDigits(a.cpf).includes(qDigits))
+        || String(a.id) === qDigits;
+    });
+    $('#apps-list').innerHTML = state.apps.length === 0 ? '<p class="small">Nenhum pedido ainda.</p>'
+      : shown.length === 0 ? '<p class="small">Nenhum pedido encontrado com essa busca/filtro.</p>' : shown.map((a) => {
       const isNew = a.status === 'pending' && (Date.now() - new Date(a.createdAt).getTime()) < 60000;
       return `<div class="card">
       <div class="row" style="justify-content:space-between">
@@ -1179,9 +1430,10 @@ async function renderAdminPedidos(body) {
     }).join('');
     $$('[data-detail]', body).forEach((b) => b.onclick = () => openApplicationDetail(Number(b.dataset.detail)));
   };
-  $('#btn-refresh-apps').onclick = async () => { await loadApps(); draw(); };
+  $('#btn-refresh-apps').onclick = (e) => withBusy(e.currentTarget, async () => { await loadApps(); draw(); });
+  $('#apps-search').addEventListener('input', (e) => { state.appsQuery = e.target.value; draw(); });
+  $('#apps-status').addEventListener('change', (e) => { state.appsStatus = e.target.value; draw(); });
   await loadApps(); draw();
-  adminTimer = setInterval(async () => { try { await loadApps(); draw(); } catch {} }, 4000);
 }
 
 async function openApplicationDetail(id) {
@@ -1189,6 +1441,19 @@ async function openApplicationDetail(id) {
   api('/api/application/' + id + '/mark-seen', { method: 'POST', body: '{}' }).catch(() => {});
   const r = await api('/api/application/' + id);
   const a = r.application;
+  const pending = a.status === 'pending';
+  // Análise guiada em etapas: 1 conferir dados/documentos/selfie →
+  // 2 consultar Serasa (se quiser) → 3 decidir valor/parcelas →
+  // 4 confirmar. Todas as informações continuam acessíveis tocando nas
+  // etapas; nada é escondido e voltar/avançar não perde o preenchimento.
+  const stepsNav = pending ? `
+  <div class="steps review-steps">
+    <button type="button" class="step-pill active" data-review-step="1">1 · Conferir</button>
+    <button type="button" class="step-pill" data-review-step="2">2 · Serasa</button>
+    <button type="button" class="step-pill" data-review-step="3">3 · Valor e parcelas</button>
+    <button type="button" class="step-pill" data-review-step="4">4 · Confirmar</button>
+  </div>
+  <div class="progress"><i id="review-progress" style="width:25%"></i></div>` : '';
   openModal(`
   <h2>Pedido #${a.id} — ${esc(a.full_name)}</h2>
   <p><strong>Valor solicitado: ${BRL(a.amount)}</strong> em ${a.installments}x de ${BRL(a.installmentAmount)} · total ${BRL(a.totalToPay)}</p>
@@ -1196,29 +1461,47 @@ async function openApplicationDetail(id) {
   ${a.status === 'awaiting_acceptance' ? `<div class="card" style="border:2px solid #2e7d32;background:#f1f8f1"><strong>Aguardando aceite do cliente.</strong><br>Você aprovou ${BRL(a.proposed_amount || a.approved_amount)} em ${a.approvedInstallments || a.installments}x (pedido ${BRL(a.amount)} em ${a.installments}x). O empréstimo ainda não foi criado e o valor ainda não foi enviado — o cliente vai aceitar o valor aprovado ou recusar a contraproposta na área dele. Se recusar, o pedido é cancelado e nenhum empréstimo é criado.</div>` : ''}
   ${a.status === 'approved' && a.acceptance_choice ? `<p><strong>Escolha do cliente:</strong> recebeu ${BRL(a.approved_amount)} em ${a.approvedInstallments || a.installments}x (aceitou o valor aprovado)${a.acceptance_responded_at ? ' em ' + new Date(a.acceptance_responded_at).toLocaleString('pt-BR') : ''}.</p>` : ''}
   ${a.status === 'rejected' && a.acceptance_choice === 'declined' ? `<p><strong>O cliente recusou a contraproposta</strong>${a.acceptance_responded_at ? ' em ' + new Date(a.acceptance_responded_at).toLocaleString('pt-BR') : ''} — o pedido foi cancelado e nenhum empréstimo foi criado.</p>` : ''}
-  <p class="small">CPF ${esc(fmtCPF(a.cpf))} · Tel ${esc(a.phone)} · ${esc(a.email)}</p>
-  <p class="small">Endereço: ${esc(a.address_street)}, ${esc(a.address_number)}${a.address_complement ? ' — ' + esc(a.address_complement) : ''} — ${esc(a.address_neighborhood)}, ${esc(a.address_city)}/${esc(a.address_state)} · CEP ${esc(a.address_cep)}</p>
-  <p class="small">Depósito via Pix: ${esc(a.pix_key || 'não informado')}</p>
-  <div class="row" style="margin:10px 0"><button class="btn ghost sm" id="btn-view-asaas">Ver cadastro no Asaas</button></div>
-  ${a.hasProof ? `<h3>Comprovante (${esc(a.proof_filename || '')})</h3><div id="doc-proof"></div>` : '<p class="small">Sem comprovante.</p>'}
-  ${a.hasIdDocument ? `<h3>Documento de identificação</h3><div id="doc-id"></div>` : '<p class="small">Sem documento de identificação.</p>'}
-  ${a.hasSelfie ? `<h3>Selfie com o documento</h3><div id="doc-selfie"></div>` : '<p class="small">Sem selfie com o documento.</p>'}
-  <h3>Consulta de crédito (Serasa)</h3>
-  <div id="app-credit"><p class="small">Carregando consulta Serasa…</p></div>
+  ${stepsNav}
+  <section class="review-section" data-review-section="1">
+    <h3>${pending ? 'Etapa 1 de 4 — ' : ''}Conferir dados e documentos</h3>
+    <p class="small">CPF ${esc(fmtCPF(a.cpf))} · Tel ${esc(a.phone)} · ${esc(a.email)}</p>
+    <p class="small">Endereço: ${esc(a.address_street)}, ${esc(a.address_number)}${a.address_complement ? ' — ' + esc(a.address_complement) : ''} — ${esc(a.address_neighborhood)}, ${esc(a.address_city)}/${esc(a.address_state)} · CEP ${esc(a.address_cep)}</p>
+    <p class="small">Depósito via Pix: ${esc(a.pix_key || 'não informado')}</p>
+    <div class="row" style="margin:10px 0"><button class="btn ghost sm" id="btn-view-asaas">Ver cadastro no Asaas</button></div>
+    ${a.hasProof ? `<h3>Comprovante (${esc(a.proof_filename || '')})</h3><div id="doc-proof"></div>` : '<p class="small">Sem comprovante.</p>'}
+    ${a.hasIdDocument ? `<h3>Documento de identificação</h3><div id="doc-id"></div>` : '<p class="small">Sem documento de identificação.</p>'}
+    ${a.hasSelfie ? `<h3>Selfie com o documento</h3><div id="doc-selfie"></div>` : '<p class="small">Sem selfie com o documento.</p>'}
+  </section>
+  <section class="review-section" data-review-section="2">
+    <h3>${pending ? 'Etapa 2 de 4 — ' : ''}Consulta de crédito (Serasa)</h3>
+    <p class="small">Opcional: a consulta só informa, quem decide é você.</p>
+    <div id="app-credit"><p class="small">Carregando consulta Serasa…</p></div>
+  </section>
   ${(r.transfers || []).length ? `<h3>Envios do valor</h3>${r.transfers.map((t) => `<p class="small">${BRL(t.amount)} · ${esc(t.destination)} · ${esc(t.status)}${t.provider_transfer_id ? ' · Asaas ' + esc(t.provider_transfer_id) : ''}${t.error_message ? ' · ' + esc(t.error_message) : ''}</p>`).join('')}` : ''}
   <div id="review-msg"></div>
-  ${a.status === 'pending' ? `
-  <h3>Aprovar com valor e parcelas diferentes?</h3>
-  <p class="small">Você pode aprovar um valor maior ou menor que o solicitado, de R$ 10,00 a R$ 500,00, e alterar a quantidade de parcelas: só 5, 10, 13, 15, 20, 25 ou 30 parcelas (30 é o máximo). As parcelas são recalculadas com a mesma regra de 7% sobre o valor total. Se o valor aprovado for diferente do pedido, o cliente recebe uma notificação e pode aceitar o valor aprovado (com as novas parcelas) ou recusar a contraproposta — recusar cancela o pedido e nenhum valor é enviado. Ele pode ajustar a quantidade de parcelas no cartão de aceite. O empréstimo só é criado se ele aceitar o valor aprovado.</p>
-  <label>Valor aprovado (R$)</label>
-  <input id="approved-amount" type="number" min="10" max="500" step="0.01" value="${a.amount}">
-  <label>Quantidade de parcelas</label>
-  <select id="approved-installments">${APPROVAL_INSTALLMENTS.map((n) => `<option value="${n}" ${n === defaultApprovalInstallments(a.installments) ? 'selected' : ''}>${n} parcelas</option>`).join('')}</select>
-  <p id="approved-sim" style="font-weight:700"></p>
-  <div class="row" style="margin-top:12px">
-    <button class="btn" id="btn-approve">Aprovar com este valor</button>
-    <button class="btn danger" id="btn-refuse">Recusar pedido</button>
-    <button class="btn ghost" onclick="document.querySelector('#modal').classList.remove('open')">Fechar</button>
+  ${pending ? `
+  <section class="review-section" data-review-section="3">
+    <h3>Etapa 3 de 4 — Decidir valor e parcelas</h3>
+    <p class="small">Você pode aprovar o valor pedido ou um valor diferente, de R$ 10,00 a R$ 500,00, e escolher as parcelas: só 5, 10, 13, 15, 20, 25 ou 30 (30 é o máximo). As parcelas são recalculadas com a mesma regra de 7% sobre o valor total. Se o valor aprovado for diferente do pedido, vira contraproposta: o cliente é avisado (e-mail e notificação) e precisa aceitar no site — recusar cancela o pedido e nenhum valor é enviado.</p>
+    <label>Valor aprovado (R$)</label>
+    <input id="approved-amount" type="number" min="10" max="500" step="0.01" value="${a.amount}">
+    <label>Quantidade de parcelas</label>
+    <select id="approved-installments">${APPROVAL_INSTALLMENTS.map((n) => `<option value="${n}" ${n === defaultApprovalInstallments(a.installments) ? 'selected' : ''}>${n} parcelas</option>`).join('')}</select>
+    <p id="approved-sim" style="font-weight:700"></p>
+    <div class="row"><button class="btn ghost sm" id="btn-approve-same">Usar o valor pedido (${BRL(a.amount)})</button></div>
+  </section>
+  <section class="review-section" data-review-section="4">
+    <h3>Etapa 4 de 4 — Confirmar a decisão</h3>
+    <div class="review-box" id="review-summary"></div>
+    <div class="row" style="margin-top:12px">
+      <button class="btn" id="btn-approve">Aprovar com este valor</button>
+      <button class="btn danger" id="btn-refuse">Recusar pedido</button>
+      <button class="btn ghost" onclick="document.querySelector('#modal').classList.remove('open')">Fechar</button>
+    </div>
+  </section>
+  <div class="row" style="justify-content:space-between;margin-top:12px">
+    <button class="btn ghost" id="btn-review-prev">← Voltar</button>
+    <button class="btn" id="btn-review-next">Continuar →</button>
   </div>` : `<p><strong>Status: ${a.status === 'approved' ? 'Aprovado' : a.status === 'awaiting_acceptance' ? 'Aguardando aceite do cliente' : 'Recusado'}</strong></p><button class="btn ghost" onclick="document.querySelector('#modal').classList.remove('open')">Fechar</button>`}
   `, true);
   // Carrega os documentos com o token (viewDocument): <img>/<iframe> com a
@@ -1241,20 +1524,51 @@ async function openApplicationDetail(id) {
     closeModal();
     state.asaasCustomerCpf = a.cpf;
     state.adminTab = 'asaas';
-    clearInterval(adminTimer);
     renderAdmin($('#app'));
   };
-  if (a.status !== 'pending') return;
+  if (!pending) return;
+  // Navegação das etapas da análise (voltar/avançar ou tocar na etapa).
+  let reviewStep = 1;
+  const showReviewStep = (n) => {
+    reviewStep = Math.min(4, Math.max(1, n));
+    $$('[data-review-section]').forEach((sec) => {
+      sec.style.display = Number(sec.dataset.reviewSection) === reviewStep ? '' : 'none';
+    });
+    $$('[data-review-step]').forEach((pill) => {
+      const k = Number(pill.dataset.reviewStep);
+      pill.classList.toggle('active', k === reviewStep);
+      pill.classList.toggle('done', k < reviewStep);
+    });
+    const bar = $('#review-progress');
+    if (bar) bar.style.width = (reviewStep * 25) + '%';
+    $('#btn-review-prev').style.visibility = reviewStep === 1 ? 'hidden' : 'visible';
+    $('#btn-review-next').style.visibility = reviewStep === 4 ? 'hidden' : 'visible';
+    $('#modal').scrollTop = 0;
+  };
+  $$('[data-review-step]').forEach((pill) => pill.onclick = () => showReviewStep(Number(pill.dataset.reviewStep)));
+  $('#btn-review-prev').onclick = () => showReviewStep(reviewStep - 1);
+  $('#btn-review-next').onclick = () => showReviewStep(reviewStep + 1);
   const recalc = () => {
     const v = Number($('#approved-amount').value) || 0;
     const n = Number($('#approved-installments').value) || a.installments;
+    const summary = $('#review-summary');
     if (v >= 10 && v <= 500) {
       const p = installmentOf(v, n);
       $('#approved-sim').textContent = `${n}x de ${BRL(p)} — total ${BRL(p * n)} · o cliente receberá ${BRL(v)}`;
-    } else $('#approved-sim').textContent = 'O valor aprovado vai de R$ 10,00 a R$ 500,00.';
+      if (summary) {
+        summary.innerHTML = v === a.amount
+          ? `<strong>Aprovar o valor pedido:</strong> ${esc(a.full_name)} recebe <strong>${BRL(v)}</strong> em <strong>${n}x de ${BRL(p)}</strong> (total ${BRL(p * n)}), enviado para a chave Pix do cadastro. O cliente é avisado na hora.`
+          : `<strong>Contraproposta:</strong> o pedido foi ${BRL(a.amount)} em ${a.installments}x e você aprova <strong>${BRL(v)}</strong> em <strong>${n}x de ${BRL(p)}</strong> (total ${BRL(p * n)}). O cliente é avisado e precisa aceitar no site; se recusar, o pedido é cancelado e nenhum valor é enviado.`;
+      }
+    } else {
+      $('#approved-sim').textContent = 'O valor aprovado vai de R$ 10,00 a R$ 500,00.';
+      if (summary) summary.innerHTML = 'Informe um valor aprovado entre R$ 10,00 e R$ 500,00 na etapa 3.';
+    }
   };
   $('#approved-amount').addEventListener('input', recalc); $('#approved-installments').addEventListener('change', recalc); recalc();
-  $('#btn-approve').onclick = async () => {
+  $('#btn-approve-same').onclick = () => { $('#approved-amount').value = a.amount; recalc(); };
+  showReviewStep(1);
+  $('#btn-approve').onclick = (e) => withBusy(e.currentTarget, async () => {
     const v = Number($('#approved-amount').value);
     const n = Number($('#approved-installments').value);
     try {
@@ -1267,13 +1581,14 @@ async function openApplicationDetail(id) {
       }
       renderAdmin($('#app'));
     } catch (err) { $('#review-msg').innerHTML = `<div class="err">${esc(err.message)}</div>`; }
-  };
-  $('#btn-refuse').onclick = async () => {
+  });
+  $('#btn-refuse').onclick = (e) => withBusy(e.currentTarget, async () => {
+    if (!confirm(`Recusar o pedido #${a.id} de ${a.full_name}? O cliente será avisado.`)) return;
     try {
       await api('/api/review-application', { method: 'POST', body: JSON.stringify({ id: a.id, approve: false }) });
-      closeModal(); showOk('Pedido recusado.'); renderAdmin($('#app'));
+      closeModal(); showOk('Pedido recusado. O cliente foi avisado.'); renderAdmin($('#app'));
     } catch (err) { $('#review-msg').innerHTML = `<div class="err">${esc(err.message)}</div>`; }
-  };
+  });
 }
 
 async function renderAdminLoans(body) {
@@ -1603,7 +1918,26 @@ async function renderAdminClients(body) {
     <button class="btn sm" type="submit">Cadastrar cliente</button>
   </form>
   <div id="msg2"></div>
-  ${r.clients.length === 0 ? '<p class="small">Nenhum cliente ainda.</p>' : r.clients.map((c) => `
+  <div class="search-row"><input id="clients-search" type="search" placeholder="Buscar cliente por nome ou CPF…" value="${esc(state.clientsQuery)}"></div>
+  <div id="clients-list">${clientsListHTML(r.clients)}</div>
+  </div>`;
+  const drawClients = () => { $('#clients-list').innerHTML = clientsListHTML(r.clients); bindClientRows(body, r); };
+  $('#clients-search').addEventListener('input', (e) => { state.clientsQuery = e.target.value; drawClients(); });
+  bindClientRows(body, r);
+  $('#f-new-client').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const fd = Object.fromEntries(new FormData(e.target));
+    try { await api('/api/create-client', { method: 'POST', body: JSON.stringify(fd) }); renderAdminClients(body); }
+    catch (err) { const m = $('#msg2'); m.innerHTML = `<div class="err">${esc(err.message)}</div>`; }
+  });
+}
+function clientsListHTML(clients) {
+  const q = state.clientsQuery.trim().toLowerCase();
+  const qDigits = onlyDigits(q);
+  const shown = clients.filter((c) => !q || c.name.toLowerCase().includes(q) || (qDigits && onlyDigits(c.cpf).includes(qDigits)));
+  if (clients.length === 0) return '<p class="small">Nenhum cliente ainda.</p>';
+  if (shown.length === 0) return '<p class="small">Nenhum cliente encontrado com essa busca.</p>';
+  return shown.map((c) => `
     <div class="card">
       <div class="row" style="justify-content:space-between">
         <div><strong>${esc(c.name)}</strong> · CPF ${esc(fmtCPF(c.cpf))} · ${esc(c.email || '')} · ${esc(c.phone || '')}</div>
@@ -1616,14 +1950,9 @@ async function renderAdminClients(body) {
         <button class="btn ghost sm" data-notapp="${c.id}">Marcar não aprovado</button>
         <button class="btn ghost sm" data-del="${c.id}">Excluir</button>
       </div>
-    </div>`).join('')}
-  </div>`;
-  $('#f-new-client').addEventListener('submit', async (e) => {
-    e.preventDefault();
-    const fd = Object.fromEntries(new FormData(e.target));
-    try { await api('/api/create-client', { method: 'POST', body: JSON.stringify(fd) }); renderAdminClients(body); }
-    catch (err) { const m = $('#msg2'); m.innerHTML = `<div class="err">${esc(err.message)}</div>`; }
-  });
+    </div>`).join('');
+}
+function bindClientRows(body, r) {
   $$('[data-limit]', body).forEach((b) => b.onclick = async () => {
     const v = Number($('#lim-' + b.dataset.limit).value);
     try { await api('/api/set-client-limit', { method: 'POST', body: JSON.stringify({ clientId: Number(b.dataset.limit), limit: v }) }); showOk('Limite definido.'); renderAdminClients(body); }
@@ -1957,7 +2286,9 @@ async function renderAdminAsaas(body) {
   if (filterCpf && shownCustomers.length) openCustomerOverview(filterCpf);
 }
 
-function renderAdminAccount(body) {
+async function renderAdminAccount(body) {
+  const emailSettings = await api('/api/admin/email-settings').catch(() => ({ settings: null }));
+  const es = (emailSettings && emailSettings.settings) || {};
   body.innerHTML = `
   <div class="card"><h2>Minha conta (administrador)</h2><div id="msg2"></div>
     <form id="f-admin-acc">
@@ -1966,12 +2297,46 @@ function renderAdminAccount(body) {
       <label>Nova senha</label><input name="newPassword" type="password" minlength="6">
       <div style="margin-top:14px"><button class="btn" type="submit">Salvar alterações</button></div>
     </form>
+  </div>
+  ${pushCardHTML('admin')}
+  <div class="card"><h3>Notificações por e-mail</h3>
+    <p class="small">Avisos automáticos por e-mail, enviados pelo Brevo (plano grátis): você recebe aviso de novo pedido, pedido pelo chat, pedido de devolução e pagamento recebido; o cliente recebe confirmação do pedido, aprovação ou contraproposta, recusa e pagamento confirmado. Sem a chave do Brevo salva, nenhum e-mail é enviado.</p>
+    <p class="small">Status: ${es.configured ? `<span class="badge synced">Configurada</span> chave ${esc(es.maskedKey || '')}` : '<span class="badge failed">Não configurada</span>'}</p>
+    <form id="f-email-settings">
+      <label>Chave de API do Brevo ${es.configured ? '(deixe em branco para manter a atual)' : ''}</label>
+      <input name="brevoApiKey" type="password" placeholder="${es.configured ? 'Chave já salva — preencha só para trocar' : 'Cole a chave de API do Brevo'}" autocomplete="off">
+      <label>E-mail remetente (precisa estar verificado no Brevo)</label>
+      <input name="senderEmail" type="email" value="${esc(es.senderEmail || 'agoraemprestimos@yahoo.com')}" required>
+      <label>E-mail do administrador para receber os avisos</label>
+      <input name="adminEmail" type="email" value="${esc(es.adminEmail || 'agoraemprestimos@yahoo.com')}" required>
+      <label>Sua senha de administrador (para salvar)</label>
+      <input name="adminPassword" type="password" required>
+      <div class="row" style="margin-top:14px">
+        <button class="btn" type="submit">Salvar notificações</button>
+        <button class="btn ghost" type="button" id="btn-email-test">Enviar e-mail de teste</button>
+      </div>
+    </form>
+    <div id="email-settings-msg"></div>
   </div>`;
+  bindPushCard();
   $('#f-admin-acc').addEventListener('submit', async (e) => {
     e.preventDefault();
     const fd = Object.fromEntries(new FormData(e.target));
     try { await api('/api/update-admin-account', { method: 'POST', body: JSON.stringify(fd) }); showOk('Conta atualizada.'); }
     catch (err) { const m = $('#msg2'); m.innerHTML = `<div class="err">${esc(err.message)}</div>`; }
+  });
+  $('#f-email-settings').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const fd = Object.fromEntries(new FormData(e.target));
+    try { await api('/api/admin/email-settings', { method: 'POST', body: JSON.stringify(fd) }); showOk('Notificações por e-mail salvas.'); renderAdminAccount(body); }
+    catch (err) { const m = $('#email-settings-msg'); if (m) m.innerHTML = `<div class="err">${esc(err.message)}</div>`; }
+  });
+  $('#btn-email-test').onclick = (e) => withBusy(e.currentTarget, async () => {
+    const m = $('#email-settings-msg');
+    try {
+      const r = await api('/api/admin/email-settings/test', { method: 'POST', body: '{}' });
+      if (m) m.innerHTML = `<div class="ok">E-mail de teste enviado para ${esc(r.sentTo || '')}. Confira a caixa de entrada (e o spam).</div>`;
+    } catch (err) { if (m) m.innerHTML = `<div class="err">${esc(err.message)}</div>`; }
   });
 }
 

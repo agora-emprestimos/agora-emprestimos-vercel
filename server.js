@@ -779,6 +779,15 @@ function parseEmvFields(payload) {
   }
   return i === text.length && fields.length ? fields : null;
 }
+// expirationDate do Asaas pode vir sem fuso ("2027-12-25 23:59:59",
+// horário de Brasília). Interpretar como UTC expiraria 3h mais cedo.
+function parsePixExpirationMs(value) {
+  if (!value) return null;
+  const text = String(value).trim();
+  const naive = /^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}(:\d{2})?$/.test(text);
+  const ms = Date.parse(naive ? text.replace(' ', 'T') + '-03:00' : text);
+  return Number.isFinite(ms) ? ms : null;
+}
 // Confere o BR Code inteiro antes de mostrar ao cliente: estrutura EMV,
 // GUI do Pix, chave (estático) ou URL (dinâmico do Asaas), moeda, valor,
 // recebedor/cidade, txid e CRC16. Payload fora do padrão não é exibido.
@@ -796,9 +805,6 @@ function validatePixPayload(payload, expected = {}) {
   if (byId.get('00') !== '01') return fail('Payload Format Indicator inválido');
   if (byId.get('53') !== '986') return fail('moeda diferente de BRL');
   if (byId.get('58') !== 'BR') return fail('país diferente de BR');
-  const amount = Number(byId.get('54'));
-  if (!Number.isFinite(amount) || amount <= 0 || !/^\d+\.\d{2}$/.test(byId.get('54') || '')) return fail('valor Pix inválido');
-  if (expected.amount !== undefined && Math.abs(amount - Number(expected.amount)) > 0.005) return fail('valor do Pix diferente da cobrança');
   const merchant = parseEmvFields(byId.get('26') || '');
   if (!merchant) return fail('Merchant Account Information inválida');
   const merchantById = new Map(merchant.map((f) => [f.id, f.value]));
@@ -806,6 +812,18 @@ function validatePixPayload(payload, expected = {}) {
   const key = merchantById.get('01') || null;
   const url = merchantById.get('25') || null;
   if (!key && !url) return fail('Pix sem chave nem URL de cobrança');
+  // Pix dinâmico de cobrança com vencimento (cobv, ex.: Asaas)
+  // normalmente NÃO traz o campo 54 (valor) no BR Code: o valor vem
+  // da URL de consulta/cobrança retornada pela API. Exigir o 54 aqui
+  // rejeitava cobrança válida do Asaas ("valor Pix inválido") e o
+  // pagamento caía para o Pix local. Dinâmico: valor opcional (se
+  // vier, confere). Estático local: valor obrigatório e conferido.
+  const amountText = byId.get('54');
+  const amount = amountText === undefined ? null : Number(amountText);
+  if (!url || amountText !== undefined) {
+    if (!Number.isFinite(amount) || amount <= 0 || !/^\d+\.\d{2}$/.test(amountText || '')) return fail('valor Pix inválido');
+    if (expected.amount !== undefined && Math.abs(amount - Number(expected.amount)) > 0.005) return fail('valor do Pix diferente da cobrança');
+  }
   if (key && receivePixKeyType(key) === 'unknown') return fail('chave Pix do código inválida');
   if (expected.key && normalizePixKey(key || '') !== normalizePixKey(expected.key)) return fail('chave Pix do código diferente da configurada');
   if (url && !/^[A-Za-z0-9.-]+(?::\d+)?(?:\/[^\s]*)?$/.test(url)) return fail('URL da cobrança Pix inválida');
@@ -3630,7 +3648,7 @@ route('POST', '/api/generate-charge', async (req, res) => {
       }
     }
     const status = String(current.provider_status || 'PENDING').toUpperCase();
-    const expiresAt = current.pix_expires_at ? Date.parse(current.pix_expires_at) : null;
+    const expiresAt = parsePixExpirationMs(current.pix_expires_at);
     const pixExpired = method === 'pix' && (
       status === 'OVERDUE'
       || String(current.due_date || '') < today
@@ -3728,7 +3746,7 @@ route('POST', '/api/generate-charge', async (req, res) => {
         pixQrImage = qr.encodedImage || null;
         pixExpiresAt = qr.expirationDate || null;
         const validation = validatePixPayload(code, { amount });
-        const expiresAtMs = pixExpiresAt ? Date.parse(pixExpiresAt) : null;
+        const expiresAtMs = parsePixExpirationMs(pixExpiresAt);
         if (!validation.ok || (Number.isFinite(expiresAtMs) && expiresAtMs <= Date.now())) {
           try { await asaasRequest(settings, 'DELETE', `/payments/${pay.id}`); } catch { /* não mostrar código inválido/expirado */ }
           throw new Error(!validation.ok

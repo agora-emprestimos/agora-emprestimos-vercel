@@ -148,13 +148,14 @@ function startServer(extraEnv) {
     selfie: { dataBase64: PNG_1X1, mimeType: 'image/png', fileName: 'selfie.png' },
   }) }, clientToken);
   check('submit-application ok', r.status === 200 && r.data.ok, r.data);
-  check('parcela R$ 100/5x = R$ 27,00', r.data.installmentAmount === 27, r.data);
-  check('total R$ 135,00', r.data.totalToPay === 135, r.data);
+  check('resposta do pedido ao cliente sem valor da parcela/total', r.data.installmentAmount === undefined && r.data.totalToPay === undefined && r.data.amount === 100 && r.data.installments === 5, r.data);
   const appId = r.data.id;
 
   console.log('== 5. validação de parcelas na aprovação ==');
-  r = await api('/api/review-application', { method: 'POST', body: JSON.stringify({ id: appId, approve: true, approvedAmount: 150, approvedInstallments: 7 }) }, adminToken);
-  check('aprovar com 7 parcelas é recusado', r.status === 400, r.data);
+  r = await api('/api/review-application', { method: 'POST', body: JSON.stringify({ id: appId, approve: true, approvedAmount: 150, approvedInstallments: 31 }) }, adminToken);
+  check('aprovar com 31 parcelas é recusado', r.status === 400, r.data);
+  r = await api('/api/review-application', { method: 'POST', body: JSON.stringify({ id: appId, approve: true, approvedAmount: 150, approvedInstallments: 0 }) }, adminToken);
+  check('aprovar com 0 parcelas é recusado', r.status === 400, r.data);
   r = await api('/api/review-application', { method: 'POST', body: JSON.stringify({ id: appId, approve: true, approvedAmount: 600, approvedInstallments: 5 }) }, adminToken);
   check('aprovar R$ 600 é recusado (teto 500)', r.status === 400, r.data);
 
@@ -164,9 +165,7 @@ function startServer(extraEnv) {
   r = await api('/api/client/notifications', { method: 'GET' }, clientToken);
   check('notificação de aceite existe', r.status === 200 && r.data.notifications.length === 1, r.data);
   const n = r.data.notifications[0];
-  check('parcela aprovada R$ 150/5x = R$ 40,50', n.approvedInstallment === 40.5, n);
-  check('total aprovado R$ 202,50', n.approvedTotal === 202.5, n);
-  check('parcela pedida R$ 27,00', n.requestedInstallment === 27, n);
+  check('notificação de aceite sem valor da parcela/total', n.approvedInstallment === undefined && n.approvedTotal === undefined && n.requestedInstallment === undefined && n.approvedAmount === 150 && n.approvedInstallments === 5, n);
 
   console.log('== 7. aceite do cliente (valor aprovado) ==');
   r = await api(`/api/client/applications/${appId}/respond-acceptance`, { method: 'POST', body: JSON.stringify({ choice: 'approved' }) }, clientToken);
@@ -217,8 +216,7 @@ function startServer(extraEnv) {
   r = await api('/api/support/chat', { method: 'GET' }, clientToken);
   check('support/chat lista 11 tópicos', r.status === 200 && r.data.topics.length === 11, r.data.topics && r.data.topics.length);
   r = await api('/api/support/message', { method: 'POST', body: JSON.stringify({ message: 'quanto custa os juros da parcela?' }) }, clientToken);
-  check('resposta de juros menciona 7%', r.status === 200 && r.data.reply.includes('7%'), r.data);
-  check('resposta de juros menciona R$ 27,00', r.data.reply.includes('R$ 27,00'), r.data);
+  check('resposta de valores sem juros/parcela/total, com análise e 1 a 30', r.status === 200 && !/juros|7%|R\$ 27/.test(r.data.reply) && /análise de crédito/.test(r.data.reply) && /1 a 30/.test(r.data.reply), r.data);
   r = await api('/api/support/message', { method: 'POST', body: JSON.stringify({ message: 'quais documentos preciso para pedir?' }) }, clientToken);
   check('resposta de documentos menciona RG/CNH', r.status === 200 && r.data.reply.includes('RG'), r.data);
   check('resposta de documentos menciona chave Pix', r.data.reply.includes('chave Pix'), r.data);
@@ -284,9 +282,7 @@ function startServer(extraEnv) {
   r = await api('/api/client/notifications', { method: 'GET' }, clientToken);
   check('notificação de aceite existe (valor menor)', r.status === 200 && r.data.notifications.length === 1, r.data);
   const n3 = r.data.notifications[0];
-  check('parcela aprovada R$ 80/10x = R$ 13,60', n3.approvedInstallment === 13.6, n3);
-  check('total aprovado R$ 136,00', n3.approvedTotal === 136, n3);
-  check('parcela pedida R$ 100/5x = R$ 27,00', n3.requestedInstallment === 27, n3);
+  check('notificação de aceite (80/10x) sem valor da parcela/total', n3.approvedInstallment === undefined && n3.approvedTotal === undefined && n3.approvedAmount === 80, n3);
   check('notificação traz 10 parcelas aprovadas', n3.approvedInstallments === 10, n3);
   r = await api('/api/my-account', { method: 'GET' }, clientToken);
   const app3 = (r.data.applications || []).find((a) => a.id === appId3);
@@ -296,8 +292,8 @@ function startServer(extraEnv) {
   r = await api(`/api/client/applications/${appId3}/respond-acceptance`, { method: 'POST', body: JSON.stringify({ choice: 'approved', installments: 13 }) }, client2Token);
   check('outro cliente responder é 403', r.status === 403, r.data);
   // Quantidade de parcelas inválida é recusada
-  r = await api(`/api/client/applications/${appId3}/respond-acceptance`, { method: 'POST', body: JSON.stringify({ choice: 'approved', installments: 7 }) }, clientToken);
-  check('aceite com 7 parcelas é recusado', r.status === 400, r.data);
+  r = await api(`/api/client/applications/${appId3}/respond-acceptance`, { method: 'POST', body: JSON.stringify({ choice: 'approved', installments: 31 }) }, clientToken);
+  check('aceite com 31 parcelas é recusado', r.status === 400, r.data);
   // Cliente aceita o valor aprovado e ajusta as parcelas para 13x
   r = await api(`/api/client/applications/${appId3}/respond-acceptance`, { method: 'POST', body: JSON.stringify({ choice: 'approved', installments: 13 }) }, clientToken);
   check('aceite com 13 parcelas ok', r.status === 200 && r.data.status === 'approved', r.data);
@@ -602,16 +598,17 @@ function startServer(extraEnv) {
   check('pedido pelo chat de R$ 5 é recusado', r.status === 400, r.data);
   r = await api('/api/support/order', { method: 'POST', body: JSON.stringify({ amount: 600, installments: 5 }) }, clientToken);
   check('pedido pelo chat de R$ 600 é recusado', r.status === 400, r.data);
-  r = await api('/api/support/order', { method: 'POST', body: JSON.stringify({ amount: 100, installments: 7 }) }, clientToken);
-  check('pedido pelo chat com 7 parcelas é recusado', r.status === 400, r.data);
+  r = await api('/api/support/order', { method: 'POST', body: JSON.stringify({ amount: 100, installments: 31 }) }, clientToken);
+  check('pedido pelo chat com 31 parcelas é recusado', r.status === 400, r.data);
+  r = await api('/api/support/order', { method: 'POST', body: JSON.stringify({ amount: 100, installments: 0 }) }, clientToken);
+  check('pedido pelo chat com 0 parcelas é recusado', r.status === 400, r.data);
   r = await api('/api/support/order', { method: 'POST', body: JSON.stringify({ amount: 100, installments: 40 }) }, clientToken);
   check('pedido pelo chat com 40 parcelas é recusado', r.status === 400, r.data);
   r = await api('/api/support/order', { method: 'POST', body: JSON.stringify({ amount: 100, installments: 5 }) }, client2Token);
   check('pedido pelo chat sem dados completos é recusado', r.status === 400, r.data);
   r = await api('/api/support/order', { method: 'POST', body: JSON.stringify({ amount: 100, installments: 5 }) }, clientToken);
   check('pedido pelo chat ok', r.status === 200 && r.data.ok && r.data.source === 'chat', r.data);
-  check('pedido pelo chat: parcela R$ 27,00', r.data.installmentAmount === 27, r.data);
-  check('pedido pelo chat: total R$ 135,00', r.data.totalToPay === 135, r.data);
+  check('pedido pelo chat: resposta sem valor da parcela/total', r.data.installmentAmount === undefined && r.data.totalToPay === undefined, r.data);
   const chatAppId = r.data.id;
   r = await api('/api/applications', { method: 'GET' }, adminToken);
   const chatApp = (r.data.applications || []).find((a) => a.id === chatAppId);
@@ -1755,6 +1752,61 @@ function startServer(extraEnv) {
   check('frontend mantém busca e ações por situação', html2.includes('apps-search')
     && html2.includes('Analisar pedido') && html2.includes('Ver empréstimo')
     && html2.includes('transferStatusText'), null);
+
+  console.log('== 26. parcelas 1 a 30 + cliente sem juros/parcela/total ==');
+  // Cliente pede 1 e 30 parcelas ok; 0 e 31 recusados (formulário e chat).
+  r = await legacyApplication(100, 1);
+  check('cliente pede 1 parcela ok', r.status === 200 && r.data.ok && r.data.installments === 1, r.data);
+  const app1Id = r.data.id;
+  r = await legacyApplication(100, 30);
+  check('cliente pede 30 parcelas ok', r.status === 200 && r.data.ok && r.data.installments === 30, r.data);
+  const app30Id = r.data.id;
+  r = await legacyApplication(100, 0);
+  check('cliente pedir 0 parcelas é recusado', r.status === 400, r.data);
+  r = await legacyApplication(100, 31);
+  check('cliente pedir 31 parcelas é recusado', r.status === 400, r.data);
+  r = await api('/api/support/order', { method: 'POST', body: JSON.stringify({ amount: 100, installments: 1 }) }, legacyToken);
+  check('pedido pelo chat com 1 parcela ok', r.status === 200 && r.data.ok, r.data);
+  r = await api('/api/support/order', { method: 'POST', body: JSON.stringify({ amount: 100, installments: 30 }) }, legacyToken);
+  check('pedido pelo chat com 30 parcelas ok', r.status === 200 && r.data.ok, r.data);
+  // E-mail ao cliente do pedido recebido: só valor + nº de parcelas.
+  {
+    const cli = emailsTo('antigo@teste.com').slice(-1)[0];
+    check('e-mail de pedido recebido sem parcela/total/juros', cli && /análise de crédito/.test(cli.textContent) && !/total|juros|7%/.test(cli.textContent), cli && cli.textContent);
+  }
+  // Administrador aprova 1 e 30 parcelas; fórmula interna intacta.
+  r = await api('/api/review-application', { method: 'POST', body: JSON.stringify({ id: app1Id, approve: true, approvedAmount: 100, approvedInstallments: 1 }) }, adminToken);
+  check('administrador aprova 1 parcela ok', r.status === 200 && r.data.status === 'approved' && r.data.loanId, r.data);
+  const loan1Id = r.data.loanId;
+  r = await api('/api/review-application', { method: 'POST', body: JSON.stringify({ id: app30Id, approve: true, approvedAmount: 100, approvedInstallments: 30 }) }, adminToken);
+  check('administrador aprova 30 parcelas ok', r.status === 200 && r.data.status === 'approved' && r.data.loanId, r.data);
+  const loan30Id = r.data.loanId;
+  // Cliente continua vendo as parcelas do empréstimo para pagar.
+  r = await api('/api/my-account', { method: 'GET' }, legacyToken);
+  const loan1 = (r.data.loans || []).find((l) => l.id === loan1Id);
+  const loan30 = (r.data.loans || []).find((l) => l.id === loan30Id);
+  check('empréstimo 1x: parcela visível para pagamento (R$ 107,00)', loan1 && loan1.installmentsDetail.length === 1 && loan1.installmentsDetail[0].amount === 107, loan1);
+  check('empréstimo 30x: 30 parcelas visíveis para pagamento', loan30 && loan30.installmentsDetail.length === 30 && loan30.installment_amount === 10.33, loan30 && loan30.installment_amount);
+  check('pedidos do cliente sem installmentAmount/totalToPay', (r.data.applications || []).every((a) => a.installmentAmount === undefined && a.totalToPay === undefined), r.data.applications && r.data.applications[0]);
+  // Fórmula interna: R$ 100 em 5x = R$ 27,00 (visão do administrador).
+  r = await api('/api/applications', { method: 'GET' }, adminToken);
+  const appAdmin5 = (r.data.applications || []).find((a) => a.id === appAprovadoId);
+  check('administrador continua vendo parcela/total (R$ 100/5x = R$ 27,00, total R$ 135,00)', appAdmin5 && appAdmin5.approvedInstallmentAmount === 27 && appAdmin5.approvedTotalToPay === 135, appAdmin5);
+  // Aceite com quantidade fora da antiga lista fixa (ex.: 7) funciona.
+  r = await legacyApplication(100, 5);
+  const appAceite7Id = r.data.id;
+  await api('/api/review-application', { method: 'POST', body: JSON.stringify({ id: appAceite7Id, approve: true, approvedAmount: 80, approvedInstallments: 7 }) }, adminToken);
+  r = await api(`/api/client/applications/${appAceite7Id}/respond-acceptance`, { method: 'POST', body: JSON.stringify({ choice: 'approved', installments: 7 }) }, legacyToken);
+  check('aceite com 7 parcelas (fora da lista antiga) ok', r.status === 200 && r.data.status === 'approved' && r.data.chosenInstallments === 7, r.data);
+  // E-mails ao cliente (aprovação/contraproposta) sem parcela/total/juros.
+  {
+    const textosCliente = emailsTo('antigo@teste.com').map((e) => e.textContent).join('\n');
+    check('e-mails ao cliente sem juros nem total a pagar', !/juros|7%|\(total/.test(textosCliente), textosCliente.slice(-400));
+  }
+  // Frontend do cliente sem juros/prévia; administrador mantém.
+  check('frontend cliente: solicitação 1 a 30 sem simulação de parcela/total', html2.includes('Nº de parcelas diárias (1 a 30)') && html2.includes('sob análise de crédito') && !html2.includes('Simulação:') && !html2.includes('Prévia:'), null);
+  check('frontend cliente: contraproposta só valor liberado e nº de parcelas', html2.includes('Valor liberado, sob análise de crédito') && html2.includes('Valor liberado: ${BRL(approved)} em ${n} parcela(s)'), null);
+  check('frontend administrador mantém juros/parcela/total', html2.includes('juros de 7%') && html2.includes('approvedInstallmentAmount'), null);
 
   await new Promise((resolve) => mockPush.close(resolve));
   console.log(`\n== RESULTADO: ${pass} PASS, ${fail} FAIL ==`);

@@ -312,6 +312,16 @@ async function initDb() {
   try { await db.exec('ALTER TABLE loan_applications ADD COLUMN id_document_data TEXT'); } catch {}
   try { await db.exec('ALTER TABLE loan_applications ADD COLUMN id_document_filename TEXT'); } catch {}
   try { await db.exec('ALTER TABLE loan_applications ADD COLUMN id_document_mimetype TEXT'); } catch {}
+  // Selfie com o documento (terceiro documento, prova de identidade): em
+  // base64, nos mesmos moldes do comprovante e do documento de
+  // identificação. Perfis antigos ficam sem a selfie (NULL) até o cliente
+  // enviar na próxima solicitação ou em "Meus dados".
+  try { await db.exec('ALTER TABLE client_profiles ADD COLUMN selfie_data TEXT'); } catch {}
+  try { await db.exec('ALTER TABLE client_profiles ADD COLUMN selfie_filename TEXT'); } catch {}
+  try { await db.exec('ALTER TABLE client_profiles ADD COLUMN selfie_mimetype TEXT'); } catch {}
+  try { await db.exec('ALTER TABLE loan_applications ADD COLUMN selfie_data TEXT'); } catch {}
+  try { await db.exec('ALTER TABLE loan_applications ADD COLUMN selfie_filename TEXT'); } catch {}
+  try { await db.exec('ALTER TABLE loan_applications ADD COLUMN selfie_mimetype TEXT'); } catch {}
   // Data de nascimento do cliente (cadastro). Perfis antigos ficam sem a
   // data (NULL) até o cliente completar em "Meus dados" ou no próximo pedido.
   try { await db.exec('ALTER TABLE client_profiles ADD COLUMN birth_date TEXT'); } catch {}
@@ -410,7 +420,7 @@ function defaultApprovalInstallments(requested) {
 const DEFAULT_SUPPORT_ANSWERS = [
   { key: 'pedir', topic: 'Como pedir um empréstimo',
     keywords: 'pedir,solicitar,como pego,como faco,quero um emprestimo,pedido,como pedir',
-    answer: 'Para pedir um empréstimo, entre na área do cliente, toque em “Solicitar” e informe o valor de R$ 10,00 a R$ 500,00, o número de parcelas diárias (de 5 a 60), seu endereço completo com comprovante, o documento de identificação com foto (RG ou CNH) e a chave Pix para o depósito. O pedido vai para a análise do administrador e você acompanha o resultado na aba “Acompanhar”.' },
+    answer: 'Para pedir um empréstimo, entre na área do cliente e toque em “Solicitar”: são 3 passos — 1) seus dados e o valor (de R$ 10,00 a R$ 500,00, parcelas diárias de 5 a 60), 2) os documentos guiados um por vez (documento de identificação com foto — RG ou CNH, comprovante de endereço e selfie segurando o documento) e 3) a revisão com a simulação antes de enviar. Informe também a chave Pix para o depósito. O pedido vai para a análise do administrador e você acompanha o resultado na aba “Acompanhar”.' },
   { key: 'juros', topic: 'Juros e parcelas',
     keywords: 'juros,parcela,taxa,quanto custa,simular,simulacao,valor da parcela',
     answer: 'Os juros são de 7% sobre o valor total em cada parcela. A parcela é calculada assim: (valor total ÷ nº de parcelas) + 7% do valor total. Exemplo: R$ 100,00 em 5 parcelas = R$ 27,00 por parcela, total de R$ 135,00. As parcelas são diárias.' },
@@ -419,13 +429,13 @@ const DEFAULT_SUPPORT_ANSWERS = [
     answer: 'Para pagar uma parcela, abra a aba “Acompanhar”, toque em “Pagar via Pix” na parcela e copie o código Pix ou use o QR Code. Você também pode pagar por boleto. Depois do pagamento, a baixa aparece na sua área do cliente.' },
   { key: 'prazo', topic: 'Prazo de análise e aprovação',
     keywords: 'aprova,analise,prazo,demora,quando,aprovacao,analisado',
-    answer: 'A análise é feita pelo administrador: ele confere seus dados, o comprovante de endereço e o documento de identificação e aprova ou recusa o pedido. Assim que a análise termina, o resultado aparece na aba “Acompanhar”. Se aprovado, o valor é enviado para a sua chave Pix.' },
+    answer: 'A análise é feita pelo administrador: ele confere seus dados, o comprovante de endereço, o documento de identificação e a selfie com o documento e aprova ou recusa o pedido. Assim que a análise termina, o resultado aparece na aba “Acompanhar”. Se aprovado, o valor é enviado para a sua chave Pix.' },
   { key: 'limite', topic: 'Limite de crédito',
     keywords: 'limite,credito,aprovado,quanto posso pedir',
     answer: 'O limite de crédito é definido pelo administrador na análise de cada cliente, de R$ 10,00 a R$ 500,00. Você só consegue pedir até o seu limite aprovado, que aparece na sua área do cliente. Se ainda não tiver limite, sua análise está em andamento.' },
   { key: 'documentos', topic: 'Documentos necessários',
     keywords: 'documento,comprovante,endereco,conta,banco,preciso de que,rg,cpf',
-    answer: 'Para pedir um empréstimo você precisa de: CPF válido, e-mail, telefone com DDD, endereço completo com comprovante de endereço (foto ou PDF), documento de identificação com foto (RG ou CNH) e chave Pix para o depósito. Seus dados ficam salvos e já vêm preenchidos na próxima solicitação.' },
+    answer: 'Para pedir um empréstimo você precisa de: CPF válido, e-mail, telefone com DDD, endereço completo e 3 documentos — documento de identificação com foto (RG ou CNH, foto legível), comprovante de endereço recente no seu nome (foto ou PDF) e uma selfie segurando o documento, com o rosto visível — além da chave Pix para o depósito. Os documentos são pedidos um por vez, com as regras de cada um na tela. Seus dados e documentos ficam salvos e já vêm preenchidos na próxima solicitação.' },
   { key: 'aprovado', topic: 'Falar sobre um empréstimo aprovado',
     keywords: 'aprovado,recebi,deposito,recebi o valor,emprestimo aprovado,caiu,liberado',
     answer: 'Quando seu empréstimo é aprovado, o valor é enviado para a sua chave Pix informada no pedido. O administrador pode aprovar um valor maior ou menor que o pedido, dentro de R$ 10,00 a R$ 500,00 — nesse caso, você vê o valor solicitado e o valor aprovado na aba “Acompanhar” e escolhe aceitar o valor aprovado ou recusar a contraproposta. Se recusar, o pedido é cancelado e nenhum valor é enviado; se aceitar, o empréstimo é criado com o valor aprovado e as parcelas escolhidas.' },
@@ -440,7 +450,7 @@ const DEFAULT_SUPPORT_ANSWERS = [
     answer: 'Para pedir a devolução de um valor pago, toque no assunto “Devolução de valores / estorno” aqui no chat, escolha a parcela paga e informe o motivo. O pedido fica pendente para o administrador analisar: ele aprova ou recusa. Se aprovar, o estorno é feito no Asaas para o mesmo Pix usado no pagamento e o valor sai do caixa; se o estorno falhar (por exemplo, sem chave do Asaas configurada), o administrador é avisado e o pedido fica como erro para ele resolver. Você acompanha o estado do pedido aqui no chat e na aba “Acompanhar”.' },
   { key: 'pedido-chat', topic: 'Fazer um pedido',
     keywords: 'fazer pedido,pedir pelo chat,pedido no chat,novo pedido,quero pedir',
-    answer: 'Você pode pedir um empréstimo direto aqui no chat: toque no assunto “Fazer um pedido”, informe o valor de R$ 10,00 a R$ 500,00 e a quantidade de parcelas (5, 10, 13, 15, 20, 25 ou 30) e veja a prévia da parcela e do total antes de enviar. Os juros são os mesmos: 7% sobre o valor total em cada parcela (exemplo: R$ 100,00 em 5 parcelas = R$ 27,00 por parcela). O pedido usa os dados, o comprovante e a chave Pix já salvos no seu cadastro e aparece para o administrador, que é avisado e faz a análise.' },
+    answer: 'Você pode pedir um empréstimo direto aqui no chat: toque no assunto “Fazer um pedido”, informe o valor de R$ 10,00 a R$ 500,00 e a quantidade de parcelas (5, 10, 13, 15, 20, 25 ou 30) e veja a prévia da parcela e do total antes de enviar. Os juros são os mesmos: 7% sobre o valor total em cada parcela (exemplo: R$ 100,00 em 5 parcelas = R$ 27,00 por parcela). O pedido usa os dados, os documentos (comprovante, documento de identificação e selfie) e a chave Pix já salvos no seu cadastro e aparece para o administrador, que é avisado e faz a análise.' },
 ];
 const SUPPORT_FALLBACK = 'Desculpe, não encontrei uma resposta exata para isso. Você pode escolher um dos assuntos abaixo ou tentar perguntar de outra forma: Como pedir um empréstimo; Juros e parcelas; Como pagar a parcela por Pix; Prazo de análise e aprovação; Limite de crédito; Documentos necessários; Empréstimo aprovado; Senha e conta; Cancelar empréstimo; Devolução de valores / estorno; Fazer um pedido.';
 async function seedSupportAnswers() {
@@ -460,9 +470,18 @@ async function migrateSupportAnswers() {
   // pelo texto atual (o da correção da contraproposta entrou na lista de
   // 'aprovado' junto com o texto anterior a ele).
   const oldAnswers = {
-    pedir: ['Para pedir um empréstimo, entre na área do cliente, toque em “Solicitar” e informe o valor de R$ 10,00 a R$ 500,00, o número de parcelas diárias (de 5 a 60), seu endereço completo com comprovante e a conta ou chave Pix para o depósito. O pedido vai para a análise do administrador e você acompanha o resultado na aba “Acompanhar”.'],
-    prazo: ['A análise é feita pelo administrador: ele confere seus dados, o comprovante de endereço e a conta para depósito e aprova ou recusa o pedido. Assim que a análise termina, o resultado aparece na aba “Acompanhar”. Se aprovado, o valor é enviado para a sua conta ou chave Pix.'],
-    documentos: ['Para pedir um empréstimo você precisa de: CPF válido, e-mail, telefone com DDD, endereço completo com comprovante de endereço (foto ou PDF) e conta bancária com chave Pix para o depósito. Seus dados ficam salvos e já vêm preenchidos na próxima solicitação.'],
+    pedir: [
+      'Para pedir um empréstimo, entre na área do cliente, toque em “Solicitar” e informe o valor de R$ 10,00 a R$ 500,00, o número de parcelas diárias (de 5 a 60), seu endereço completo com comprovante e a conta ou chave Pix para o depósito. O pedido vai para a análise do administrador e você acompanha o resultado na aba “Acompanhar”.',
+      'Para pedir um empréstimo, entre na área do cliente, toque em “Solicitar” e informe o valor de R$ 10,00 a R$ 500,00, o número de parcelas diárias (de 5 a 60), seu endereço completo com comprovante, o documento de identificação com foto (RG ou CNH) e a chave Pix para o depósito. O pedido vai para a análise do administrador e você acompanha o resultado na aba “Acompanhar”.',
+    ],
+    prazo: [
+      'A análise é feita pelo administrador: ele confere seus dados, o comprovante de endereço e a conta para depósito e aprova ou recusa o pedido. Assim que a análise termina, o resultado aparece na aba “Acompanhar”. Se aprovado, o valor é enviado para a sua conta ou chave Pix.',
+      'A análise é feita pelo administrador: ele confere seus dados, o comprovante de endereço e o documento de identificação e aprova ou recusa o pedido. Assim que a análise termina, o resultado aparece na aba “Acompanhar”. Se aprovado, o valor é enviado para a sua chave Pix.',
+    ],
+    documentos: [
+      'Para pedir um empréstimo você precisa de: CPF válido, e-mail, telefone com DDD, endereço completo com comprovante de endereço (foto ou PDF) e conta bancária com chave Pix para o depósito. Seus dados ficam salvos e já vêm preenchidos na próxima solicitação.',
+      'Para pedir um empréstimo você precisa de: CPF válido, e-mail, telefone com DDD, endereço completo com comprovante de endereço (foto ou PDF), documento de identificação com foto (RG ou CNH) e chave Pix para o depósito. Seus dados ficam salvos e já vêm preenchidos na próxima solicitação.',
+    ],
     aprovado: [
       'Quando seu empréstimo é aprovado, o valor é enviado para a sua conta ou chave Pix informada no pedido. O administrador pode aprovar um valor maior ou menor que o pedido, dentro de R$ 10,00 a R$ 500,00 — nesse caso, você vê o valor solicitado e o valor aprovado na aba “Acompanhar”, e as parcelas já são calculadas com o valor aprovado.',
       'Quando seu empréstimo é aprovado, o valor é enviado para a sua chave Pix informada no pedido. O administrador pode aprovar um valor maior ou menor que o pedido, dentro de R$ 10,00 a R$ 500,00 — nesse caso, você vê o valor solicitado e o valor aprovado na aba “Acompanhar”, escolhe o valor que quer receber e as parcelas são calculadas com o valor escolhido.',
@@ -665,6 +684,11 @@ function saveProof(proof) {
 function saveIdDocument(doc) {
   return saveUpload(doc, 'Documento de identificação');
 }
+// Selfie com o documento (prova de identidade), nos mesmos moldes
+// (coluna selfie_data).
+function saveSelfie(doc) {
+  return saveUpload(doc, 'Selfie com o documento');
+}
 // Serve um arquivo guardado no banco (base64).
 function sendFile(res, data, mimetype, filename) {
   if (!data) { sendError(res, 404, 'Arquivo não encontrado.'); return; }
@@ -685,6 +709,11 @@ function sendProof(res, row) {
 function sendIdDocument(res, row) {
   if (!row || !row.id_document_data) { sendError(res, 404, 'Nenhum documento de identificação salvo.'); return; }
   sendFile(res, row.id_document_data, row.id_document_mimetype, row.id_document_filename || 'documento');
+}
+// Serve a selfie com o documento guardada no banco (base64).
+function sendSelfie(res, row) {
+  if (!row || !row.selfie_data) { sendError(res, 404, 'Nenhuma selfie com o documento salva.'); return; }
+  sendFile(res, row.selfie_data, row.selfie_mimetype, row.selfie_filename || 'selfie');
 }
 
 // -------------------------------------------------------------------- Asaas
@@ -1202,6 +1231,8 @@ async function buildCustomerOverview(cpfRaw) {
       proofFileName: (profile && profile.proof_filename) || (lastApp && lastApp.proof_filename) || null,
       hasIdDocument: !!((profile && profile.id_document_data) || (lastApp && lastApp.id_document_data)),
       idDocumentFileName: (profile && profile.id_document_filename) || (lastApp && lastApp.id_document_filename) || null,
+      hasSelfie: !!((profile && profile.selfie_data) || (lastApp && lastApp.selfie_data)),
+      selfieFileName: (profile && profile.selfie_filename) || (lastApp && lastApp.selfie_filename) || null,
     },
     asaas: {
       connected: asaasConnected,
@@ -1419,6 +1450,7 @@ route('GET', '/api/my-account', async (req, res) => {
       birthDate: profile.birth_date || null,
       hasProof: !!(profile.proof_data || profile.proof_path), proofFileName: profile.proof_filename,
       hasIdDocument: !!profile.id_document_data, idDocumentFileName: profile.id_document_filename,
+      hasSelfie: !!profile.selfie_data, selfieFileName: profile.selfie_filename,
     } : null,
     applications: apps.map((a) => {
       // Parcelas efetivas do pedido aprovado: as parcelas escolhidas na
@@ -1547,6 +1579,10 @@ route('POST', '/api/update-client-profile', async (req, res) => {
   if (b.idDocument) {
     try { idDocument = saveIdDocument(b.idDocument); } catch (e) { return sendError(res, 400, e.message); }
   }
+  let selfie = null;
+  if (b.selfie) {
+    try { selfie = saveSelfie(b.selfie); } catch (e) { return sendError(res, 400, e.message); }
+  }
   const old = await profileRow(c.id);
   // Data de nascimento: o cliente pode completar (perfil antigo, sem a
   // data) ou corrigir. Quando enviada, é validada como no cadastro.
@@ -1573,13 +1609,17 @@ route('POST', '/api/update-client-profile', async (req, res) => {
     id_document_data: idDocument ? idDocument.data : (old && old.id_document_data),
     id_document_filename: idDocument ? idDocument.filename : (old && old.id_document_filename),
     id_document_mimetype: idDocument ? idDocument.mimetype : (old && old.id_document_mimetype),
+    selfie_data: selfie ? selfie.data : (old && old.selfie_data),
+    selfie_filename: selfie ? selfie.filename : (old && old.selfie_filename),
+    selfie_mimetype: selfie ? selfie.mimetype : (old && old.selfie_mimetype),
   };
   if (!row.pix_key) return sendError(res, 400, 'Informe a chave Pix para o depósito.');
   await db.prepare(`INSERT INTO client_profiles (client_account_id, birth_date, address_cep, address_street, address_number,
     address_complement, address_neighborhood, address_city, address_state,
     pix_key, proof_path, proof_data, proof_filename, proof_mimetype,
-    id_document_data, id_document_filename, id_document_mimetype, updated_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    id_document_data, id_document_filename, id_document_mimetype,
+    selfie_data, selfie_filename, selfie_mimetype, updated_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(client_account_id) DO UPDATE SET birth_date = excluded.birth_date,
     address_cep = excluded.address_cep,
     address_street = excluded.address_street, address_number = excluded.address_number,
@@ -1590,11 +1630,14 @@ route('POST', '/api/update-client-profile', async (req, res) => {
     proof_filename = excluded.proof_filename, proof_mimetype = excluded.proof_mimetype,
     id_document_data = excluded.id_document_data,
     id_document_filename = excluded.id_document_filename, id_document_mimetype = excluded.id_document_mimetype,
+    selfie_data = excluded.selfie_data,
+    selfie_filename = excluded.selfie_filename, selfie_mimetype = excluded.selfie_mimetype,
     updated_at = excluded.updated_at`)
     .run(c.id, row.birth_date, row.address_cep, row.address_street, row.address_number, row.address_complement,
       row.address_neighborhood, row.address_city, row.address_state,
       row.pix_key, row.proof_path, row.proof_data, row.proof_filename,
-      row.proof_mimetype, row.id_document_data, row.id_document_filename, row.id_document_mimetype, nowISO());
+      row.proof_mimetype, row.id_document_data, row.id_document_filename, row.id_document_mimetype,
+      row.selfie_data, row.selfie_filename, row.selfie_mimetype, nowISO());
   // Sincronização aguardada (await): sem await, na Vercel serverless a
   // migração para o Asaas podia ser interrompida quando a resposta era
   // enviada. Erros não travam a atualização do perfil.
@@ -1608,7 +1651,7 @@ route('POST', '/api/update-client-profile', async (req, res) => {
       pix_key: row.pix_key,
     });
   } catch {}
-  sendJSON(res, 200, { ok: true, profile: { ...row, birthDate: row.birth_date, hasProof: !!(row.proof_data || row.proof_path), hasIdDocument: !!row.id_document_data } });
+  sendJSON(res, 200, { ok: true, profile: { ...row, birthDate: row.birth_date, hasProof: !!(row.proof_data || row.proof_path), hasIdDocument: !!row.id_document_data, hasSelfie: !!row.selfie_data } });
 });
 
 route('GET', '/api/my-proof', async (req, res) => {
@@ -1623,6 +1666,13 @@ route('GET', '/api/my-id-document', async (req, res) => {
   const p = await profileRow(c.id);
   if (!p || !p.id_document_data) return sendError(res, 404, 'Nenhum documento de identificação salvo.');
   sendIdDocument(res, p);
+});
+
+route('GET', '/api/my-selfie', async (req, res) => {
+  const c = await clientFromSession(req, res); if (!c) return;
+  const p = await profileRow(c.id);
+  if (!p || !p.selfie_data) return sendError(res, 404, 'Nenhuma selfie com o documento salva.');
+  sendSelfie(res, p);
 });
 
 route('POST', '/api/update-client-account', async (req, res) => {
@@ -1737,17 +1787,29 @@ route('POST', '/api/submit-application', async (req, res) => {
   } else {
     return sendError(res, 400, 'Envie o documento de identificação com foto (RG ou CNH).');
   }
+  // Selfie com o documento: cliente antigo, sem a selfie salva, precisa
+  // enviar aqui no pedido (ou completar antes em "Meus dados").
+  let selfie = null;
+  if (b.selfie) {
+    try { selfie = saveSelfie(b.selfie); } catch (e) { return sendError(res, 400, e.message); }
+  } else if (profile && profile.selfie_data) {
+    selfie = { data: profile.selfie_data, filename: profile.selfie_filename, mimetype: profile.selfie_mimetype };
+  } else {
+    return sendError(res, 400, 'Envie a selfie segurando o documento, com o rosto visível. Você pode enviar aqui no pedido ou completar em “Meus dados”.');
+  }
   const info = await db.prepare(`INSERT INTO loan_applications
     (client_account_id, full_name, cpf, email, phone, address_cep, address_street, address_number,
      address_complement, address_neighborhood, address_city, address_state, proof_path, proof_data, proof_filename,
      proof_mimetype, id_document_data, id_document_filename, id_document_mimetype,
+     selfie_data, selfie_filename, selfie_mimetype,
      bank_name, bank_agency, bank_account, bank_account_type, pix_key, amount, installments,
      status, created_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', '', '', 'corrente', ?, ?, ?, 'pending', ?)`)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', '', '', 'corrente', ?, ?, ?, 'pending', ?)`)
     .run(account ? account.id : null, fullName, cpf, email, phone, address.cep, address.street,
       address.number, address.complement, address.neighborhood, address.city, address.state,
       proof.filename, proof.data, proof.filename, proof.mimetype,
       idDocument.data, idDocument.filename, idDocument.mimetype,
+      selfie.data, selfie.filename, selfie.mimetype,
       pixKey, amount, installments, nowISO());
   const appId = Number(info.lastInsertRowid);
   // Salva/atualiza o perfil do cliente com os dados da solicitação.
@@ -1755,8 +1817,9 @@ route('POST', '/api/submit-application', async (req, res) => {
     await db.prepare(`INSERT INTO client_profiles (client_account_id, birth_date, address_cep, address_street, address_number,
       address_complement, address_neighborhood, address_city, address_state,
       pix_key, proof_path, proof_data, proof_filename, proof_mimetype,
-      id_document_data, id_document_filename, id_document_mimetype, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      id_document_data, id_document_filename, id_document_mimetype,
+      selfie_data, selfie_filename, selfie_mimetype, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(client_account_id) DO UPDATE SET birth_date = excluded.birth_date,
       address_cep = excluded.address_cep,
       address_street = excluded.address_street, address_number = excluded.address_number,
@@ -1767,11 +1830,14 @@ route('POST', '/api/submit-application', async (req, res) => {
       proof_filename = excluded.proof_filename, proof_mimetype = excluded.proof_mimetype,
       id_document_data = excluded.id_document_data,
       id_document_filename = excluded.id_document_filename, id_document_mimetype = excluded.id_document_mimetype,
+      selfie_data = excluded.selfie_data,
+      selfie_filename = excluded.selfie_filename, selfie_mimetype = excluded.selfie_mimetype,
       updated_at = excluded.updated_at`)
       .run(account.id, birthDate, address.cep, address.street, address.number, address.complement,
         address.neighborhood, address.city, address.state,
         pixKey, proof.filename, proof.data, proof.filename, proof.mimetype,
-        idDocument.data, idDocument.filename, idDocument.mimetype, nowISO());
+        idDocument.data, idDocument.filename, idDocument.mimetype,
+        selfie.data, selfie.filename, selfie.mimetype, nowISO());
   }
   // Sincronização aguardada (await): sem await, na Vercel serverless a
   // migração para o Asaas podia ser interrompida quando a resposta era
@@ -1866,12 +1932,13 @@ async function clientPaidInstallmentsForChat(client) {
 }
 
 function profileMissingItems(profile) {
-  if (!profile) return ['endereço completo', 'chave Pix', 'comprovante de endereço', 'documento de identificação', 'data de nascimento'];
+  if (!profile) return ['endereço completo', 'chave Pix', 'comprovante de endereço', 'documento de identificação', 'selfie com o documento', 'data de nascimento'];
   const missing = [];
   if (!profile.address_cep || !profile.address_street || !profile.address_number || !profile.address_neighborhood || !profile.address_city || !profile.address_state) missing.push('endereço completo');
   if (!profile.pix_key) missing.push('chave Pix');
   if (!(profile.proof_data || profile.proof_path)) missing.push('comprovante de endereço');
   if (!profile.id_document_data) missing.push('documento de identificação');
+  if (!profile.selfie_data) missing.push('selfie com o documento');
   if (!profile.birth_date) missing.push('data de nascimento');
   return missing;
 }
@@ -2027,13 +2094,15 @@ route('POST', '/api/support/order', async (req, res) => {
     (client_account_id, full_name, cpf, email, phone, address_cep, address_street, address_number,
      address_complement, address_neighborhood, address_city, address_state, proof_path, proof_data, proof_filename,
      proof_mimetype, id_document_data, id_document_filename, id_document_mimetype,
+     selfie_data, selfie_filename, selfie_mimetype,
      bank_name, bank_agency, bank_account, bank_account_type, pix_key, amount, installments,
      status, source, created_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', '', '', 'corrente', ?, ?, ?, 'pending', 'chat', ?)`)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', '', '', 'corrente', ?, ?, ?, 'pending', 'chat', ?)`)
     .run(c.id, c.name, c.cpf, c.email, c.phone, profile.address_cep, profile.address_street,
       profile.address_number, profile.address_complement, profile.address_neighborhood, profile.address_city, profile.address_state,
       profile.proof_filename, profile.proof_data, profile.proof_filename, profile.proof_mimetype,
       profile.id_document_data, profile.id_document_filename, profile.id_document_mimetype,
+      profile.selfie_data, profile.selfie_filename, profile.selfie_mimetype,
       profile.pix_key, amount, installments, nowISO());
   const appId = Number(info.lastInsertRowid);
   // Sincronização aguardada (await): sem await, na Vercel serverless a
@@ -2314,6 +2383,7 @@ route('GET', '/api/applications', async (req, res) => {
     totalToPay: round2(clientInstallment(x.amount, x.installments) * x.installments),
     hasProof: !!(x.proof_data || x.proof_path),
     hasIdDocument: !!x.id_document_data,
+    hasSelfie: !!x.selfie_data,
   }));
   const unseenPending = (await db.prepare("SELECT COUNT(*) AS n FROM loan_applications WHERE status = 'pending' AND (seen_by_admin IS NULL OR seen_by_admin = 0)").get()).n;
   const unseenChatOrders = (await db.prepare("SELECT COUNT(*) AS n FROM loan_applications WHERE status = 'pending' AND source = 'chat' AND (seen_by_admin IS NULL OR seen_by_admin = 0)").get()).n;
@@ -2336,6 +2406,7 @@ route('GET', '/api/application/:id', async (req, res, params) => {
       totalToPay: round2(clientInstallment(app.amount, app.installments) * app.installments),
       hasProof: !!(app.proof_data || app.proof_path),
       hasIdDocument: !!app.id_document_data,
+      hasSelfie: !!app.selfie_data,
     },
     transfers,
   });
@@ -2353,6 +2424,13 @@ route('GET', '/api/application/:id/id-document', async (req, res, params) => {
   const app = await db.prepare('SELECT * FROM loan_applications WHERE id = ?').get(params.id);
   if (!app || !app.id_document_data) return sendError(res, 404, 'Documento de identificação não encontrado.');
   sendIdDocument(res, app);
+});
+
+route('GET', '/api/application/:id/selfie', async (req, res, params) => {
+  const a = await adminFromSession(req, res); if (!a) return;
+  const app = await db.prepare('SELECT * FROM loan_applications WHERE id = ?').get(params.id);
+  if (!app || !app.selfie_data) return sendError(res, 404, 'Selfie com o documento não encontrada.');
+  sendSelfie(res, app);
 });
 
 // Comprovante de endereço do cliente na ficha (perfil ou último pedido).
@@ -2377,6 +2455,18 @@ route('GET', '/api/admin/id-document/:cpf', async (req, res, params) => {
   const lastApp = await db.prepare('SELECT * FROM loan_applications WHERE cpf = ? AND id_document_data IS NOT NULL ORDER BY id DESC LIMIT 1').get(cpf);
   if (lastApp && lastApp.id_document_data) return sendIdDocument(res, lastApp);
   return sendError(res, 404, 'Documento de identificação não encontrado.');
+});
+
+// Selfie com o documento do cliente na ficha (perfil ou último pedido).
+route('GET', '/api/admin/selfie/:cpf', async (req, res, params) => {
+  const a = await adminFromSession(req, res); if (!a) return;
+  const cpf = digits(params.cpf);
+  const account = await db.prepare('SELECT * FROM client_accounts WHERE cpf = ?').get(cpf);
+  const profile = account ? await profileRow(account.id) : null;
+  if (profile && profile.selfie_data) return sendSelfie(res, profile);
+  const lastApp = await db.prepare('SELECT * FROM loan_applications WHERE cpf = ? AND selfie_data IS NOT NULL ORDER BY id DESC LIMIT 1').get(cpf);
+  if (lastApp && lastApp.selfie_data) return sendSelfie(res, lastApp);
+  return sendError(res, 404, 'Selfie com o documento não encontrada.');
 });
 
 // Cria o empréstimo a partir de um pedido aprovado, com o valor aprovado

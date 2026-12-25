@@ -101,8 +101,9 @@ function startServer(extraEnv) {
     addressCity: 'Surubim', addressState: 'PE', pixKey: 'maria@teste.com',
     proof: { dataBase64: PNG_1X1, mimeType: 'image/png', fileName: 'comprovante.png' },
     idDocument: { dataBase64: PNG_1X1, mimeType: 'image/png', fileName: 'rg.png' },
+    selfie: { dataBase64: PNG_1X1, mimeType: 'image/png', fileName: 'selfie.png' },
   }) }, clientToken);
-  check('update-profile com comprovante e documento', r.status === 200 && r.data.ok && r.data.profile.hasProof === true && r.data.profile.hasIdDocument === true, r.data);
+  check('update-profile com comprovante, documento e selfie', r.status === 200 && r.data.ok && r.data.profile.hasProof === true && r.data.profile.hasIdDocument === true && r.data.profile.hasSelfie === true, r.data);
   // baixar o comprovante de volta e comparar os bytes
   const pr = await fetch(BASE + '/api/my-proof', { headers: { Authorization: 'Bearer ' + clientToken } });
   const buf = Buffer.from(await pr.arrayBuffer());
@@ -110,6 +111,9 @@ function startServer(extraEnv) {
   const prId = await fetch(BASE + '/api/my-id-document', { headers: { Authorization: 'Bearer ' + clientToken } });
   const bufId = Buffer.from(await prId.arrayBuffer());
   check('my-id-document devolve os mesmos bytes', prId.status === 200 && bufId.equals(PNG_BUF), { status: prId.status, len: bufId.length });
+  const prSel = await fetch(BASE + '/api/my-selfie', { headers: { Authorization: 'Bearer ' + clientToken } });
+  const bufSel = Buffer.from(await prSel.arrayBuffer());
+  check('my-selfie devolve os mesmos bytes', prSel.status === 200 && bufSel.equals(PNG_BUF), { status: prSel.status, len: bufSel.length });
 
   console.log('== 4. pedido R$ 100 em 5x ==');
   // Validação do cadastro: sem chave Pix e sem documento de identificação
@@ -124,11 +128,14 @@ function startServer(extraEnv) {
     addressCity: 'Surubim', addressState: 'PE',
     proof: { dataBase64: PNG_1X1, mimeType: 'image/png', fileName: 'comprovante.png' },
     idDocument: { dataBase64: PNG_1X1, mimeType: 'image/png', fileName: 'rg.png' },
+    selfie: { dataBase64: PNG_1X1, mimeType: 'image/png', fileName: 'selfie.png' },
   };
   r = await api('/api/submit-application', { method: 'POST', body: JSON.stringify({ ...appBody2, pixKey: '' }) }, client2Token);
   check('pedido sem chave Pix é recusado', r.status === 400, r.data);
   r = await api('/api/submit-application', { method: 'POST', body: JSON.stringify({ ...appBody2, pixKey: 'joao@teste.com', idDocument: undefined }) }, client2Token);
   check('pedido sem documento de identificação é recusado', r.status === 400, r.data);
+  r = await api('/api/submit-application', { method: 'POST', body: JSON.stringify({ ...appBody2, pixKey: 'joao@teste.com', selfie: undefined }) }, client2Token);
+  check('pedido sem selfie (cliente sem selfie salva) é recusado', r.status === 400 && /selfie/i.test(r.data.error || ''), r.data);
   r = await api('/api/update-client-profile', { method: 'POST', body: JSON.stringify({ addressCep: '55700000', addressStreet: 'Rua Teste', addressNumber: '10', addressNeighborhood: 'Centro', addressCity: 'Surubim', addressState: 'PE' }) }, client2Token);
   check('salvar perfil sem chave Pix é recusado', r.status === 400, r.data);
   r = await api('/api/submit-application', { method: 'POST', body: JSON.stringify({
@@ -138,6 +145,7 @@ function startServer(extraEnv) {
     addressCity: 'Surubim', addressState: 'PE', pixKey: 'maria@teste.com',
     proof: { dataBase64: PNG_1X1, mimeType: 'image/png', fileName: 'comprovante.png' },
     idDocument: { dataBase64: PNG_1X1, mimeType: 'image/png', fileName: 'rg.png' },
+    selfie: { dataBase64: PNG_1X1, mimeType: 'image/png', fileName: 'selfie.png' },
   }) }, clientToken);
   check('submit-application ok', r.status === 200 && r.data.ok, r.data);
   check('parcela R$ 100/5x = R$ 27,00', r.data.installmentAmount === 27, r.data);
@@ -214,6 +222,7 @@ function startServer(extraEnv) {
   r = await api('/api/support/message', { method: 'POST', body: JSON.stringify({ message: 'quais documentos preciso para pedir?' }) }, clientToken);
   check('resposta de documentos menciona RG/CNH', r.status === 200 && r.data.reply.includes('RG'), r.data);
   check('resposta de documentos menciona chave Pix', r.data.reply.includes('chave Pix'), r.data);
+  check('resposta de documentos menciona a selfie com o documento', /selfie/i.test(r.data.reply), r.data);
   check('resposta de documentos não menciona conta bancária', !r.data.reply.includes('conta bancária'), r.data);
   r = await api('/api/support/message', { method: 'POST', body: JSON.stringify({ topic: 'aprovado' }) }, clientToken);
   check('resposta sobre aprovação menciona que recusar cancela o pedido', r.status === 200 && r.data.reply.includes('recusar') && r.data.reply.includes('cancelado'), r.data);
@@ -239,6 +248,14 @@ function startServer(extraEnv) {
   const prId3 = await fetch(BASE + '/api/admin/id-document/11144477735', { headers: { Authorization: 'Bearer ' + adminToken } });
   const bufId3 = Buffer.from(await prId3.arrayBuffer());
   check('admin baixa documento pela ficha do cliente (mesmos bytes)', prId3.status === 200 && bufId3.equals(PNG_BUF), { status: prId3.status });
+  const prSel2 = await fetch(BASE + '/api/application/' + appId2 + '/selfie', { headers: { Authorization: 'Bearer ' + adminToken } });
+  const bufSel2 = Buffer.from(await prSel2.arrayBuffer());
+  check('admin baixa selfie do pedido (mesmos bytes, reutilizada do perfil)', prSel2.status === 200 && bufSel2.equals(PNG_BUF), { status: prSel2.status });
+  const prSel3 = await fetch(BASE + '/api/admin/selfie/11144477735', { headers: { Authorization: 'Bearer ' + adminToken } });
+  const bufSel3 = Buffer.from(await prSel3.arrayBuffer());
+  check('admin baixa selfie pela ficha do cliente (mesmos bytes)', prSel3.status === 200 && bufSel3.equals(PNG_BUF), { status: prSel3.status });
+  r = await api('/api/application/' + appId2, { method: 'GET' }, adminToken);
+  check('detalhe do pedido traz hasSelfie=true', r.data.application.hasSelfie === true, r.data.application.hasSelfie);
   r = await api('/api/cancel-loan', { method: 'POST', body: JSON.stringify({ loanId: loanId2 }) }, adminToken);
   check('cancel-loan ok', r.status === 200 && r.data.status === 'cancelled', r.data);
   r = await api('/api/generate-charge', { method: 'POST', body: JSON.stringify({ loanId: loanId2, installment: 1, method: 'pix' }) }, adminToken);
@@ -397,9 +414,12 @@ function startServer(extraEnv) {
   const prId4 = await fetch(BASE + '/api/my-id-document', { headers: { Authorization: 'Bearer ' + clientToken } });
   const bufId4 = Buffer.from(await prId4.arrayBuffer());
   check('documento de identificação sobrevive ao reinício', prId4.status === 200 && bufId4.equals(PNG_BUF), { status: prId4.status });
+  const prSel4 = await fetch(BASE + '/api/my-selfie', { headers: { Authorization: 'Bearer ' + clientToken } });
+  const bufSel4 = Buffer.from(await prSel4.arrayBuffer());
+  check('selfie sobrevive ao reinício', prSel4.status === 200 && bufSel4.equals(PNG_BUF), { status: prSel4.status });
   r = await api('/api/my-account', { method: 'GET' }, clientToken);
   check('perfil sem campos de conta bancária', r.status === 200 && r.data.profile && !('bankName' in r.data.profile) && !('bankAccount' in r.data.profile), r.data.profile);
-  check('perfil tem chave Pix e documento', r.data.profile.pixKey === 'maria@teste.com' && r.data.profile.hasIdDocument === true, r.data.profile);
+  check('perfil tem chave Pix, documento e selfie', r.data.profile.pixKey === 'maria@teste.com' && r.data.profile.hasIdDocument === true && r.data.profile.hasSelfie === true, r.data.profile);
 
   console.log('== 14. handler serverless (api/index.js) em processo separado ==');
   const { execFile } = require('node:child_process');
@@ -596,6 +616,7 @@ function startServer(extraEnv) {
   r = await api('/api/applications', { method: 'GET' }, adminToken);
   const chatApp = (r.data.applications || []).find((a) => a.id === chatAppId);
   check('admin vê o pedido feito pelo chat', chatApp && chatApp.source === 'chat', chatApp);
+  check('pedido do chat traz a selfie salva (hasSelfie)', chatApp && chatApp.hasSelfie === true, chatApp && chatApp.hasSelfie);
   check('pedido do chat começa como não visto', chatApp && chatApp.seenByAdmin === false, chatApp);
   check('contagem de pedidos não vistos inclui o pedido do chat', r.data.unseenPending === 1 && r.data.unseenChatOrders === 1, { unseenPending: r.data.unseenPending, unseenChatOrders: r.data.unseenChatOrders });
   r = await api('/api/summary', { method: 'GET' }, adminToken);
@@ -620,6 +641,7 @@ function startServer(extraEnv) {
     addressCity: 'Surubim', addressState: 'PE', pixKey: 'ana.teste@teste.com',
     proof: { dataBase64: PNG_1X1, mimeType: 'image/png', fileName: 'comprovante.png' },
     idDocument: { dataBase64: PNG_1X1, mimeType: 'image/png', fileName: 'rg.png' },
+    selfie: { dataBase64: PNG_1X1, mimeType: 'image/png', fileName: 'selfie.png' },
   }) }, anaNascToken);
   check('perfil da Ana salvo', r.status === 200 && r.data.ok, r.data);
   r = await api('/api/submit-application', { method: 'POST', body: JSON.stringify({
@@ -665,6 +687,8 @@ function startServer(extraEnv) {
   check('Ana some da lista de clientes', !(r.data.customers || []).some((c) => c.cpf === '98765432100'), (r.data.customers || []).map((c) => c.cpf));
   r = await api('/api/admin/customers/98765432100/overview', { method: 'GET' }, adminToken);
   check('ficha da Ana não existe mais (404)', r.status === 404, r.data);
+  const prSelAna = await fetch(BASE + '/api/admin/selfie/98765432100', { headers: { Authorization: 'Bearer ' + adminToken } });
+  check('selfie da Ana é apagada junto com o cliente (404)', prSelAna.status === 404, { status: prSelAna.status });
   r = await api('/api/admin/support-chats', { method: 'GET' }, adminToken);
   check('conversa da Ana some do atendimento', !(r.data.chats || []).some((c) => c.clientCpf === '98765432100'), (r.data.chats || []).map((c) => c.clientCpf));
   r = await api('/api/my-account', { method: 'GET' }, anaNascToken);
@@ -691,6 +715,7 @@ function startServer(extraEnv) {
     addressCity: 'Surubim', addressState: 'PE', pixKey: 'carla@teste.com',
     proof: { dataBase64: PNG_1X1, mimeType: 'image/png', fileName: 'comprovante.png' },
     idDocument: { dataBase64: PNG_1X1, mimeType: 'image/png', fileName: 'rg.png' },
+    selfie: { dataBase64: PNG_1X1, mimeType: 'image/png', fileName: 'selfie.png' },
   }) }, carlaToken);
   check('perfil da Carla salvo', r.status === 200 && r.data.ok, r.data);
   async function carlaLoan(amount) {
@@ -731,6 +756,10 @@ function startServer(extraEnv) {
   check('frontend mostra parcela estornada', html2.includes('Estornada'), null);
   check('frontend tem exclusão de cliente', html2.includes('/api/delete-client') && html2.includes('Excluir cliente'), null);
   check('frontend tem limpar histórico de cancelados', html2.includes('Limpar histórico') && html2.includes('/api/delete-cancelled-loans'), null);
+  check('frontend tem solicitação em 3 passos (Dados, Documentos, Revisão)', html2.includes('Passo 1 de 3: Dados') && html2.includes('Passo 2 de 3: Documentos') && html2.includes('Passo 3 de 3: Revisão'), null);
+  check('frontend tem documentos guiados um por vez com progresso', html2.includes('Documento ${') && html2.includes('de ${total}') && html2.includes('Toque para enviar'), null);
+  check('frontend tem selfie com o documento (regras + dica de memória)', html2.includes('Selfie com o documento') && html2.includes('memória insuficiente') && html2.includes('f-selfie'), null);
+  check('frontend mostra selfie ao admin (pedido e ficha)', html2.includes('/selfie') && html2.includes('btn-ov-selfie'), null);
 
   console.log('== 18. consulta de crédito (Serasa via Asaas simulado) ==');
   // Asaas simulado em HTTP local: responde /myAccount (validação da chave),
@@ -989,6 +1018,7 @@ function startServer(extraEnv) {
     addressCep: '55700000', addressStreet: 'Rua A', addressNumber: '10', addressNeighborhood: 'Centro', addressCity: 'Surubim', addressState: 'PE',
     pixKey: 'joao@auditoria.test', proof: { dataBase64: PNG_1X1, mimeType: 'image/png', fileName: 'comp.png' },
     idDocument: { dataBase64: PNG_1X1, mimeType: 'image/png', fileName: 'rg.png' },
+    selfie: { dataBase64: PNG_1X1, mimeType: 'image/png', fileName: 'selfie.png' },
   }) }, joaoToken);
   check('perfil do Joao com comprovante e documento', r.status === 200 && r.data.ok, r.data);
   r = await api('/api/submit-application', { method: 'POST', body: JSON.stringify({
@@ -1141,6 +1171,7 @@ function startServer(extraEnv) {
     addressCep: '55700000', addressStreet: 'Rua B', addressNumber: '20', addressNeighborhood: 'Centro', addressCity: 'Surubim', addressState: 'PE',
     pixKey: '81992207503', proof: { dataBase64: PNG_1X1, mimeType: 'image/png', fileName: 'comp.png' },
     idDocument: { dataBase64: PNG_1X1, mimeType: 'image/png', fileName: 'rg.png' },
+    selfie: { dataBase64: PNG_1X1, mimeType: 'image/png', fileName: 'selfie.png' },
   }) }, pauloToken);
   check('perfil do Paulo com chave Pix telefone', r.status === 200 && r.data.ok, r.data);
   r = await api('/api/submit-application', { method: 'POST', body: JSON.stringify({
@@ -1211,6 +1242,7 @@ function startServer(extraEnv) {
     addressCep: '55700000', addressStreet: 'Rua C', addressNumber: '30', addressNeighborhood: 'Centro', addressCity: 'Surubim', addressState: 'PE',
     pixKey: ritaCpf, proof: { dataBase64: PNG_1X1, mimeType: 'image/png', fileName: 'comp.png' },
     idDocument: { dataBase64: PNG_1X1, mimeType: 'image/png', fileName: 'rg.png' },
+    selfie: { dataBase64: PNG_1X1, mimeType: 'image/png', fileName: 'selfie.png' },
   }) }, ritaToken);
   check('perfil da Rita com chave Pix CPF', r.status === 200 && r.data.ok, r.data);
   r = await api('/api/submit-application', { method: 'POST', body: JSON.stringify({
@@ -1311,6 +1343,7 @@ function startServer(extraEnv) {
     addressCep: '55700000', addressStreet: 'Rua D', addressNumber: '40', addressNeighborhood: 'Centro', addressCity: 'Surubim', addressState: 'PE',
     pixKey: 'antigo@teste.com', proof: { dataBase64: PNG_1X1, mimeType: 'image/png', fileName: 'comp.png' },
     idDocument: { dataBase64: PNG_1X1, mimeType: 'image/png', fileName: 'rg.png' },
+    selfie: { dataBase64: PNG_1X1, mimeType: 'image/png', fileName: 'selfie.png' },
   }) }, legacyToken);
   check('perfil do cliente antigo completo', r.status === 200 && r.data.ok, r.data);
   {

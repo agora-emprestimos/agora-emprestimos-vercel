@@ -1373,6 +1373,310 @@ function startServer(extraEnv) {
   check('frontend mostra data de nascimento e idade na ficha', html2.includes('Data de nascimento:') && html2.includes('anos)'), null);
   check('frontend pede a data no pedido quando falta', html2.includes('Complete sua data de nascimento'), null);
 
+  console.log('== 23. notificações por e-mail (Brevo simulado) ==');
+  // Brevo simulado: guarda cada e-mail "enviado" e pode ser colocado em
+  // modo de falha para provar que o fluxo principal não quebra.
+  const MOCK_BREVO_PORT = 3462;
+  const brevoState = { emails: [], fail: false };
+  const mockBrevo = http.createServer(async (req, res) => {
+    const u = new URL(req.url, 'http://127.0.0.1');
+    const send = (status, obj) => { res.writeHead(status, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(obj)); };
+    if (req.method === 'POST' && u.pathname === '/smtp/email') {
+      const body = await readJsonBody(req);
+      brevoState.emails.push({ apiKey: req.headers['api-key'], ...body });
+      if (brevoState.fail) return send(500, { code: 'internal_error', message: 'falha simulada' });
+      return send(201, { messageId: 'mock-brevo-' + brevoState.emails.length });
+    }
+    return send(404, { code: 'not_found' });
+  });
+  await new Promise((resolve) => mockBrevo.listen(MOCK_BREVO_PORT, '127.0.0.1', resolve));
+  server.kill('SIGTERM');
+  await new Promise((res2) => setTimeout(res2, 800));
+  server = await startServer({
+    ASAAS_BASE_URL: `http://127.0.0.1:${MOCK_MONEY_PORT}`,
+    BREVO_BASE_URL: `http://127.0.0.1:${MOCK_BREVO_PORT}`,
+  });
+  const emailsTo = (addr) => brevoState.emails.filter((e) => (e.to || []).some((t) => t.email === addr));
+  const lastSubjectTo = (addr) => { const l = emailsTo(addr); return l.length ? l[l.length - 1].subject : null; };
+
+  // Sem chave configurada: configuração mostra os padrões e nenhum
+  // e-mail é enviado, sem quebrar a solicitação.
+  r = await api('/api/admin/email-settings', { method: 'GET' }, adminToken);
+  check('email-settings sem chave: não configurada, padrões do negócio', r.status === 200 && r.data.settings.configured === false && r.data.settings.senderEmail === 'agoraemprestimos@yahoo.com' && r.data.settings.adminEmail === 'agoraemprestimos@yahoo.com', r.data);
+  r = await api('/api/admin/email-settings', { method: 'GET' }, legacyToken);
+  check('email-settings é só do administrador (cliente 403)', r.status === 403, r.data);
+  r = await api('/api/admin/email-settings/test', { method: 'POST', body: '{}' }, adminToken);
+  check('e-mail de teste sem chave é 400 orientando salvar antes', r.status === 400 && /Brevo/.test(r.data.error || ''), r.data);
+  const legacyApplication = (amount, installments) => api('/api/submit-application', { method: 'POST', body: JSON.stringify({
+    fullName: 'Seu Antigo', cpf: legacyCpf, email: 'antigo@teste.com', phone: '81993000007',
+    addressCep: '55700000', addressStreet: 'Rua D', addressNumber: '40', addressNeighborhood: 'Centro',
+    addressCity: 'Surubim', addressState: 'PE', pixKey: 'antigo@teste.com', amount, installments,
+  }) }, legacyToken);
+  r = await legacyApplication(100, 5);
+  check('pedido sem chave do Brevo continua ok', r.status === 200 && r.data.ok, r.data);
+  check('sem chave do Brevo nenhum e-mail é enviado', brevoState.emails.length === 0, brevoState.emails.length);
+  const appSemEmailId = r.data.id;
+
+  // Salvar a configuração exige a senha do administrador; a chave nunca
+  // volta por completo na leitura.
+  r = await api('/api/admin/email-settings', { method: 'POST', body: JSON.stringify({ brevoApiKey: 'mock-brevo-key-teste-1234', senderEmail: 'agoraemprestimos@yahoo.com', adminEmail: 'agoraemprestimos@yahoo.com', adminPassword: 'errada' }) }, adminToken);
+  check('salvar notificações com senha errada é 401', r.status === 401, r.data);
+  r = await api('/api/admin/email-settings', { method: 'POST', body: JSON.stringify({ brevoApiKey: 'mock-brevo-key-teste-1234', senderEmail: 'agoraemprestimos@yahoo.com', adminEmail: 'agoraemprestimos@yahoo.com', adminPassword: 'Admin123' }) }, adminToken);
+  check('salvar notificações ok', r.status === 200 && r.data.ok && r.data.settings.configured === true, r.data);
+  check('chave do Brevo não volta por completo (só máscara)', !JSON.stringify(r.data).includes('mock-brevo-key-teste-1234') && (r.data.settings.maskedKey || '').endsWith('1234'), r.data);
+  r = await api('/api/admin/email-settings/test', { method: 'POST', body: '{}' }, adminToken);
+  check('e-mail de teste enviado ao administrador', r.status === 200 && r.data.ok && r.data.sentTo === 'agoraemprestimos@yahoo.com' && /teste/i.test(lastSubjectTo('agoraemprestimos@yahoo.com') || ''), r.data);
+  check('envio usa a chave no cabeçalho api-key e o remetente do negócio', brevoState.emails[0].apiKey === 'mock-brevo-key-teste-1234' && brevoState.emails[0].sender.email === 'agoraemprestimos@yahoo.com', brevoState.emails[0]);
+
+  // Novo pedido pelo formulário: avisa o administrador e confirma ao cliente.
+  r = await legacyApplication(100, 5);
+  check('pedido com notificações ativas ok', r.status === 200 && r.data.ok, r.data);
+  const appEmailId = r.data.id;
+  check('administrador avisado do novo pedido', /Novo pedido de empréstimo/.test(lastSubjectTo('agoraemprestimos@yahoo.com') || ''), lastSubjectTo('agoraemprestimos@yahoo.com'));
+  check('cliente recebe confirmação de pedido recebido sob análise', /Recebemos seu pedido/.test(lastSubjectTo('antigo@teste.com') || '') && /análise de crédito/.test(emailsTo('antigo@teste.com').slice(-1)[0].textContent), lastSubjectTo('antigo@teste.com'));
+
+  // Pedido pelo chat: avisa o administrador.
+  r = await api('/api/support/order', { method: 'POST', body: JSON.stringify({ amount: 50, installments: 5 }) }, legacyToken);
+  check('pedido pelo chat ok', r.status === 200 && r.data.ok, r.data);
+  const chatAppEmailId = r.data.id;
+  check('administrador avisado do pedido pelo chat', /Novo pedido pelo chat/.test(lastSubjectTo('agoraemprestimos@yahoo.com') || ''), lastSubjectTo('agoraemprestimos@yahoo.com'));
+
+  // Contraproposta: cliente é avisado para aceitar no site; recusa avisa o administrador.
+  r = await api('/api/review-application', { method: 'POST', body: JSON.stringify({ id: chatAppEmailId, approve: true, approvedAmount: 40, approvedInstallments: 5 }) }, adminToken);
+  check('contraproposta registrada', r.status === 200 && r.data.status === 'awaiting_acceptance', r.data);
+  check('cliente avisado da contraproposta para confirmar no site', /valor diferente/.test(lastSubjectTo('antigo@teste.com') || '') && /confirme se aceita/.test(emailsTo('antigo@teste.com').slice(-1)[0].textContent), lastSubjectTo('antigo@teste.com'));
+  r = await api(`/api/client/applications/${chatAppEmailId}/respond-acceptance`, { method: 'POST', body: JSON.stringify({ choice: 'declined' }) }, legacyToken);
+  check('recusa da contraproposta ok', r.status === 200 && r.data.choice === 'declined', r.data);
+  check('administrador avisado da contraproposta recusada', /Contraproposta recusada/.test(lastSubjectTo('agoraemprestimos@yahoo.com') || ''), lastSubjectTo('agoraemprestimos@yahoo.com'));
+
+  // Aprovação direta: cliente avisado; baixa manual avisa o cliente.
+  r = await api('/api/review-application', { method: 'POST', body: JSON.stringify({ id: appEmailId, approve: true, approvedAmount: 100, approvedInstallments: 5 }) }, adminToken);
+  check('aprovação direta ok', r.status === 200 && r.data.status === 'approved' && r.data.loanId, r.data);
+  const loanEmailId = r.data.loanId;
+  check('cliente avisado da aprovação', /Pedido aprovado/.test(lastSubjectTo('antigo@teste.com') || ''), lastSubjectTo('antigo@teste.com'));
+  r = await api('/api/record-payment', { method: 'POST', body: JSON.stringify({ loanId: loanEmailId, installment: 1, amount: 27, method: 'Pix' }) }, adminToken);
+  check('baixa manual da parcela 1 ok', r.status === 200 && r.data.ok, r.data);
+  check('cliente avisado do pagamento confirmado (baixa manual)', /Pagamento confirmado/.test(lastSubjectTo('antigo@teste.com') || ''), lastSubjectTo('antigo@teste.com'));
+
+  // Devolução pelo chat: avisa o administrador.
+  r = await api('/api/support/refund-request', { method: 'POST', body: JSON.stringify({ loanId: loanEmailId, installment: 1, reason: 'paguei em duplicidade' }) }, legacyToken);
+  check('pedido de devolução ok', r.status === 200 && r.data.ok, r.data);
+  check('administrador avisado do pedido de devolução', /Pedido de devolução/.test(lastSubjectTo('agoraemprestimos@yahoo.com') || ''), lastSubjectTo('agoraemprestimos@yahoo.com'));
+
+  // Pagamento confirmado na sincronização do Asaas: avisa cliente e
+  // administrador uma única vez (sincronizar de novo não duplica).
+  r = await api('/api/generate-charge', { method: 'POST', body: JSON.stringify({ loanId: loanEmailId, installment: 2, method: 'pix' }) }, legacyToken);
+  check('cobrança Pix da parcela 2 gerada no Asaas simulado', r.status === 200 && r.data.ok && r.data.provider === 'asaas', r.data);
+  moneyState.paymentStatus = 'RECEIVED';
+  const emailsAntesSync = brevoState.emails.length;
+  r = await api('/api/sync-asaas-payments', { method: 'POST', body: '{}' }, adminToken);
+  check('sincronização de recebimentos ok', r.status === 200 && r.data.ok && r.data.done >= 1, r.data);
+  check('cliente e administrador avisados do pagamento via Asaas', /Pagamento confirmado/.test(lastSubjectTo('antigo@teste.com') || '') && /Pagamento recebido/.test(lastSubjectTo('agoraemprestimos@yahoo.com') || ''), { cliente: lastSubjectTo('antigo@teste.com'), admin: lastSubjectTo('agoraemprestimos@yahoo.com') });
+  const emailsDepoisSync = brevoState.emails.length;
+  check('sincronização gerou exatamente os dois avisos novos', emailsDepoisSync === emailsAntesSync + 2, { antes: emailsAntesSync, depois: emailsDepoisSync });
+  r = await api('/api/sync-asaas-payments', { method: 'POST', body: '{}' }, adminToken);
+  check('sincronizar de novo não duplica avisos', r.status === 200 && brevoState.emails.length === emailsDepoisSync, { total: brevoState.emails.length });
+
+  // Recusa da solicitação: cliente avisado de forma cordial.
+  r = await api('/api/review-application', { method: 'POST', body: JSON.stringify({ id: appSemEmailId, approve: false }) }, adminToken);
+  check('recusa da solicitação ok', r.status === 200 && r.data.status === 'rejected', r.data);
+  check('cliente avisado da recusa', /Atualização sobre seu pedido/.test(lastSubjectTo('antigo@teste.com') || ''), lastSubjectTo('antigo@teste.com'));
+
+  // Falha do Brevo não quebra o fluxo principal.
+  brevoState.fail = true;
+  r = await legacyApplication(60, 5);
+  check('pedido continua criado mesmo com o Brevo falhando', r.status === 200 && r.data.ok && r.data.id, r.data);
+  brevoState.fail = false;
+
+  // Frontend: cartão de configuração na aba Minha conta.
+  check('frontend tem cartão de notificações por e-mail', html2.includes('Notificações por e-mail') && html2.includes('/api/admin/email-settings'), null);
+  check('frontend tem botão de e-mail de teste', html2.includes('Enviar e-mail de teste'), null);
+
+
+  console.log('== 24. painel fluido + notificações diretas (Web Push simulado) ==');
+  // Serviço de push simulado: guarda cada envio (cabeçalhos + corpo
+  // criptografado) e pode responder 410 (assinatura vencida) ou 500.
+  const nodeCrypto = require('node:crypto');
+  const MOCK_PUSH_PORT = 3463;
+  const pushState = { requests: [], mode: 'ok' };
+  const mockPush = http.createServer((req, res) => {
+    const chunks = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', () => {
+      pushState.requests.push({ url: req.url, headers: req.headers, body: Buffer.concat(chunks) });
+      if (pushState.mode === 'gone') { res.writeHead(410); return res.end(); }
+      if (pushState.mode === 'fail') { res.writeHead(500); return res.end(); }
+      res.writeHead(201); res.end();
+    });
+  });
+  await new Promise((resolve) => mockPush.listen(MOCK_PUSH_PORT, '127.0.0.1', resolve));
+  const b64url = (buf) => Buffer.from(buf).toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+  const unb64url = (str) => Buffer.from(String(str).replace(/-/g, '+').replace(/_/g, '/'), 'base64');
+  // Assinatura como a de um navegador real: par ECDH P-256 + segredo auth.
+  function makePushSubscription(pathName) {
+    const ecdh = nodeCrypto.createECDH('prime256v1');
+    const publicKey = ecdh.generateKeys();
+    const auth = nodeCrypto.randomBytes(16);
+    return {
+      ecdh, auth,
+      subscription: {
+        endpoint: `http://127.0.0.1:${MOCK_PUSH_PORT}${pathName}`,
+        keys: { p256dh: b64url(publicKey), auth: b64url(auth) },
+      },
+    };
+  }
+  // Descriptografa o payload aes128gcm (RFC 8291) como o navegador faria:
+  // prova que o servidor criptografou certo para aquele aparelho.
+  function decryptPush(body, sub) {
+    const salt = body.subarray(0, 16);
+    const idlen = body[20];
+    const asPublic = body.subarray(21, 21 + idlen);
+    const ciphertext = body.subarray(21 + idlen);
+    const uaPublic = unb64url(sub.subscription.keys.p256dh);
+    const secret = sub.ecdh.computeSecret(asPublic);
+    const keyInfo = Buffer.concat([Buffer.from('WebPush: info\0', 'utf8'), uaPublic, asPublic]);
+    const ikm = Buffer.from(nodeCrypto.hkdfSync('sha256', secret, sub.auth, keyInfo, 32));
+    const cek = Buffer.from(nodeCrypto.hkdfSync('sha256', ikm, salt, Buffer.from('Content-Encoding: aes128gcm\0', 'utf8'), 16));
+    const nonce = Buffer.from(nodeCrypto.hkdfSync('sha256', ikm, salt, Buffer.from('Content-Encoding: nonce\0', 'utf8'), 12));
+    const decipher = nodeCrypto.createDecipheriv('aes-128-gcm', cek, nonce);
+    decipher.setAuthTag(ciphertext.subarray(ciphertext.length - 16));
+    const plain = Buffer.concat([decipher.update(ciphertext.subarray(0, ciphertext.length - 16)), decipher.final()]);
+    return JSON.parse(plain.subarray(0, plain.length - 1).toString('utf8')); // remove o delimitador 0x02
+  }
+  const pushesTo = (pathName) => pushState.requests.filter((x) => x.url === pathName);
+  const lastPushTo = (pathName, sub) => {
+    const list = pushesTo(pathName);
+    return list.length ? decryptPush(list[list.length - 1].body, sub) : null;
+  };
+
+  // Rotas de push e de contadores exigem login; contadores são só do admin.
+  r = await api('/api/push/public-key', { method: 'GET' });
+  check('push public-key sem login é 401', r.status === 401, r.data);
+  r = await api('/api/push/subscribe', { method: 'POST', body: '{}' });
+  check('push subscribe sem login é 401', r.status === 401, r.data);
+  r = await api('/api/admin/badges', { method: 'GET' });
+  check('badges sem login é 401', r.status === 401, r.data);
+  r = await api('/api/admin/badges', { method: 'GET' }, legacyToken);
+  check('badges é só do administrador (cliente 403)', r.status === 403, r.data);
+
+  // Chave pública VAPID: ponto P-256 de 65 bytes, estável, sem a privada.
+  r = await api('/api/push/public-key', { method: 'GET' }, adminToken);
+  const vapidPublicKey = r.data.publicKey;
+  check('chave pública VAPID é ponto P-256 de 65 bytes', r.status === 200 && unb64url(vapidPublicKey || '').length === 65 && unb64url(vapidPublicKey)[0] === 4, r.data);
+  check('resposta da chave pública não expõe chave privada', !/private/i.test(JSON.stringify(r.data)), r.data);
+  r = await api('/api/push/public-key', { method: 'GET' }, legacyToken);
+  check('chave pública VAPID é a mesma para cliente e administrador', r.data.publicKey === vapidPublicKey, r.data);
+
+  // Assinatura inválida é recusada; válida salva e não duplica no mesmo aparelho.
+  r = await api('/api/push/subscribe', { method: 'POST', body: JSON.stringify({ subscription: { endpoint: 'https://push.exemplo.com/x', keys: { p256dh: 'curta', auth: 'curta' } } }) }, adminToken);
+  check('assinatura push inválida é 400', r.status === 400, r.data);
+  const adminSub = makePushSubscription('/push/admin');
+  const clientSub = makePushSubscription('/push/client');
+  r = await api('/api/push/test', { method: 'POST', body: '{}' }, adminToken);
+  check('push de teste sem aparelho ativado é 400 orientando ativar', r.status === 400 && /Ativar notificações/.test(r.data.error || ''), r.data);
+  r = await api('/api/push/subscribe', { method: 'POST', body: JSON.stringify({ subscription: adminSub.subscription }) }, adminToken);
+  check('administrador assina notificações neste aparelho', r.status === 200 && r.data.ok, r.data);
+  r = await api('/api/push/subscribe', { method: 'POST', body: JSON.stringify({ subscription: adminSub.subscription }) }, adminToken);
+  check('assinar de novo no mesmo aparelho não duplica', r.status === 200 && r.data.ok, r.data);
+  r = await api('/api/push/status', { method: 'GET' }, adminToken);
+  check('status do administrador: 1 aparelho', r.status === 200 && r.data.devices === 1, r.data);
+  r = await api('/api/push/subscribe', { method: 'POST', body: JSON.stringify({ subscription: clientSub.subscription }) }, legacyToken);
+  check('cliente assina notificações neste aparelho', r.status === 200 && r.data.ok, r.data);
+  r = await api('/api/push/status', { method: 'GET' }, legacyToken);
+  check('status do cliente: 1 aparelho', r.status === 200 && r.data.devices === 1, r.data);
+
+  // Push de teste: chega criptografado, descriptografa e o VAPID confere.
+  r = await api('/api/push/test', { method: 'POST', body: '{}' }, adminToken);
+  check('push de teste do administrador enviado', r.status === 200 && r.data.ok && pushesTo('/push/admin').length === 1, r.data);
+  const testPush = pushesTo('/push/admin')[0];
+  check('push usa Content-Encoding aes128gcm', testPush.headers['content-encoding'] === 'aes128gcm', testPush.headers);
+  check('payload do push descriptografa no aparelho', /teste/i.test((lastPushTo('/push/admin', adminSub) || {}).title || ''), lastPushTo('/push/admin', adminSub));
+  {
+    const m = /^vapid t=([^,]+), k=(.+)$/.exec(testPush.headers.authorization || '');
+    const [jwtHeader, jwtPayload, jwtSig] = (m ? m[1] : '').split('.');
+    const payload = JSON.parse(unb64url(jwtPayload || '').toString('utf8'));
+    const pubRaw = unb64url(vapidPublicKey);
+    const verifyKey = nodeCrypto.createPublicKey({ key: { kty: 'EC', crv: 'P-256', x: b64url(pubRaw.subarray(1, 33)), y: b64url(pubRaw.subarray(33, 65)) }, format: 'jwk' });
+    const sigOk = nodeCrypto.verify('sha256', Buffer.from(`${jwtHeader}.${jwtPayload}`), { key: verifyKey, dsaEncoding: 'ieee-p1363' }, unb64url(jwtSig || ''));
+    check('VAPID: assinatura ES256 válida, aud do serviço de push e exp no futuro',
+      !!m && m[2] === vapidPublicKey && sigOk && payload.aud === `http://127.0.0.1:${MOCK_PUSH_PORT}` && payload.exp > Math.floor(Date.now() / 1000),
+      { aud: payload.aud });
+  }
+
+  // Eventos principais disparam push para administrador e cliente.
+  r = await legacyApplication(100, 5);
+  check('pedido com push ativo ok', r.status === 200 && r.data.ok, r.data);
+  const appPushId = r.data.id;
+  check('push ao administrador: novo pedido', /Novo pedido de empréstimo/.test((lastPushTo('/push/admin', adminSub) || {}).title || ''), lastPushTo('/push/admin', adminSub));
+  check('push ao cliente: pedido recebido sob análise', /Recebemos seu pedido/.test((lastPushTo('/push/client', clientSub) || {}).title || '') && /análise de crédito/.test((lastPushTo('/push/client', clientSub) || {}).body || ''), lastPushTo('/push/client', clientSub));
+  r = await api('/api/admin/badges', { method: 'GET' }, adminToken);
+  check('badges traz contadores leves do painel', r.status === 200 && r.data.pending >= 1 && r.data.unseenPending >= 1 && r.data.latestApplicationId >= appPushId, r.data);
+  r = await api('/api/review-application', { method: 'POST', body: JSON.stringify({ id: appPushId, approve: true, approvedAmount: 100, approvedInstallments: 5 }) }, adminToken);
+  check('aprovação com push ok', r.status === 200 && r.data.status === 'approved' && r.data.loanId, r.data);
+  const loanPushId = r.data.loanId;
+  check('push ao cliente: pedido aprovado', /Pedido aprovado/.test((lastPushTo('/push/client', clientSub) || {}).title || ''), lastPushTo('/push/client', clientSub));
+  r = await api('/api/record-payment', { method: 'POST', body: JSON.stringify({ loanId: loanPushId, installment: 1, amount: 27, method: 'Pix' }) }, adminToken);
+  check('baixa manual com push ok', r.status === 200 && r.data.ok, r.data);
+  check('push ao cliente: pagamento confirmado', /Pagamento confirmado/.test((lastPushTo('/push/client', clientSub) || {}).title || ''), lastPushTo('/push/client', clientSub));
+  r = await api('/api/support/refund-request', { method: 'POST', body: JSON.stringify({ loanId: loanPushId, installment: 1, reason: 'teste push' }) }, legacyToken);
+  check('devolução com push ok', r.status === 200 && r.data.ok, r.data);
+  check('push ao administrador: pedido de devolução', /Pedido de devolução/.test((lastPushTo('/push/admin', adminSub) || {}).title || ''), lastPushTo('/push/admin', adminSub));
+  r = await api('/api/support/order', { method: 'POST', body: JSON.stringify({ amount: 50, installments: 5 }) }, legacyToken);
+  check('pedido pelo chat com push ok', r.status === 200 && r.data.ok, r.data);
+  const chatPushId = r.data.id;
+  check('push ao administrador: novo pedido pelo chat', /Novo pedido pelo chat/.test((lastPushTo('/push/admin', adminSub) || {}).title || ''), lastPushTo('/push/admin', adminSub));
+  r = await api('/api/review-application', { method: 'POST', body: JSON.stringify({ id: chatPushId, approve: true, approvedAmount: 40, approvedInstallments: 5 }) }, adminToken);
+  check('contraproposta com push ok', r.status === 200 && r.data.status === 'awaiting_acceptance', r.data);
+  check('push ao cliente: contraproposta para confirmar', /valor diferente/.test((lastPushTo('/push/client', clientSub) || {}).title || ''), lastPushTo('/push/client', clientSub));
+  r = await api(`/api/client/applications/${chatPushId}/respond-acceptance`, { method: 'POST', body: JSON.stringify({ choice: 'declined' }) }, legacyToken);
+  check('recusa da contraproposta com push ok', r.status === 200 && r.data.choice === 'declined', r.data);
+  check('push ao administrador: contraproposta recusada', /Contraproposta recusada/.test((lastPushTo('/push/admin', adminSub) || {}).title || ''), lastPushTo('/push/admin', adminSub));
+
+  // Assinatura vencida (410) é removida sozinha; reassinar volta a funcionar.
+  pushState.mode = 'gone';
+  r = await api('/api/push/test', { method: 'POST', body: '{}' }, adminToken);
+  check('push para assinatura vencida não quebra e avisa', r.status === 400, r.data);
+  r = await api('/api/push/status', { method: 'GET' }, adminToken);
+  check('assinatura vencida foi removida', r.status === 200 && r.data.devices === 0, r.data);
+  pushState.mode = 'ok';
+  r = await api('/api/push/subscribe', { method: 'POST', body: JSON.stringify({ subscription: adminSub.subscription }) }, adminToken);
+  check('administrador reassina depois da remoção', r.status === 200 && r.data.ok, r.data);
+
+  // Falha do serviço de push (500) não quebra o fluxo principal.
+  pushState.mode = 'fail';
+  r = await legacyApplication(60, 5);
+  check('pedido continua criado mesmo com o push falhando', r.status === 200 && r.data.ok && r.data.id, r.data);
+  pushState.mode = 'ok';
+
+  // Desativar neste aparelho remove a assinatura do cliente.
+  r = await api('/api/push/unsubscribe', { method: 'POST', body: JSON.stringify({ endpoint: clientSub.subscription.endpoint }) }, legacyToken);
+  check('cliente desativa notificações neste aparelho', r.status === 200 && r.data.ok, r.data);
+  r = await api('/api/push/status', { method: 'GET' }, legacyToken);
+  check('status do cliente depois de desativar: 0 aparelhos', r.status === 200 && r.data.devices === 0, r.data);
+
+  // Frontend/estáticos: service worker, manifest instalável, ícones e
+  // painel por etapas com polling e buscas.
+  {
+    const sw = await (await fetch(BASE + '/sw.js')).text();
+    check('service worker recebe push e mostra notificação', sw.includes("addEventListener('push'") && sw.includes('showNotification') && sw.includes('notificationclick'), null);
+    const manifest = await (await fetch(BASE + '/manifest.webmanifest')).json();
+    check('manifest instalável com nome e ícones 192/512', manifest.name === 'Agora Empréstimos' && manifest.display === 'standalone'
+      && manifest.icons.some((i) => i.sizes === '192x192') && manifest.icons.some((i) => i.sizes === '512x512'), manifest);
+    const icon = Buffer.from(await (await fetch(BASE + '/icon-192.png')).arrayBuffer());
+    check('ícone PNG 192 servido', icon.length > 100 && icon[0] === 0x89 && icon[1] === 0x50, icon.length);
+  }
+  check('frontend tem botão de ativar notificações neste aparelho', html2.includes('Ativar notificações neste aparelho') && html2.includes('/api/push/subscribe'), null);
+  check('frontend registra o service worker', html2.includes("serviceWorker.register('/sw.js')"), null);
+  check('painel do administrador numerado por etapas', html2.includes('Visão geral') && html2.includes('admin-tabs') && html2.includes('step-num'), null);
+  check('análise do pedido guiada em 4 etapas', html2.includes('Etapa 1 de 4') && html2.includes('Etapa 4 de 4') && html2.includes('data-review-step'), null);
+  check('polling leve do painel com aviso de novidades', html2.includes('/api/admin/badges') && html2.includes('25000') && html2.includes('Há novidades'), null);
+  check('buscas rápidas em pedidos e clientes', html2.includes('apps-search') && html2.includes('clients-search'), null);
+
+  await new Promise((resolve) => mockPush.close(resolve));
+  console.log(`\n== RESULTADO: ${pass} PASS, ${fail} FAIL ==`);
+  if (fail > 0) process.exitCode = 1;
+
+  await new Promise((resolve) => mockBrevo.close(resolve));
   await new Promise((resolve) => mockBd.close(resolve));
 
   await new Promise((resolve) => mockMoney.close(resolve));

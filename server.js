@@ -467,6 +467,42 @@ async function initDb() {
     created_at TEXT NOT NULL
   );
   `);
+  // Central de e-mails do administrador (aba E-mails): registro de cada
+  // envio manual por modelo — data, modelo, destinatário e resultado.
+  // Também serve para respeitar o limite diário do Brevo grátis
+  // (300 e-mails/dia): a contagem do dia sai daqui (status 'sent').
+  await db.exec(`
+  CREATE TABLE IF NOT EXISTS email_send_log (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    batch_id TEXT NOT NULL,
+    template_id TEXT NOT NULL,
+    template_title TEXT NOT NULL,
+    target_type TEXT NOT NULL,
+    target_group TEXT,
+    recipient_name TEXT,
+    recipient_email TEXT,
+    recipient_cpf TEXT,
+    subject TEXT NOT NULL,
+    status TEXT NOT NULL,
+    error_message TEXT,
+    sent_date TEXT NOT NULL,
+    admin_id INTEGER,
+    created_at TEXT NOT NULL
+  );
+  `);
+  // Modelos próprios do administrador na central de e-mails (mensagem
+  // personalizada salva para reutilizar, com selo "Meu modelo").
+  await db.exec(`
+  CREATE TABLE IF NOT EXISTS email_custom_templates (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    title TEXT NOT NULL,
+    subject TEXT NOT NULL,
+    body TEXT NOT NULL,
+    admin_id INTEGER,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  );
+  `);
   await seedSupportAnswers();
   await migrateSupportAnswers();
 }
@@ -5110,6 +5146,365 @@ route('POST', '/api/admin/approved-email-notifications/send', async (req, res) =
     .run('approved_email_notifications', a.admin.id, null, null,
       `Administrador notificou clientes aprovados por e-mail: ${report.sent} enviado(s), ${report.alreadyNotified} já notificado(s), ${report.invalidEmail} sem e-mail válido, ${report.failed} falha(s), de ${report.totalApproved} pedido(s) aprovado(s).`, nowISO());
   sendJSON(res, 200, { ok: true, report, preview: await approvedEmailNotificationPreview() });
+});
+
+// ---- Central de e-mails do administrador (aba "9 ✉️ E-mails")
+// Envio manual, à escolha do administrador, de mensagens prontas para
+// os clientes (pendências, atrasos, pagamentos e avisos gerais), pelo
+// mesmo Brevo já configurado em Minha conta — o remetente é o e-mail
+// oficial do negócio (agoraemprestimos@yahoo.com, verificado no Brevo).
+// Nada é enviado sem o administrador escolher modelo + destinatários,
+// ver a prévia e confirmar. Os modelos NUNCA mostram juros, valor de
+// parcela ou total ao cliente (regra atual); só valor liberado,
+// vencimento e contagens quando são dados reais do cliente.
+const EMAIL_DAILY_LIMIT = 300; // plano grátis do Brevo: 300 e-mails/dia
+const EMAIL_TEMPLATES = [
+  { id: 'boas-vindas', category: 'Cadastro', title: 'Boas-vindas', description: 'Receber um cliente novo no Agora Empréstimos.',
+    subject: 'Bem-vindo(a) ao Agora Empréstimos, {{primeiro_nome}}!',
+    body: 'Olá, {{primeiro_nome}}! Seja bem-vindo(a) ao Agora Empréstimos.\n\nAqui você solicita seu empréstimo pelo celular, sem precisar instalar aplicativo, e acompanha tudo pelo site: pedido, análise, contrato e parcelas.\n\nSe precisar de ajuda, fale com a gente pelo atendimento no site. Estamos à disposição!' },
+  { id: 'cadastro-incompleto', category: 'Cadastro', title: 'Cadastro incompleto', description: 'Pedir para completar os dados do cadastro.',
+    subject: 'Falta pouco para completar seu cadastro, {{primeiro_nome}}',
+    body: 'Olá, {{primeiro_nome}}! Notamos que seu cadastro no Agora Empréstimos ainda está incompleto.\n\nPara solicitar um empréstimo, complete seus dados na área do cliente, em "Meus dados": endereço, chave Pix para o depósito e os documentos pedidos. Leva poucos minutos e fica tudo salvo para as próximas solicitações.\n\nQualquer dúvida, fale com a gente pelo atendimento no site.' },
+  { id: 'documento-pendente', category: 'Documentos', title: 'Documento de identificação pendente', description: 'Pedir o documento com foto (RG ou CNH).',
+    subject: 'Falta seu documento de identificação, {{primeiro_nome}}',
+    body: 'Olá, {{primeiro_nome}}! Para seguirmos com a sua solicitação, falta enviar o seu documento de identificação com foto (RG ou CNH), frente e verso, com a foto legível.\n\nEnvie pelo site, na área do cliente, em "Meus dados" ou na etapa de documentos da solicitação. Assim que recebermos, damos continuidade à análise.' },
+  { id: 'comprovante-pendente', category: 'Documentos', title: 'Comprovante de endereço pendente', description: 'Pedir o comprovante de endereço atualizado.',
+    subject: 'Falta seu comprovante de endereço, {{primeiro_nome}}',
+    body: 'Olá, {{primeiro_nome}}! Para seguirmos com a sua solicitação, falta o comprovante de endereço: um documento recente (dos últimos 3 meses), no seu nome e no mesmo endereço informado no cadastro.\n\nEnvie pelo site, na área do cliente, em "Meus dados" ou na etapa de documentos da solicitação. Assim que recebermos, damos continuidade à análise.' },
+  { id: 'selfie-pendente', category: 'Documentos', title: 'Selfie com documento pendente', description: 'Pedir a selfie segurando o documento.',
+    subject: 'Falta sua selfie com o documento, {{primeiro_nome}}',
+    body: 'Olá, {{primeiro_nome}}! Para confirmar sua identidade e seguir com a solicitação, falta a selfie segurando o seu documento de identificação ao lado do rosto, com boa iluminação e o documento legível.\n\nEnvie pelo site, na área do cliente, em "Meus dados" ou na etapa de documentos da solicitação. Assim que recebermos, damos continuidade à análise.' },
+  { id: 'pedido-recebido', category: 'Pedido', title: 'Pedido recebido', description: 'Confirmar que o pedido chegou.',
+    subject: 'Recebemos seu pedido, {{primeiro_nome}}!',
+    body: 'Olá, {{primeiro_nome}}! Recebemos o seu pedido de empréstimo{{pedido}} e ele já entrou na fila de análise.\n\nVocê acompanha o andamento pelo site, na área do cliente. Assim que a análise terminar, avisamos por aqui.' },
+  { id: 'pedido-em-analise', category: 'Pedido', title: 'Pedido em análise', description: 'Avisar que a análise está em andamento.',
+    subject: 'Seu pedido está em análise, {{primeiro_nome}}',
+    body: 'Olá, {{primeiro_nome}}! Seu pedido de empréstimo{{pedido}} está em análise de crédito.\n\nEstamos conferindo seus dados e documentos. Não precisa fazer nada por enquanto: assim que tivermos o resultado, avisamos por e-mail e pelo site.' },
+  { id: 'pedido-aprovado', category: 'Pedido', title: 'Pedido aprovado', description: 'Comunicar a aprovação e o valor liberado.',
+    subject: 'Pedido aprovado, {{primeiro_nome}}! 🎉',
+    body: 'Olá, {{primeiro_nome}}! Boa notícia: seu pedido de empréstimo foi aprovado, com valor liberado de {{valor_liberado}}.\n\nO valor é enviado para a chave Pix do seu cadastro. Acompanhe as parcelas e os vencimentos pelo site, na aba "Minhas parcelas".\n\nObrigado pela confiança!' },
+  { id: 'contraproposta-aguardando', category: 'Pedido', title: 'Proposta aguardando seu aceite', description: 'Lembrar de aceitar ou recusar a proposta.',
+    subject: 'Tem uma proposta esperando você, {{primeiro_nome}}',
+    body: 'Olá, {{primeiro_nome}}! Preparamos uma proposta para o seu pedido, com valor liberado de {{valor_liberado}}, e ela está aguardando a sua confirmação.\n\nEntre no site, na área do cliente, para ver a proposta e aceitar ou recusar. Enquanto ela não for respondida, não é possível fazer um novo pedido.' },
+  { id: 'pedido-recusado', category: 'Pedido', title: 'Pedido não aprovado', description: 'Comunicar a recusa de forma acolhedora.',
+    subject: 'Sobre o seu pedido, {{primeiro_nome}}',
+    body: 'Olá, {{primeiro_nome}}! Concluímos a análise do seu pedido{{pedido}} e, neste momento, não conseguimos aprovar a solicitação.\n\nIsso não impede uma nova tentativa mais adiante: manter os dados e documentos atualizados ajuda na próxima análise. Se quiser entender melhor, fale com a gente pelo atendimento no site.\n\nObrigado pelo interesse no Agora Empréstimos.' },
+  { id: 'contrato-aguardando-assinatura', category: 'Contrato', title: 'Contrato aguardando assinatura', description: 'Lembrar de assinar o contrato digital.',
+    subject: 'Falta assinar seu contrato, {{primeiro_nome}}',
+    body: 'Olá, {{primeiro_nome}}! Seu contrato de empréstimo foi gerado e está aguardando a sua assinatura digital.\n\nO link de assinatura foi enviado para o seu e-mail cadastrado. É rápido: confira os dados, informe nome e CPF e confirme o aceite. Se não encontrar o e-mail, olhe a caixa de spam ou fale com a gente pelo atendimento no site.' },
+  { id: 'contrato-assinado', category: 'Contrato', title: 'Contrato assinado', description: 'Confirmar a assinatura do contrato.',
+    subject: 'Contrato assinado com sucesso, {{primeiro_nome}}!',
+    body: 'Olá, {{primeiro_nome}}! Recebemos a assinatura do seu contrato de empréstimo. Está tudo certo!\n\nVocê pode baixar uma cópia do contrato assinado em PDF pelo site, na área do cliente. Acompanhe as parcelas e os vencimentos na aba "Minhas parcelas".' },
+  { id: 'pix-enviado', category: 'Pagamento', title: 'Valor enviado via Pix', description: 'Avisar que o valor caiu na chave Pix.',
+    subject: 'Seu valor foi enviado via Pix, {{primeiro_nome}}!',
+    body: 'Olá, {{primeiro_nome}}! O valor liberado de {{valor_liberado}} foi enviado para a chave Pix do seu cadastro.\n\nConfira o recebimento no aplicativo do seu banco. As parcelas e os vencimentos ficam na aba "Minhas parcelas" do site, onde você também paga por Pix ou boleto.' },
+  { id: 'parcela-vence-hoje', category: 'Vencimento', title: 'Parcela vence hoje', description: 'Lembrete de vencimento no dia.',
+    subject: 'Lembrete: sua parcela vence hoje, {{primeiro_nome}}',
+    body: 'Olá, {{primeiro_nome}}! Passando para lembrar que você tem parcela vencendo hoje, {{vencimento}}.\n\nPague pelo site, na aba "Minhas parcelas", por Pix ou boleto — é rápido e você já fica em dia. Se já pagou, desconsidere este aviso e guarde o comprovante.' },
+  { id: 'parcela-vence-amanha', category: 'Vencimento', title: 'Parcela vence amanhã', description: 'Lembrete de vencimento no dia seguinte.',
+    subject: 'Lembrete: sua parcela vence amanhã, {{primeiro_nome}}',
+    body: 'Olá, {{primeiro_nome}}! Passando para lembrar que sua próxima parcela vence amanhã, {{vencimento}}.\n\nVocê já pode pagar pelo site, na aba "Minhas parcelas", por Pix ou boleto, e ficar tranquilo(a). Se já pagou, desconsidere este aviso.' },
+  { id: 'parcela-vencida-1-dia', category: 'Atraso', title: 'Parcela vencida ontem', description: 'Aviso gentil de atraso recente.',
+    subject: 'Sua parcela venceu ontem, {{primeiro_nome}}',
+    body: 'Olá, {{primeiro_nome}}! Sua parcela com vencimento em {{vencimento}} ainda consta em aberto. Acontece — o importante é regularizar.\n\nPague hoje pelo site, na aba "Minhas parcelas", por Pix ou boleto. Se já pagou, desconsidere este aviso e guarde o comprovante. Se estiver com dificuldade, fale com a gente pelo atendimento no site.' },
+  { id: 'parcela-vencida-varios-dias', category: 'Atraso', title: 'Parcelas em atraso', description: 'Aviso de atraso de vários dias.',
+    subject: 'Você tem parcelas em atraso, {{primeiro_nome}}',
+    body: 'Olá, {{primeiro_nome}}! Consta em aberto {{parcelas_vencidas}} parcela(s) vencida(s) do seu empréstimo, a mais antiga com vencimento em {{vencimento}} ({{dias_atraso}} dia(s) de atraso).\n\nRegularize pelo site, na aba "Minhas parcelas", por Pix ou boleto. Se estiver passando por uma dificuldade, fale com a gente pelo atendimento no site para conversarmos — queremos ajudar você a ficar em dia.' },
+  { id: 'cobranca-amigavel', category: 'Atraso', title: 'Cobrança amigável', description: 'Lembrete leve para quem está em aberto.',
+    subject: 'Vamos deixar tudo em dia, {{primeiro_nome}}?',
+    body: 'Olá, {{primeiro_nome}}! Só um lembrete amigável: você ainda tem {{parcelas_pendentes}} parcela(s) em aberto no Agora Empréstimos, com próximo vencimento em {{vencimento}}.\n\nPagar em dia mantém seu cadastro positivo e facilita novos empréstimos no futuro. Pague pelo site, na aba "Minhas parcelas", por Pix ou boleto. Qualquer dificuldade, fale com a gente.' },
+  { id: 'ultima-chamada-regularizacao', category: 'Atraso', title: 'Última chamada para regularizar', description: 'Aviso firme, sem ameaças, antes de medidas de cobrança.',
+    subject: 'Regularize seu empréstimo, {{primeiro_nome}}',
+    body: 'Olá, {{primeiro_nome}}! Seu empréstimo segue com {{parcelas_vencidas}} parcela(s) vencida(s), a mais antiga de {{vencimento}} ({{dias_atraso}} dia(s) de atraso), e ainda não conseguimos contato para resolver.\n\nPedimos que regularize pelo site, na aba "Minhas parcelas", ou fale com a gente pelo atendimento para combinarmos a melhor forma de quitar. Manter o atraso pode suspender novos empréstimos e levar às medidas de cobrança previstas no contrato. Queremos resolver com você da melhor forma.' },
+  { id: 'pagamento-recebido', category: 'Pagamento', title: 'Pagamento recebido', description: 'Agradecer e confirmar o pagamento.',
+    subject: 'Pagamento recebido. Obrigado, {{primeiro_nome}}!',
+    body: 'Olá, {{primeiro_nome}}! Recebemos o seu pagamento e ele já foi registrado. Muito obrigado!\n\nVocê acompanha as parcelas restantes e os próximos vencimentos pelo site, na aba "Minhas parcelas". Continue assim: pagar em dia facilita novos empréstimos.' },
+  { id: 'emprestimo-quitado', category: 'Pagamento', title: 'Empréstimo quitado', description: 'Parabenizar pela quitação.',
+    subject: 'Empréstimo quitado. Parabéns, {{primeiro_nome}}! 🎉',
+    body: 'Olá, {{primeiro_nome}}! Seu empréstimo foi totalmente quitado. Parabéns e muito obrigado pela confiança e pelos pagamentos!\n\nQuando precisar de novo, é só solicitar pelo site: seus dados e documentos já ficam salvos, e a análise considera seu bom histórico com a gente.' },
+  { id: 'novo-emprestimo-disponivel', category: 'Oferta', title: 'Novo empréstimo disponível', description: 'Convidar para uma nova solicitação.',
+    subject: 'Precisando de um fôlego, {{primeiro_nome}}?',
+    body: 'Olá, {{primeiro_nome}}! Você já pode fazer uma nova solicitação no Agora Empréstimos: de R$ 10 a R$ 500, sob análise de crédito, tudo pelo celular e com recebimento via Pix.\n\nSeus dados e documentos já estão salvos, então solicitar leva poucos minutos. Entre no site e toque em "Solicitar".' },
+  { id: 'atualizacao-de-dados', category: 'Cadastro', title: 'Atualize seus dados', description: 'Pedir conferência de dados, telefone e e-mail.',
+    subject: 'Confira seus dados no Agora Empréstimos, {{primeiro_nome}}',
+    body: 'Olá, {{primeiro_nome}}! Para não perder nenhum aviso importante (aprovação, contrato, vencimentos), confira se seus dados estão atualizados no site, em "Meus dados": telefone, e-mail, endereço e chave Pix.\n\nTrocou de número ou de e-mail? Atualize por lá mesmo, com sua senha. Dados certos = atendimento mais rápido para você.' },
+  { id: 'aviso-funcionamento', category: 'Avisos', title: 'Aviso de funcionamento', description: 'Manutenção, feriado e horário de atendimento.',
+    subject: 'Aviso de funcionamento — Agora Empréstimos',
+    body: 'Olá, {{primeiro_nome}}! Um aviso rápido sobre o nosso funcionamento: em feriados e períodos de manutenção, a análise de pedidos e o atendimento podem levar um pouco mais de tempo que o normal.\n\nO site continua no ar para você acompanhar parcelas e pagar por Pix ou boleto a qualquer hora. Agradecemos a compreensão!' },
+  { id: 'pesquisa-satisfacao-indicacao', category: 'Relacionamento', title: 'Sua opinião e indicação', description: 'Pesquisa de satisfação e pedido de indicação.',
+    subject: 'Como foi sua experiência, {{primeiro_nome}}?',
+    body: 'Olá, {{primeiro_nome}}! Queremos saber: como foi sua experiência com o Agora Empréstimos? Sua opinião ajuda a gente a melhorar o atendimento para você.\n\nResponda a este e-mail ou fale pelo atendimento no site. E se conhece alguém precisando de um empréstimo rápido e sem burocracia, indique o Agora Empréstimos — indicação de cliente satisfeito vale muito para nós. Obrigado!' },
+];
+const EMAIL_GROUPS = [
+  { id: 'todos', title: 'Todos os clientes', description: 'Todos os clientes cadastrados com e-mail.' },
+  { id: 'pendencia', title: 'Com pendência', description: 'Documento faltando, pedido em análise, aguardando aceite/assinatura ou parcela vencida.' },
+  { id: 'parcela-vencida', title: 'Com parcela vencida', description: 'Empréstimo ativo com parcela vencida e não paga.' },
+  { id: 'emprestimo-ativo', title: 'Com empréstimo ativo', description: 'Empréstimo em andamento, ainda não quitado.' },
+  { id: 'aguardando', title: 'Aguardando aceite ou assinatura', description: 'Contraproposta aguardando aceite ou contrato aguardando assinatura.' },
+];
+function emailTemplateById(id) {
+  return EMAIL_TEMPLATES.find((t) => t.id === String(id || '')) || null;
+}
+// Mensagem personalizada escrita pelo administrador na hora (ou modelo
+// próprio salvo): mesmos limites e variáveis dos 25 modelos prontos.
+function validateCustomEmailText(subjectRaw, bodyRaw) {
+  const subject = String(subjectRaw || '').trim();
+  const body = String(bodyRaw || '').trim();
+  if (!subject) return { error: 'Escreva o assunto da mensagem personalizada.' };
+  if (subject.length > 200) return { error: 'O assunto pode ter no máximo 200 caracteres.' };
+  if (!body) return { error: 'Escreva o texto da mensagem personalizada.' };
+  if (body.length > 5000) return { error: 'O texto pode ter no máximo 5.000 caracteres.' };
+  return { subject, body };
+}
+async function resolveEmailTemplate(b) {
+  const id = String(b.templateId || '');
+  if (id === 'personalizada') {
+    const v = validateCustomEmailText(b.customSubject, b.customBody);
+    if (v.error) return v;
+    return { template: { id: 'personalizada', category: 'Personalizada', title: 'Mensagem personalizada', description: 'Mensagem escrita por você.', subject: v.subject, body: v.body, custom: true } };
+  }
+  const customMatch = /^meu-modelo-(\d+)$/.exec(id);
+  if (customMatch) {
+    const row = await db.prepare('SELECT * FROM email_custom_templates WHERE id = ?').get(Number(customMatch[1]));
+    if (!row) return { error: 'Modelo próprio não encontrado. Atualize a lista e escolha de novo.' };
+    return { template: { id, category: 'Meus modelos', title: row.title, description: 'Modelo criado por você.', subject: row.subject, body: row.body, custom: true, customId: row.id } };
+  }
+  const template = emailTemplateById(id);
+  if (!template) return { error: 'Escolha um modelo de mensagem válido.' };
+  return { template };
+}
+// Destinatários possíveis: união de contas de cliente, cadastro manual
+// e pedidos (por CPF, sem duplicar), com a situação real de cada um
+// para montar os grupos e preencher as variáveis dos modelos.
+async function emailRecipients() {
+  const byCpf = new Map();
+  const accounts = await db.prepare('SELECT * FROM client_accounts ORDER BY name').all();
+  for (const acc of accounts) {
+    byCpf.set(digits(acc.cpf), { cpf: digits(acc.cpf), name: acc.name, email: acc.email, phone: acc.phone, accountId: acc.id });
+  }
+  const manuals = await db.prepare('SELECT * FROM clients ORDER BY name').all();
+  for (const c of manuals) {
+    const cpf = digits(c.cpf);
+    if (!byCpf.has(cpf)) byCpf.set(cpf, { cpf, name: c.name, email: c.email, phone: c.phone, accountId: null });
+    else if (!byCpf.get(cpf).email && c.email) byCpf.get(cpf).email = c.email;
+  }
+  const apps = await db.prepare('SELECT * FROM loan_applications ORDER BY id DESC').all();
+  const latestAppByCpf = new Map();
+  for (const app of apps) {
+    const cpf = digits(app.cpf);
+    if (!latestAppByCpf.has(cpf)) latestAppByCpf.set(cpf, app);
+    if (!byCpf.has(cpf)) byCpf.set(cpf, { cpf, name: app.full_name, email: app.email, phone: app.phone, accountId: app.client_account_id || null });
+  }
+  const profiles = await db.prepare('SELECT client_account_id, proof_data, id_document_data, selfie_data, pix_key FROM client_profiles').all();
+  const profileByAccount = new Map(profiles.map((p) => [p.client_account_id, p]));
+  const out = [];
+  for (const r of byCpf.values()) {
+    const signals = await clientSignals(r.cpf);
+    const summaries = signals._activeSummaries || [];
+    delete signals._activeSummaries;
+    const openLoans = summaries.filter((l) => l.remaining > 0.005);
+    const unpaid = openLoans.flatMap((l) => l.installmentsDetail.filter((x) => x.remaining > 0.005));
+    const overdue = unpaid.filter((x) => x.status === 'overdue');
+    const nextDue = unpaid.map((x) => x.dueDate).sort()[0] || null;
+    const oldestOverdue = overdue.map((x) => x.dueDate).sort()[0] || null;
+    const daysLate = oldestOverdue
+      ? Math.max(0, Math.round((Date.parse(todayStr() + 'T12:00:00Z') - Date.parse(oldestOverdue + 'T12:00:00Z')) / 86400000))
+      : 0;
+    const latestApp = latestAppByCpf.get(r.cpf) || null;
+    const profile = r.accountId ? profileByAccount.get(r.accountId) : null;
+    const docsMissing = !!(r.accountId && (!profile || !profile.proof_data || !profile.id_document_data || !profile.selfie_data || !profile.pix_key));
+    const awaiting = !!signals.awaitingAcceptance || !!(signals.contract && signals.contract.status === 'pending');
+    const groups = ['todos'];
+    if (docsMissing || signals.pendingApplication || awaiting || overdue.length) groups.push('pendencia');
+    if (overdue.length) groups.push('parcela-vencida');
+    if (openLoans.length) groups.push('emprestimo-ativo');
+    if (awaiting) groups.push('aguardando');
+    const approvedAmount = (openLoans[0] && openLoans[0].amount)
+      || (latestApp && (latestApp.proposed_amount || latestApp.approved_amount))
+      || null;
+    out.push({
+      ...r,
+      email: String(r.email || '').trim().toLowerCase() || null,
+      groups,
+      vars: {
+        nome: r.name || 'cliente',
+        primeiro_nome: String(r.name || 'cliente').trim().split(/\s+/)[0],
+        valor_liberado: approvedAmount ? fmtBRL(approvedAmount) : 'o valor aprovado na análise',
+        vencimento: fmtDateBR(oldestOverdue || nextDue) || 'a data informada no site',
+        parcelas_pendentes: unpaid.length ? String(unpaid.length) : 'suas',
+        parcelas_vencidas: overdue.length ? String(overdue.length) : 'suas',
+        dias_atraso: daysLate ? String(daysLate) : 'alguns',
+        pedido: latestApp ? ` nº ${latestApp.id}` : '',
+        site: SITE_URL,
+      },
+    });
+  }
+  out.sort((x, y) => String(x.name).localeCompare(String(y.name), 'pt-BR'));
+  return out;
+}
+function renderEmailTemplate(template, vars) {
+  const fill = (text) => String(text || '').replace(/\{\{(\w+)\}\}/g, (m, key) => (
+    vars && vars[key] !== undefined && vars[key] !== null && vars[key] !== '' ? String(vars[key]) : m
+  ));
+  return { subject: fill(template.subject), body: fill(template.body) };
+}
+// Resolve quem recebe: um cliente (por CPF), todos ou um grupo.
+// Quem está sem e-mail válido é pulado e contado à parte.
+async function resolveEmailTarget(b) {
+  const resolvedTemplate = await resolveEmailTemplate(b);
+  if (resolvedTemplate.error) return { error: resolvedTemplate.error };
+  const template = resolvedTemplate.template;
+  const all = await emailRecipients();
+  const targetType = String(b.targetType || '');
+  let selected = [];
+  let targetGroup = null;
+  if (targetType === 'client' || targetType === 'clients') {
+    // Um ou vários clientes específicos marcados na lista (checkbox).
+    const cpfs = [...new Set([
+      ...(Array.isArray(b.clientCpfs) ? b.clientCpfs : []),
+      ...(b.clientCpf ? [b.clientCpf] : []),
+    ].map(digits).filter(Boolean))];
+    if (!cpfs.length) return { error: 'Marque pelo menos um cliente na lista para enviar.' };
+    selected = all.filter((r) => cpfs.includes(r.cpf));
+    if (!selected.length) return { error: 'Cliente não encontrado. Atualize a lista e escolha de novo.' };
+  } else if (targetType === 'all') {
+    selected = all;
+    targetGroup = 'todos';
+  } else if (targetType === 'group') {
+    targetGroup = String(b.group || '');
+    if (!EMAIL_GROUPS.some((g) => g.id === targetGroup)) return { error: 'Escolha um grupo válido de destinatários.' };
+    selected = all.filter((r) => r.groups.includes(targetGroup));
+  } else {
+    return { error: 'Escolha para quem enviar: um cliente, todos ou um grupo.' };
+  }
+  const seen = new Set();
+  const recipients = [];
+  let skippedNoEmail = 0;
+  for (const r of selected) {
+    if (!r.email || !validEmail(r.email)) { skippedNoEmail++; continue; }
+    if (seen.has(r.email)) continue;
+    seen.add(r.email);
+    recipients.push(r);
+  }
+  return { template, targetType, targetGroup, selectedCount: selected.length, recipients, skippedNoEmail };
+}
+async function emailSentToday() {
+  const row = await db.prepare("SELECT COUNT(*) AS n FROM email_send_log WHERE sent_date = ? AND status = 'sent'").get(todayStr());
+  return Number((row && row.n) || 0);
+}
+function emailCenterPreviewPayload(resolved, sentToday) {
+  const first = resolved.recipients[0] || null;
+  const rendered = first
+    ? renderEmailTemplate(resolved.template, first.vars)
+    : renderEmailTemplate(resolved.template, { nome: 'Cliente', primeiro_nome: 'Cliente', valor_liberado: 'o valor aprovado na análise', vencimento: 'a data informada no site', parcelas_pendentes: 'suas', parcelas_vencidas: 'suas', dias_atraso: 'alguns', pedido: '', site: SITE_URL });
+  const remainingToday = Math.max(0, EMAIL_DAILY_LIMIT - sentToday);
+  return {
+    templateId: resolved.template.id,
+    templateTitle: resolved.template.title,
+    targetType: resolved.targetType,
+    targetGroup: resolved.targetGroup,
+    selectedCount: resolved.selectedCount,
+    recipientCount: resolved.recipients.length,
+    skippedNoEmail: resolved.skippedNoEmail,
+    recipientNames: resolved.recipients.map((r) => r.name),
+    recipients: resolved.recipients.map((r) => ({ name: r.name, email: r.email })),
+    previewFor: first ? first.name : null,
+    subject: rendered.subject,
+    body: rendered.body,
+    dailyLimit: EMAIL_DAILY_LIMIT,
+    sentToday,
+    remainingToday,
+    exceedsDailyLimit: resolved.recipients.length > remainingToday,
+  };
+}
+route('GET', '/api/admin/email-center', async (req, res) => {
+  const a = await adminFromSession(req, res); if (!a) return;
+  const settings = await getAppSettings();
+  const recipients = await emailRecipients();
+  const sentToday = await emailSentToday();
+  const recent = await db.prepare('SELECT batch_id, template_title, target_type, target_group, recipient_name, recipient_email, subject, status, created_at FROM email_send_log ORDER BY id DESC LIMIT 20').all();
+  sendJSON(res, 200, {
+    ok: true,
+    configured: !!(settings && settings.brevo_api_key),
+    senderEmail: (settings && settings.email_sender) || DEFAULT_BUSINESS_EMAIL,
+    templates: [
+      ...EMAIL_TEMPLATES.map(({ id, category, title, description, subject, body }) => ({ id, category, title, description, subject, body, custom: false })),
+      ...(await db.prepare('SELECT * FROM email_custom_templates ORDER BY title').all()).map((t) => ({
+        id: 'meu-modelo-' + t.id, customId: t.id, category: 'Meus modelos', title: t.title,
+        description: 'Modelo criado por você.', subject: t.subject, body: t.body, custom: true,
+      })),
+    ],
+    groups: EMAIL_GROUPS.map((g) => ({ ...g, count: recipients.filter((r) => r.groups.includes(g.id) && r.email && validEmail(r.email)).length })),
+    clients: recipients.map((r) => ({ cpf: r.cpf, name: r.name, email: r.email, groups: r.groups })),
+    dailyLimit: EMAIL_DAILY_LIMIT,
+    sentToday,
+    remainingToday: Math.max(0, EMAIL_DAILY_LIMIT - sentToday),
+    recentSends: recent.map((x) => ({
+      batchId: x.batch_id, templateTitle: x.template_title, targetType: x.target_type,
+      targetGroup: x.target_group, recipientName: x.recipient_name,
+      recipientEmail: x.recipient_email, subject: x.subject, status: x.status, createdAt: x.created_at,
+    })),
+  });
+});
+route('POST', '/api/admin/email-center/templates', async (req, res) => {
+  const a = await adminFromSession(req, res); if (!a) return;
+  const b = await readBody(req);
+  const title = String(b.title || '').trim();
+  if (!title) return sendError(res, 400, 'Dê um nome para o seu modelo.');
+  if (title.length > 80) return sendError(res, 400, 'O nome do modelo pode ter no máximo 80 caracteres.');
+  const v = validateCustomEmailText(b.subject, b.body);
+  if (v.error) return sendError(res, 400, v.error);
+  const info = await db.prepare('INSERT INTO email_custom_templates (title, subject, body, admin_id, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)')
+    .run(title, v.subject, v.body, a.admin.id, nowISO(), nowISO());
+  const id = Number(info.lastInsertRowid);
+  sendJSON(res, 200, { ok: true, template: { id: 'meu-modelo-' + id, customId: id, category: 'Meus modelos', title, subject: v.subject, body: v.body, custom: true } });
+});
+route('DELETE', '/api/admin/email-center/templates/:id', async (req, res, params) => {
+  const a = await adminFromSession(req, res); if (!a) return;
+  const info = await db.prepare('DELETE FROM email_custom_templates WHERE id = ?').run(Number(params.id));
+  if (!info || Number(info.changes || 0) === 0) return sendError(res, 404, 'Modelo próprio não encontrado.');
+  sendJSON(res, 200, { ok: true, deleted: true });
+});
+route('POST', '/api/admin/email-center/preview', async (req, res) => {
+  const a = await adminFromSession(req, res); if (!a) return;
+  const b = await readBody(req);
+  const resolved = await resolveEmailTarget(b);
+  if (resolved.error) return sendError(res, 400, resolved.error);
+  sendJSON(res, 200, { ok: true, preview: emailCenterPreviewPayload(resolved, await emailSentToday()) });
+});
+route('POST', '/api/admin/email-center/send', async (req, res) => {
+  const a = await adminFromSession(req, res); if (!a) return;
+  const b = await readBody(req);
+  if (b.confirm !== true) return sendError(res, 400, 'Confirme o envio para continuar. Nenhum e-mail foi enviado.');
+  const settings = await getAppSettings();
+  if (!settings || !settings.brevo_api_key) {
+    return sendError(res, 400, 'E-mail não configurado: salve a chave do Brevo em Minha conta (Notificações por e-mail) antes de enviar. Nenhum e-mail foi enviado.');
+  }
+  const resolved = await resolveEmailTarget(b);
+  if (resolved.error) return sendError(res, 400, resolved.error);
+  if (!resolved.recipients.length) return sendError(res, 400, 'Nenhum destinatário com e-mail válido nessa escolha. Nenhum e-mail foi enviado.');
+  const sentToday = await emailSentToday();
+  if (resolved.recipients.length > Math.max(0, EMAIL_DAILY_LIMIT - sentToday)) {
+    return sendError(res, 400, `Este envio passaria do limite do Brevo grátis (${EMAIL_DAILY_LIMIT} e-mails/dia; já foram ${sentToday} hoje). Reduza os destinatários ou tente amanhã. Nenhum e-mail foi enviado.`);
+  }
+  const batchId = newToken().slice(0, 16);
+  const report = { sent: 0, failed: 0, skippedNoEmail: resolved.skippedNoEmail, recipientCount: resolved.recipients.length };
+  for (const r of resolved.recipients) {
+    const rendered = renderEmailTemplate(resolved.template, r.vars);
+    const result = await notificationEmail(r.email, rendered.subject, rendered.body.split(/\n\n+/));
+    const status = result && result.ok ? 'sent' : 'failed';
+    if (status === 'sent') report.sent++; else report.failed++;
+    await db.prepare(`INSERT INTO email_send_log
+      (batch_id, template_id, template_title, target_type, target_group, recipient_name, recipient_email, recipient_cpf, subject, status, error_message, sent_date, admin_id, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+      .run(batchId, resolved.template.id, resolved.template.title, resolved.targetType, resolved.targetGroup,
+        r.name, r.email, r.cpf, rendered.subject, status,
+        status === 'sent' ? null : 'Brevo não confirmou o envio', todayStr(), a.admin.id, nowISO());
+  }
+  await db.prepare('INSERT INTO admin_audit (action, admin_id, target_loan_id, amount, details, created_at) VALUES (?, ?, ?, ?, ?, ?)')
+    .run('email_center_send', a.admin.id, null, null,
+      `Administrador enviou o modelo "${resolved.template.title}" (${resolved.targetType}${resolved.targetGroup ? '/' + resolved.targetGroup : ''}): ${report.sent} enviado(s), ${report.failed} falha(s), ${report.skippedNoEmail} sem e-mail válido.`, nowISO());
+  sendJSON(res, 200, { ok: true, report, sentToday: await emailSentToday(), remainingToday: Math.max(0, EMAIL_DAILY_LIMIT - (await emailSentToday())) });
 });
 
 // ---- Notificações diretas no navegador/aplicativo (Web Push)

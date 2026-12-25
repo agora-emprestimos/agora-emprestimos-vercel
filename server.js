@@ -428,18 +428,20 @@ function ensureInit() {
 // o valor aprovado e o valor pedido. proposed_amount guarda o valor
 // aprovado proposto; acceptance_choice ('approved' | 'declined') registra
 // a escolha do cliente.
-// Parcelas na aprovação: quando o administrador aprova um valor diferente
-// do solicitado, ele também pode alterar a quantidade de parcelas. Só são
-// permitidas 5, 10, 13, 15, 20, 25 ou 30 parcelas (30 é o máximo).
-
-const APPROVAL_INSTALLMENTS = [5, 10, 13, 15, 20, 25, 30];
-// Quantidade padrão na aprovação: a que o cliente pediu, se for uma das
-// permitidas; senão, a opção permitida mais próxima abaixo dela.
+// Parcelas: cliente pede de 1 a 30 parcelas diárias e o administrador
+// aprova/contrapropõe também de 1 a 30 (pedido do Diego em 25/12/2026).
+// Pedidos antigos fora da faixa continuam exibindo normalmente; na
+// aprovação, a quantidade padrão é a pedida, limitada à faixa 1–30.
+const MIN_INSTALLMENTS = 1;
+const MAX_INSTALLMENTS = 30;
+const APPROVAL_INSTALLMENTS = Array.from({ length: MAX_INSTALLMENTS }, (_, i) => i + 1);
+function validInstallments(n) {
+  return Number.isInteger(n) && n >= MIN_INSTALLMENTS && n <= MAX_INSTALLMENTS;
+}
 function defaultApprovalInstallments(requested) {
   const n = Number(requested);
-  if (APPROVAL_INSTALLMENTS.includes(n)) return n;
-  const below = APPROVAL_INSTALLMENTS.filter((x) => x <= n);
-  return below.length ? below[below.length - 1] : APPROVAL_INSTALLMENTS[0];
+  if (!Number.isFinite(n) || n < MIN_INSTALLMENTS) return 5;
+  return Math.min(MAX_INSTALLMENTS, Math.trunc(n));
 }
 
 
@@ -447,10 +449,10 @@ function defaultApprovalInstallments(requested) {
 const DEFAULT_SUPPORT_ANSWERS = [
   { key: 'pedir', topic: 'Como pedir um empréstimo',
     keywords: 'pedir,solicitar,como pego,como faco,quero um emprestimo,pedido,como pedir',
-    answer: 'Para pedir um empréstimo, entre na área do cliente e toque em “Solicitar”: são 3 passos — 1) seus dados e o valor (de R$ 10,00 a R$ 500,00, parcelas diárias de 5 a 60), 2) os documentos guiados um por vez (documento de identificação com foto — RG ou CNH, comprovante de endereço e selfie segurando o documento) e 3) a revisão com a simulação antes de enviar. Informe também a chave Pix para o depósito. O pedido vai para a análise do administrador e você acompanha o resultado na aba “Acompanhar”.' },
-  { key: 'juros', topic: 'Juros e parcelas',
-    keywords: 'juros,parcela,taxa,quanto custa,simular,simulacao,valor da parcela',
-    answer: 'Os juros são de 7% sobre o valor total em cada parcela. A parcela é calculada assim: (valor total ÷ nº de parcelas) + 7% do valor total. Exemplo: R$ 100,00 em 5 parcelas = R$ 27,00 por parcela, total de R$ 135,00. As parcelas são diárias.' },
+    answer: 'Para pedir um empréstimo, entre na área do cliente e toque em “Solicitar”: são 3 passos — 1) seus dados e o valor (de R$ 10,00 a R$ 500,00, de 1 a 30 parcelas diárias), 2) os documentos guiados um por vez (documento de identificação com foto — RG ou CNH, comprovante de endereço e selfie segurando o documento) e 3) a revisão antes de enviar. Informe também a chave Pix para o depósito. O pedido vai para a análise do administrador e você acompanha o resultado na aba “Acompanhar”.' },
+  { key: 'juros', topic: 'Valores e parcelas',
+    keywords: 'juros,parcela,taxa,quanto custa,simular,simulacao,valor da parcela,valores,quantas parcelas',
+    answer: 'Os valores liberados vão de R$ 10,00 a R$ 500,00, sempre sob análise de crédito, e você escolhe de 1 a 30 parcelas diárias ao fazer o pedido. O valor liberado depende da análise do administrador. Depois que o empréstimo é aprovado, suas parcelas aparecem na aba “Acompanhar”, com valor e vencimento de cada uma para você pagar.' },
   { key: 'pagar', topic: 'Como pagar a parcela por Pix',
     keywords: 'pagar,pix,boleto,pagamento,como pago,codigo,copia e cola,qr code',
     answer: 'Para pagar uma parcela, abra a aba “Acompanhar”, toque em “Pagar via Pix” na parcela e copie o código Pix ou use o QR Code. Você também pode pagar por boleto. Depois do pagamento, a baixa aparece na sua área do cliente.' },
@@ -477,9 +479,9 @@ const DEFAULT_SUPPORT_ANSWERS = [
     answer: 'Para pedir a devolução de um valor pago, toque no assunto “Devolução de valores / estorno” aqui no chat, escolha a parcela paga e informe o motivo. O pedido fica pendente para o administrador analisar: ele aprova ou recusa. Se aprovar, o estorno é feito no Asaas para o mesmo Pix usado no pagamento e o valor sai do caixa; se o estorno falhar (por exemplo, sem chave do Asaas configurada), o administrador é avisado e o pedido fica como erro para ele resolver. Você acompanha o estado do pedido aqui no chat e na aba “Acompanhar”.' },
   { key: 'pedido-chat', topic: 'Fazer um pedido',
     keywords: 'fazer pedido,pedir pelo chat,pedido no chat,novo pedido,quero pedir',
-    answer: 'Você pode pedir um empréstimo direto aqui no chat: toque no assunto “Fazer um pedido”, informe o valor de R$ 10,00 a R$ 500,00 e a quantidade de parcelas (5, 10, 13, 15, 20, 25 ou 30) e veja a prévia da parcela e do total antes de enviar. Os juros são os mesmos: 7% sobre o valor total em cada parcela (exemplo: R$ 100,00 em 5 parcelas = R$ 27,00 por parcela). O pedido usa os dados, os documentos (comprovante, documento de identificação e selfie) e a chave Pix já salvos no seu cadastro e aparece para o administrador, que é avisado e faz a análise.' },
+    answer: 'Você pode pedir um empréstimo direto aqui no chat: toque no assunto “Fazer um pedido”, informe o valor de R$ 10,00 a R$ 500,00, sob análise de crédito, e a quantidade de parcelas (de 1 a 30) antes de enviar. O pedido usa os dados, os documentos (comprovante, documento de identificação e selfie) e a chave Pix já salvos no seu cadastro e aparece para o administrador, que é avisado e faz a análise.' },
 ];
-const SUPPORT_FALLBACK = 'Desculpe, não encontrei uma resposta exata para isso. Você pode escolher um dos assuntos abaixo ou tentar perguntar de outra forma: Como pedir um empréstimo; Juros e parcelas; Como pagar a parcela por Pix; Prazo de análise e aprovação; Limite de crédito; Documentos necessários; Empréstimo aprovado; Senha e conta; Cancelar empréstimo; Devolução de valores / estorno; Fazer um pedido.';
+const SUPPORT_FALLBACK = 'Desculpe, não encontrei uma resposta exata para isso. Você pode escolher um dos assuntos abaixo ou tentar perguntar de outra forma: Como pedir um empréstimo; Valores e parcelas; Como pagar a parcela por Pix; Prazo de análise e aprovação; Limite de crédito; Documentos necessários; Empréstimo aprovado; Senha e conta; Cancelar empréstimo; Devolução de valores / estorno; Fazer um pedido.';
 async function seedSupportAnswers() {
   // Insere só as chaves que ainda não existem: bancos antigos ganham os
   // assuntos novos (devolução, pedido pelo chat) sem apagar edições que o
@@ -497,7 +499,14 @@ async function migrateSupportAnswers() {
   // pelo texto atual (o da correção da contraproposta entrou na lista de
   // 'aprovado' junto com o texto anterior a ele).
   const oldAnswers = {
+    juros: [
+      'Os juros são de 7% sobre o valor total em cada parcela. A parcela é calculada assim: (valor total ÷ nº de parcelas) + 7% do valor total. Exemplo: R$ 100,00 em 5 parcelas = R$ 27,00 por parcela, total de R$ 135,00. As parcelas são diárias.',
+    ],
+    'pedido-chat': [
+      'Você pode pedir um empréstimo direto aqui no chat: toque no assunto “Fazer um pedido”, informe o valor de R$ 10,00 a R$ 500,00 e a quantidade de parcelas (5, 10, 13, 15, 20, 25 ou 30) e veja a prévia da parcela e do total antes de enviar. Os juros são os mesmos: 7% sobre o valor total em cada parcela (exemplo: R$ 100,00 em 5 parcelas = R$ 27,00 por parcela). O pedido usa os dados, os documentos (comprovante, documento de identificação e selfie) e a chave Pix já salvos no seu cadastro e aparece para o administrador, que é avisado e faz a análise.',
+    ],
     pedir: [
+      'Para pedir um empréstimo, entre na área do cliente e toque em “Solicitar”: são 3 passos — 1) seus dados e o valor (de R$ 10,00 a R$ 500,00, parcelas diárias de 5 a 60), 2) os documentos guiados um por vez (documento de identificação com foto — RG ou CNH, comprovante de endereço e selfie segurando o documento) e 3) a revisão com a simulação antes de enviar. Informe também a chave Pix para o depósito. O pedido vai para a análise do administrador e você acompanha o resultado na aba “Acompanhar”.',
       'Para pedir um empréstimo, entre na área do cliente, toque em “Solicitar” e informe o valor de R$ 10,00 a R$ 500,00, o número de parcelas diárias (de 5 a 60), seu endereço completo com comprovante e a conta ou chave Pix para o depósito. O pedido vai para a análise do administrador e você acompanha o resultado na aba “Acompanhar”.',
       'Para pedir um empréstimo, entre na área do cliente, toque em “Solicitar” e informe o valor de R$ 10,00 a R$ 500,00, o número de parcelas diárias (de 5 a 60), seu endereço completo com comprovante, o documento de identificação com foto (RG ou CNH) e a chave Pix para o depósito. O pedido vai para a análise do administrador e você acompanha o resultado na aba “Acompanhar”.',
     ],
@@ -519,8 +528,13 @@ async function migrateSupportAnswers() {
     const olds = oldAnswers[a.key];
     if (!olds) continue;
     for (const old of olds) {
-      await db.prepare('UPDATE support_answers SET answer = ?, updated_at = ? WHERE key = ? AND answer = ?')
-        .run(a.answer, nowISO(), a.key, old);
+      if (a.key === 'juros') {
+        await db.prepare('UPDATE support_answers SET topic = ?, keywords = ?, answer = ?, updated_at = ? WHERE key = ? AND answer = ?')
+          .run(a.topic, a.keywords, a.answer, nowISO(), a.key, old);
+      } else {
+        await db.prepare('UPDATE support_answers SET answer = ?, updated_at = ? WHERE key = ? AND answer = ?')
+          .run(a.answer, nowISO(), a.key, old);
+      }
     }
   }
 }
@@ -1483,8 +1497,6 @@ route('GET', '/api/my-account', async (req, res) => {
       // Parcelas efetivas do pedido aprovado: as parcelas escolhidas na
       // aprovação ou no aceite do cliente (guardadas em approved_installments).
       // Antes da aprovação, valem as pedidas.
-      const effInstallments = a.approved_installments || a.installments;
-      const effAmount = a.approved_amount || a.amount;
       return {
         id: a.id, amount: a.amount, approvedAmount: a.approved_amount || null,
         proposedAmount: a.proposed_amount || null,
@@ -1493,8 +1505,9 @@ route('GET', '/api/my-account', async (req, res) => {
         acceptanceRespondedAt: a.acceptance_responded_at || null,
         installments: a.installments,
         source: a.source || 'form',
-        installmentAmount: clientInstallment(effAmount, effInstallments),
-        totalToPay: round2(clientInstallment(effAmount, effInstallments) * effInstallments),
+        // Visão do cliente: só valor liberado/solicitado e nº de parcelas.
+        // Valor da parcela/total só aparecem no empréstimo já criado
+        // (para pagamento) e na área do administrador.
         status: a.status, loanId: a.loan_id, createdAt: a.created_at,
       };
     }),
@@ -1525,7 +1538,6 @@ route('GET', '/api/client/notifications', async (req, res) => {
     notifications: apps.map((a) => {
       const approvedAmount = a.proposed_amount || a.approved_amount;
       const approvedInstallments = a.approved_installments || a.installments;
-      const approvedInst = clientInstallment(approvedAmount || a.amount, approvedInstallments);
       return {
         type: 'acceptance',
         applicationId: a.id,
@@ -1533,9 +1545,6 @@ route('GET', '/api/client/notifications', async (req, res) => {
         approvedAmount,
         installments: a.installments,
         approvedInstallments,
-        approvedInstallment: approvedInst,
-        approvedTotal: round2(approvedInst * approvedInstallments),
-        requestedInstallment: clientInstallment(a.amount, a.installments),
         createdAt: a.created_at,
       };
     }),
@@ -1581,13 +1590,13 @@ route('POST', '/api/client/applications/:id/respond-acceptance', async (req, res
     return sendJSON(res, 200, { ok: true, status: 'rejected', choice: 'declined' });
   }
   // Parcelas: o cliente pode ajustar a quantidade no cartão de aceite
-  // (só 5, 10, 13, 15, 20, 25 ou 30); a quantidade escolhida vale para o
-  // valor aprovado. Sem escolha, valem as parcelas da aprovação.
+  // (de 1 a 30); a quantidade escolhida vale para o valor aprovado.
+  // Sem escolha, valem as parcelas da aprovação.
   let chosenInstallments;
   if (b.installments !== undefined && b.installments !== null && b.installments !== '') {
     chosenInstallments = Number(b.installments);
-    if (!APPROVAL_INSTALLMENTS.includes(chosenInstallments)) {
-      return sendError(res, 400, 'A quantidade de parcelas deve ser 5, 10, 13, 15, 20, 25 ou 30.');
+    if (!validInstallments(chosenInstallments)) {
+      return sendError(res, 400, 'A quantidade de parcelas deve ser de 1 a 30.');
     }
   } else {
     chosenInstallments = app.approved_installments || app.installments;
@@ -1773,8 +1782,8 @@ route('POST', '/api/submit-application', async (req, res) => {
   if (!amount || amount < 10 || amount > 500) {
     return sendError(res, 400, 'O valor mínimo, sob análise de crédito, é R$ 10,00 e o máximo é R$ 500,00.');
   }
-  if (!installments || installments < 5 || installments > 60) {
-    return sendError(res, 400, 'Escolha de 5 a 60 parcelas diárias.');
+  if (!validInstallments(installments)) {
+    return sendError(res, 400, 'Escolha de 1 a 30 parcelas diárias.');
   }
   const limit = await getClientLimit(cpf);
   if (limit && limit.approved_status === 'not_approved') {
@@ -1904,17 +1913,13 @@ route('POST', '/api/submit-application', async (req, res) => {
     ]),
     notificationEmail(email, 'Recebemos seu pedido — Agora Empréstimos', [
       `Olá, ${fullName}!`,
-      `Recebemos seu pedido de empréstimo de ${fmtBRL(amount)} em ${installments}x de ${fmtBRL(installmentValue)} (total ${fmtBRL(round2(installmentValue * installments))}).`,
+      `Recebemos seu pedido de empréstimo de ${fmtBRL(amount)} em ${installments} parcela(s), sob análise de crédito.`,
       'Seu pedido está sob análise de crédito. Assim que houver uma decisão, você será avisado e poderá acompanhar pelo site.',
     ]),
     notifyAdminPush('Novo pedido de empréstimo', `${fullName} pediu ${fmtBRL(amount)} em ${installments}x. Toque para analisar.`),
     notifyClientPushFor({ cpf, email }, 'Recebemos seu pedido', `Seu pedido de ${fmtBRL(amount)} em ${installments}x está sob análise de crédito.`),
   ]);
-  sendJSON(res, 200, {
-    ok: true, id: appId,
-    installmentAmount: installmentValue,
-    totalToPay: round2(installmentValue * installments),
-  });
+  sendJSON(res, 200, { ok: true, id: appId, amount, installments });
 });
 
 // ------------------------------------------------------- atendimento (bot)
@@ -2139,8 +2144,8 @@ route('POST', '/api/support/order', async (req, res) => {
   if (!amount || amount < 10 || amount > 500) {
     return sendError(res, 400, 'O valor do pedido vai de R$ 10,00 a R$ 500,00.');
   }
-  if (!APPROVAL_INSTALLMENTS.includes(installments)) {
-    return sendError(res, 400, 'A quantidade de parcelas no pedido pelo chat deve ser 5, 10, 13, 15, 20, 25 ou 30.');
+  if (!validInstallments(installments)) {
+    return sendError(res, 400, 'A quantidade de parcelas no pedido pelo chat deve ser de 1 a 30.');
   }
   // O pedido pelo chat reutiliza os dados já salvos no cadastro do
   // cliente (endereço, comprovante, documento e chave Pix). Sem eles, o
@@ -2186,7 +2191,7 @@ route('POST', '/api/support/order', async (req, res) => {
   } catch {}
   const installmentAmount = clientInstallment(amount, installments);
   await appendChatMessage(c.id, 'user', `Quero pedir um empréstimo de ${fmtBRL(amount)} em ${installments}x.`);
-  await appendChatMessage(c.id, 'bot', `Pedido #${appId} criado pelo chat: ${fmtBRL(amount)} em ${installments}x de ${fmtBRL(installmentAmount)} — total ${fmtBRL(round2(installmentAmount * installments))}. O administrador foi avisado e vai analisar. Você acompanha o resultado na aba “Acompanhar”.`);
+  await appendChatMessage(c.id, 'bot', `Pedido #${appId} criado pelo chat: ${fmtBRL(amount)} em ${installments} parcela(s), sob análise de crédito. O administrador foi avisado e vai analisar. Você acompanha o resultado na aba “Acompanhar”.`);
   await Promise.all([
     notifyAdminByEmail(`Novo pedido pelo chat #${appId} — ${c.name}`, [
       'Olá!',
@@ -2196,10 +2201,7 @@ route('POST', '/api/support/order', async (req, res) => {
     notifyAdminPush('Novo pedido pelo chat', `${c.name} pediu ${fmtBRL(amount)} em ${installments}x pelo chat. Toque para analisar.`),
     notifyClientPush(c.id, 'Recebemos seu pedido', `Seu pedido de ${fmtBRL(amount)} em ${installments}x está sob análise de crédito.`),
   ]);
-  sendJSON(res, 200, {
-    ok: true, id: appId, source: 'chat',
-    installmentAmount, totalToPay: round2(installmentAmount * installments),
-  });
+  sendJSON(res, 200, { ok: true, id: appId, source: 'chat', amount, installments });
 });
 
 // ---- Devoluções / estornos (administrador)
@@ -2658,13 +2660,12 @@ route('POST', '/api/review-application', async (req, res) => {
   if (!approvedAmount || approvedAmount < 10 || approvedAmount > 500) {
     return sendError(res, 400, 'O valor aprovado vai de R$ 10,00 a R$ 500,00.');
   }
-  // Parcelas na aprovação: só 5, 10, 13, 15, 20, 25 ou 30. Se o administrador
-  // não informar, usa a quantidade pedida (se for uma das permitidas) ou a
-  // opção permitida mais próxima abaixo dela.
+  // Parcelas na aprovação: de 1 a 30. Se o administrador não informar,
+  // usa a quantidade pedida, limitada à faixa 1–30.
   const approvedInstallments = b.approvedInstallments !== undefined && b.approvedInstallments !== null && b.approvedInstallments !== ''
     ? Number(b.approvedInstallments) : defaultApprovalInstallments(app.installments);
-  if (!APPROVAL_INSTALLMENTS.includes(approvedInstallments)) {
-    return sendError(res, 400, 'A quantidade de parcelas na aprovação deve ser 5, 10, 13, 15, 20, 25 ou 30.');
+  if (!validInstallments(approvedInstallments)) {
+    return sendError(res, 400, 'A quantidade de parcelas na aprovação deve ser de 1 a 30.');
   }
   // Valor aprovado DIFERENTE do solicitado (maior ou menor): o empréstimo
   // NÃO é criado agora. O pedido fica aguardando o cliente aceitar o valor
@@ -2677,11 +2678,10 @@ route('POST', '/api/review-application', async (req, res) => {
     await db.prepare('INSERT INTO admin_audit (action, admin_id, target_loan_id, amount, details, created_at) VALUES (?, ?, ?, ?, ?, ?)')
       .run('approval_awaiting_acceptance', a.admin.id, null, approvedAmount,
         `Pedido #${app.id} de ${app.full_name} aprovado por R$ ${approvedAmount.toFixed(2)} em ${approvedInstallments}x (pedido R$ ${app.amount.toFixed(2)} em ${app.installments}x): aguardando o cliente aceitar o valor aprovado ou recusar a contraproposta.`, nowISO());
-    const counterInstallment = clientInstallment(approvedAmount, approvedInstallments);
     await Promise.all([
       notificationEmail(app.email, 'Seu pedido foi aprovado com um valor diferente — confirme no site', [
         `Olá, ${app.full_name}!`,
-        `Seu pedido de ${fmtBRL(app.amount)} foi analisado e aprovado no valor de ${fmtBRL(approvedAmount)} em ${approvedInstallments}x de ${fmtBRL(counterInstallment)} (total ${fmtBRL(round2(counterInstallment * approvedInstallments))}).`,
+        `Seu pedido de ${fmtBRL(app.amount)} foi analisado e o valor liberado, sob análise de crédito, é de ${fmtBRL(approvedAmount)} em ${approvedInstallments} parcela(s).`,
         'Para o empréstimo ser criado, entre no site e confirme se aceita esse valor. Se não aceitar, o pedido é cancelado e nenhum valor é enviado.',
       ]),
       notifyClientPushFor(app, 'Pedido aprovado com valor diferente', `Aprovado ${fmtBRL(approvedAmount)} em ${approvedInstallments}x. Entre no site para confirmar se aceita.`),
@@ -2689,11 +2689,10 @@ route('POST', '/api/review-application', async (req, res) => {
     return sendJSON(res, 200, { ok: true, status: 'awaiting_acceptance', approvedAmount, approvedInstallments, requestedAmount: app.amount, requestedInstallments: app.installments });
   }
   const result = await createLoanFromApproval(app, approvedAmount, approvedInstallments);
-  const approvedInstallmentValue = clientInstallment(approvedAmount, approvedInstallments);
   await Promise.all([
     notificationEmail(app.email, 'Pedido aprovado — Agora Empréstimos', [
       `Olá, ${app.full_name}!`,
-      `Seu pedido de empréstimo foi aprovado: ${fmtBRL(approvedAmount)} em ${approvedInstallments}x de ${fmtBRL(approvedInstallmentValue)} (total ${fmtBRL(round2(approvedInstallmentValue * approvedInstallments))}).`,
+      `Seu pedido de empréstimo foi aprovado: valor liberado de ${fmtBRL(approvedAmount)} em ${approvedInstallments} parcela(s).`,
       'O valor é enviado para a chave Pix do seu cadastro. Acompanhe as parcelas e os vencimentos pelo site.',
     ]),
     notifyClientPushFor(app, 'Pedido aprovado', `Seu empréstimo de ${fmtBRL(approvedAmount)} em ${approvedInstallments}x foi aprovado. Acompanhe pelo site.`),

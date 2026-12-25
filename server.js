@@ -354,6 +354,11 @@ async function initDb() {
   // aprovados não duplicar. Pedidos antigos ficam NULL (ainda não
   // avisados por esta função) até o administrador enviar.
   try { await db.exec('ALTER TABLE loan_applications ADD COLUMN approval_email_sent_at TEXT'); } catch {}
+  // Motivo da recusa informado pelo administrador ao recusar o pedido:
+  // enviado ao cliente por e-mail e no chat de Atendimento e exibido no
+  // cartão do pedido recusado. Pedidos recusados antes desta função
+  // ficam NULL (sem motivo registrado).
+  try { await db.exec('ALTER TABLE loan_applications ADD COLUMN rejection_reason TEXT'); } catch {}
   // Cobrança por boleto no Asaas: linha digitável e links retornados
   // pela API, guardados para reaproveitar a mesma cobrança pendente.
   try { await db.exec('ALTER TABLE installment_charges ADD COLUMN identification_field TEXT'); } catch {}
@@ -1501,6 +1506,7 @@ async function buildCustomerOverview(cpfRaw) {
     approvedInstallments: a.approved_installments || null, installments: a.installments,
     installmentAmount: clientInstallment(a.approved_amount || a.amount, a.installments),
     status: a.status, loanId: a.loan_id, createdAt: a.created_at,
+    rejectionReason: a.rejection_reason || null,
   }));
   const loans = await Promise.all((await db.prepare('SELECT * FROM loans WHERE client_cpf = ? ORDER BY id DESC').all(cpf)).map(loanSummary));
   return {
@@ -1829,6 +1835,7 @@ route('GET', '/api/my-account', async (req, res) => {
         // Valor da parcela/total só aparecem no empréstimo já criado
         // (para pagamento) e na área do administrador.
         status: a.status, loanId: a.loan_id, createdAt: a.created_at,
+        rejectionReason: a.rejection_reason || null,
       };
     }),
     loans,
@@ -2954,6 +2961,7 @@ route('GET', '/api/applications', async (req, res) => {
       hasIdDocument: !!x.id_document_data,
       hasSelfie: !!x.selfie_data,
       approvalEmailSentAt: x.approval_email_sent_at || null,
+      rejectionReason: x.rejection_reason || null,
       transfer: t ? {
         status: t.status, provider: t.provider, providerStatus: t.provider_status,
         errorMessage: t.error_message, amount: t.amount, createdAt: t.created_at,
@@ -2978,6 +2986,7 @@ route('GET', '/api/application/:id', async (req, res, params) => {
       ...app,
       approvedAmount: app.approved_amount || null,
       approvedInstallments: app.approved_installments || null,
+      rejectionReason: app.rejection_reason || null,
       installmentAmount: clientInstallment(app.amount, app.installments),
       totalToPay: round2(clientInstallment(app.amount, app.installments) * app.installments),
       hasProof: !!(app.proof_data),
@@ -3100,16 +3109,42 @@ route('POST', '/api/review-application', async (req, res) => {
   if (!app) return sendError(res, 404, 'Pedido não encontrado.');
   if (app.status !== 'pending') return sendError(res, 400, 'Este pedido já foi analisado.');
   if (!b.approve) {
-    await db.prepare("UPDATE loan_applications SET status = 'rejected' WHERE id = ?").run(app.id);
+    // Motivo da recusa obrigatório: motivo pré-definido e/ou texto livre
+    // detalhando. O motivo é gravado no pedido, vai na auditoria e é
+    // enviado ao cliente por e-mail e no chat de Atendimento.
+    const reasonBase = String(b.rejectionReason || b.rejection_reason || b.reason || '').trim();
+    const reasonDetail = String(b.rejectionDetail || b.rejection_detail || '').trim();
+    let rejectionReason = reasonBase;
+    if (reasonDetail && reasonBase && reasonBase !== 'Outro motivo') rejectionReason = `${reasonBase} — ${reasonDetail}`;
+    else if (reasonDetail) rejectionReason = reasonDetail;
+    rejectionReason = rejectionReason.slice(0, 500).trim();
+    if (!rejectionReason) {
+      return sendError(res, 400, 'Informe o motivo da recusa: escolha um motivo da lista ou escreva o motivo para o cliente ser avisado por e-mail e no chat.');
+    }
+    await db.prepare("UPDATE loan_applications SET status = 'rejected', rejection_reason = ? WHERE id = ?").run(rejectionReason, app.id);
+    await db.prepare('INSERT INTO admin_audit (action, admin_id, target_loan_id, amount, details, created_at) VALUES (?, ?, ?, ?, ?, ?)')
+      .run('application_rejected', a.admin.id, null, app.amount,
+        `Pedido #${app.id} de ${app.full_name} recusado (valor pedido: R$ ${app.amount.toFixed(2)} em ${app.installments}x). Motivo da recusa: ${rejectionReason}`, nowISO());
+    // Mensagem automática no chat de Atendimento do cliente (cria a
+    // conversa se ainda não existir). Falha aqui não desfaz a recusa.
+    try {
+      const accountId = await clientAccountIdFor(app);
+      if (accountId) {
+        await appendChatMessage(accountId, 'bot',
+          `Olá, ${app.full_name}! Seu pedido de empréstimo #${app.id} de ${fmtBRL(app.amount)} foi analisado e, infelizmente, não foi possível aprovar desta vez. Motivo da recusa: ${rejectionReason}. Você pode corrigir o que for necessário e fazer um novo pedido em outro momento pelo site — ele passará por uma nova análise de crédito. Se tiver alguma dúvida, fale com a gente aqui no Atendimento.`);
+      }
+    } catch {}
     await Promise.all([
       notificationEmail(app.email, 'Atualização sobre seu pedido — Agora Empréstimos', [
         `Olá, ${app.full_name}!`,
         `Agradecemos seu pedido de empréstimo de ${fmtBRL(app.amount)}. Depois da análise de crédito, infelizmente não foi possível aprovar o pedido desta vez.`,
-        'Você pode acompanhar sua conta pelo site e fazer um novo pedido em outro momento.',
+        `Motivo da recusa: ${rejectionReason}.`,
+        'Você pode corrigir o que for necessário e fazer um novo pedido em outro momento pelo site. O novo pedido passará por uma nova análise de crédito, sem garantia de aprovação.',
+        'Se tiver alguma dúvida, fale com a gente no Atendimento dentro do site.',
       ]),
-      notifyClientPushFor(app, 'Atualização sobre seu pedido', 'Depois da análise de crédito, não foi possível aprovar seu pedido desta vez. Veja os detalhes no site.'),
+      notifyClientPushFor(app, 'Atualização sobre seu pedido', `Não foi possível aprovar seu pedido desta vez. Motivo: ${rejectionReason}. Veja os detalhes no site e no Atendimento.`),
     ]);
-    return sendJSON(res, 200, { ok: true, status: 'rejected' });
+    return sendJSON(res, 200, { ok: true, status: 'rejected', rejectionReason });
   }
   const approvedAmount = b.approvedAmount !== undefined && b.approvedAmount !== null && b.approvedAmount !== ''
     ? Number(b.approvedAmount) : app.amount;

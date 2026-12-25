@@ -192,6 +192,39 @@ code.pix{background:#f1f5f2;border:1px solid var(--border);border-radius:8px;pad
 .timeline .tl-sub{font-size:13px;color:var(--muted)}
 .toast-live{position:fixed;left:50%;transform:translateX(-50%);bottom:18px;z-index:80;background:var(--green-d);color:#fff;border-radius:999px;padding:12px 18px;font-weight:700;box-shadow:0 10px 28px rgba(0,0,0,.28);max-width:92vw;text-align:center}
 @media(max-width:640px){.kpi{grid-template-columns:1fr 1fr}.kpi .v.big{font-size:24px}.btn{padding:12px 16px}.tabs.admin-tabs{margin-left:-16px;margin-right:-16px;padding-left:16px;padding-right:16px}}
+/* ---------- Minhas parcelas (cliente): moderna e mobile-first ---------- */
+.tabs.client-tabs{flex-wrap:nowrap;overflow-x:auto;-webkit-overflow-scrolling:touch;scrollbar-width:thin;padding-bottom:8px}
+.tabs.client-tabs button{flex:0 0 auto;white-space:nowrap;padding:11px 16px}
+.installments-hero{background:linear-gradient(145deg,#0d8a46,#064e28);color:#fff;border:0;border-radius:20px;padding:20px;box-shadow:0 14px 34px rgba(6,78,40,.24)}
+.installments-hero h2{font-size:25px;margin-bottom:4px}.installments-hero .small{color:#d8efe0}
+.installments-summary{display:grid;grid-template-columns:repeat(3,1fr);gap:10px;margin-top:16px}
+.installments-summary div{background:rgba(255,255,255,.13);border:1px solid rgba(255,255,255,.2);border-radius:14px;padding:12px}
+.installments-summary span{display:block;font-size:12px;color:#d8efe0}.installments-summary strong{display:block;font-size:19px;margin-top:3px;overflow-wrap:anywhere}
+.loan-card{border-radius:20px;padding:20px;box-shadow:0 10px 28px rgba(18,64,40,.09)}
+.loan-card-head{display:flex;justify-content:space-between;gap:12px;align-items:flex-start;flex-wrap:wrap}
+.loan-progress{height:12px;background:#e3eee7;border-radius:99px;overflow:hidden;margin:10px 0 8px}
+.loan-progress i{display:block;height:100%;background:linear-gradient(90deg,#16a34a,#f2b705);border-radius:99px;transition:width .35s}
+.next-due{background:#f2faf5;border:1.5px solid #bfe6cc;border-radius:16px;padding:15px;margin:14px 0}
+.next-due.urgent{background:#fff5f5;border-color:#f2b8b5}.next-due.today{background:#fff8e1;border-color:#f2d98c}
+.next-due strong{font-size:21px;color:var(--green-d)}.next-due.urgent strong{color:var(--red)}
+.pay-actions{display:grid;grid-template-columns:1.35fr 1fr;gap:10px;margin-top:12px}
+.pay-actions .btn{width:100%;padding:15px 12px;border-radius:13px;font-size:16px}
+.installment-list{display:grid;gap:10px;margin-top:14px}
+.installment-row{display:grid;grid-template-columns:auto 1fr auto;gap:12px;align-items:center;border:1.5px solid var(--border);border-radius:16px;padding:13px;background:#fff}
+.installment-row.paid{background:#f2faf5;border-color:#bfe6cc}.installment-row.overdue{background:#fff5f5;border-color:#f2b8b5}.installment-row.due-today{background:#fff8e1;border-color:#f2d98c}
+.installment-num{width:42px;height:42px;border-radius:50%;display:flex;align-items:center;justify-content:center;background:#e7f6ec;color:var(--green-d);font-weight:900}
+.installment-row.overdue .installment-num{background:#fdecea;color:var(--red)}.installment-row.due-today .installment-num{background:#fff3cd;color:#7a5b00}
+.installment-main strong{display:block;font-size:16px}.installment-main span{display:block;color:var(--muted);font-size:13px;margin-top:2px}
+.installment-side{text-align:right}.installment-side strong{display:block;font-size:17px;margin-bottom:5px}
+.installment-pay{display:flex;gap:6px;justify-content:flex-end;margin-top:8px;flex-wrap:wrap}
+.badge.upcoming{background:#eef3f0;color:#52665a}.badge.partial{background:#e3f0ff;color:#14509e}
+.payment-sheet{max-width:560px;margin:0 auto}.payment-amount{text-align:center;background:#f2faf5;border:1.5px solid #bfe6cc;border-radius:18px;padding:16px;margin:12px 0}
+.payment-amount span{display:block;color:var(--muted);font-size:13px}.payment-amount strong{display:block;color:var(--green-d);font-size:32px;line-height:1.15}
+.pix-qr{text-align:center;margin:14px 0}.pix-qr img{width:min(300px,82vw);height:auto;background:#fff;padding:10px;border:1.5px solid var(--border);border-radius:18px;box-shadow:0 10px 26px rgba(18,64,40,.12)}
+.pix-key-card{background:#fff8e1;border:1.5px solid #f2d98c;border-radius:16px;padding:15px;margin:14px 0}
+.pix-key-value{display:block;background:#fff;border:1px solid #ead9a3;border-radius:10px;padding:11px;margin:9px 0;word-break:break-all;font-weight:800;color:#5c4700}
+.payment-copy{width:100%;padding:15px;border-radius:13px;font-size:16px;margin-top:10px}
+@media(max-width:640px){.installments-summary{grid-template-columns:1fr}.pay-actions{grid-template-columns:1fr}.installment-row{grid-template-columns:auto 1fr}.installment-side{grid-column:2;text-align:left}.installment-pay{justify-content:flex-start}.loan-card{padding:16px}}
 </style>
 </head>
 <body>
@@ -718,12 +751,12 @@ async function renderClient(app) {
   try { myData = await api('/api/my-account'); } catch (e) { saveToken(''); state.role = ''; render(); return; }
   try { state.pendingAcceptance = (await api('/api/client/notifications')).notifications || []; } catch { state.pendingAcceptance = []; }
   const pendingCount = (state.pendingAcceptance || []).length;
-  const tabs = [['solicitar', 'Solicitar'], ['acompanhar', 'Acompanhar'], ['meus-dados', 'Meus dados'], ['atendimento', 'Atendimento ao cliente'], ['minha-conta', 'Minha conta']];
+  const tabs = [['solicitar', 'Solicitar'], ['acompanhar', '💳 Minhas parcelas'], ['meus-dados', 'Meus dados'], ['atendimento', 'Atendimento ao cliente'], ['minha-conta', 'Minha conta']];
   app.innerHTML = `
   <div id="msg"></div>
   <h1>Olá, ${esc(myData.account.name)}</h1>
   <p class="small">Empréstimos de R$ 10 a R$ 500, sob análise de crédito. ${myData.limit ? (myData.limit.approved === 'approved' ? `Seu limite aprovado: <strong>${BRL(myData.limit.amount)}</strong>.` : myData.limit.approved === 'not_approved' ? 'Sua análise de crédito não foi aprovada para novos empréstimos.' : 'Sua análise de crédito está em andamento.') : 'Sua análise de crédito está em andamento.'}</p>
-  <div class="tabs">${tabs.map(([k, l]) => `<button data-t="${k}" class="${state.clientTab === k ? 'active' : ''}">${l}${k === 'acompanhar' && pendingCount ? ` <span class="badge">${pendingCount}</span>` : ''}</button>`).join('')}</div>
+  <div class="tabs client-tabs">${tabs.map(([k, l]) => `<button data-t="${k}" class="${state.clientTab === k ? 'active' : ''}">${l}${k === 'acompanhar' && pendingCount ? ` <span class="badge">${pendingCount}</span>` : ''}</button>`).join('')}</div>
   <div id="client-body"></div>`;
   showFlash();
   $$('.tabs button', app).forEach((b) => b.onclick = () => { state.clientTab = b.dataset.t; renderClient(app); });
@@ -733,20 +766,30 @@ async function renderClient(app) {
   else if (state.clientTab === 'meus-dados') renderClientProfile(body);
   else if (state.clientTab === 'atendimento') renderClientSupport(body);
   else renderClientAccount(body);
-  // Atualização automática na aba Acompanhar: a notificação de aceite
-  // aparece para o cliente na hora, sem ele precisar recarregar. Só
-  // redesenha a tela quando algo mudou (novo pedido, mudança de status ou
-  // nova notificação), para não desfazer a escolha de parcelas do cliente
-  // no cartão de aceite.
+  // Atualização automática em Minhas parcelas: pedidos, contrato,
+  // parcelas pagas/vencidas e chave de recebimento aparecem ao vivo,
+  // sem recarregar. Se a tela de pagamento estiver aberta, o redesenho
+  // espera ela fechar, para o QR Code não sumir no meio do pagamento.
   if (state.clientTab === 'acompanhar') {
+    const clientLiveSignature = (data, notifications) => JSON.stringify({
+      apps: (data.applications || []).map((x) => [x.id, x.status, x.approvedAmount, x.rejectionReason]),
+      loans: (data.loans || []).map((l) => [l.id, l.status, l.paid, l.remaining,
+        (l.installmentsDetail || []).map((x) => [x.installment, x.status, x.paid, x.remaining])]),
+      contract: data.contract ? [data.contract.loanId, data.contract.status, data.contract.signedAt] : null,
+      paymentPix: data.paymentPix ? data.paymentPix.key : null,
+      notifications: (notifications || []).length,
+    });
     clientTimer = setInterval(async () => {
+      if (document.visibilityState !== 'visible') return;
       try {
         const fresh = await api('/api/my-account');
         const freshN = (await api('/api/client/notifications')).notifications || [];
-        const sig = JSON.stringify((fresh.applications || []).map((x) => [x.id, x.status, x.approvedAmount])) + '|' + freshN.length;
-        const oldSig = JSON.stringify(((myData && myData.applications) || []).map((x) => [x.id, x.status, x.approvedAmount])) + '|' + (state.pendingAcceptance || []).length;
+        const sig = clientLiveSignature(fresh, freshN);
+        const oldSig = clientLiveSignature(myData || {}, state.pendingAcceptance || []);
+        if (sig === oldSig) { myData = fresh; state.pendingAcceptance = freshN; return; }
+        if (document.querySelector('#modal.open')) return;
         myData = fresh; state.pendingAcceptance = freshN;
-        if (sig !== oldSig && state.clientTab === 'acompanhar') renderClient($('#app'));
+        if (state.clientTab === 'acompanhar') renderClient($('#app'));
       } catch {}
     }, 5000);
   }
@@ -882,12 +925,12 @@ function requestBlockCardHTML() {
   const b = myData.requestBlock || {};
   let detail = '';
   if (b.type === 'pending') detail = `Pedido #${b.applicationId} em análise${b.createdAt ? ' desde ' + new Date(b.createdAt).toLocaleString('pt-BR') : ''}. Assim que houver a resposta, você poderá pedir outro se for recusado.`;
-  else if (b.type === 'awaiting_acceptance') detail = `Pedido #${b.applicationId} aguardando a sua confirmação na aba Acompanhar: aceite o valor aprovado ou recuse a contraproposta para liberar um novo pedido.`;
+  else if (b.type === 'awaiting_acceptance') detail = `Pedido #${b.applicationId} aguardando a sua confirmação na aba Minhas parcelas: aceite o valor aprovado ou recuse a contraproposta para liberar um novo pedido.`;
   else if (b.type === 'active_loan') detail = `Empréstimo #${b.loanId} em andamento: restam ${BRL(b.remaining || 0)} em ${b.installmentsRemaining || 0} parcela(s)${b.overdueInstallments ? `, com ${b.overdueInstallments} parcela(s) vencida(s)` : ''}. Quite todas as parcelas para pedir outro.`;
   return `<div class="card" style="border:2px solid #b26a00;background:#fff8e1"><h2>Um pedido por vez</h2>
   <p><strong>${esc(myData.requestBlockReason || 'Você já tem um pedido ou empréstimo em andamento.')}</strong></p>
   <p class="small">${esc(detail)}</p>
-  <div class="row"><button class="btn sm" id="btn-go-track">Ver na aba Acompanhar</button></div></div>`;
+  <div class="row"><button class="btn sm" id="btn-go-track">Ver na aba Minhas parcelas</button></div></div>`;
 }
 function renderClientRequest(body) {
   // Um pedido/empréstimo por vez: bloqueado, mostra a situação atual em
@@ -1085,7 +1128,7 @@ function renderClientRequest(body) {
     }
     try {
       const r = await api('/api/submit-application', { method: 'POST', body: JSON.stringify(fd) });
-      showOk('Pedido enviado para análise! Você acompanha o resultado na aba “Acompanhar”.');
+      showOk('Pedido enviado para análise! Você acompanha o resultado na aba “Minhas parcelas”.');
       myData = await api('/api/my-account');
       state.clientTab = 'acompanhar'; renderClient($('#app'));
     } catch (err) { msg(`<div class="err">${esc(err.message)}</div>`); }
@@ -1117,44 +1160,203 @@ function chargeDueText(r) {
 // código copia-e-cola. A imagem vem pronta do servidor: do Asaas
 // quando a cobrança é dele, ou gerada pelo app a partir do código
 // com a chave aleatória do Caixa (Pix local).
+function localTodayISO() {
+  const parts = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'America/Sao_Paulo', year: 'numeric', month: '2-digit', day: '2-digit',
+  }).formatToParts(new Date());
+  const byType = Object.fromEntries(parts.map((p) => [p.type, p.value]));
+  return `${byType.year}-${byType.month}-${byType.day}`;
+}
+function pixKeyTypeLabel(type) {
+  return { random: 'chave aleatória', email: 'e-mail', cpf: 'CPF', cnpj: 'CNPJ', phone: 'telefone' }[type] || 'chave Pix';
+}
+async function copyPaymentText(text, button) {
+  const original = button ? button.textContent : '';
+  try {
+    if (navigator.clipboard && window.isSecureContext) await navigator.clipboard.writeText(text);
+    else {
+      const area = document.createElement('textarea');
+      area.value = text;
+      area.style.position = 'fixed';
+      area.style.opacity = '0';
+      document.body.appendChild(area);
+      area.select();
+      document.execCommand('copy');
+      area.remove();
+    }
+    if (button) {
+      button.textContent = 'Copiado! ✓';
+      setTimeout(() => { button.textContent = original; }, 2200);
+    }
+  } catch {
+    if (button) button.textContent = 'Toque e segure para copiar';
+  }
+}
+function pixKeyHTML(r) {
+  const key = r.receivePixKey || (myData && myData.paymentPix && myData.paymentPix.key) || '';
+  if (!key) return '';
+  const type = r.receivePixKeyType || (myData && myData.paymentPix && myData.paymentPix.keyType) || '';
+  return `<div class="pix-key-card">
+    <strong>🔑 Pagar direto pela ${pixKeyTypeLabel(type)}</strong>
+    <span class="pix-key-value">${esc(key)}</span>
+    <button class="btn ghost payment-copy" data-copy-payment="${esc(key)}">Copiar chave</button>
+    <p class="small">Se o QR Code ou o copia-e-cola não funcionar no seu banco, pague <strong>${BRL(r.amount)}</strong> para esta chave e guarde o comprovante. A baixa pode precisar da confirmação do administrador.</p>
+  </div>`;
+}
 function pixQrHTML(r) {
   const img = r.pixQrCodeImage || (r.pixQrImage ? 'data:image/png;base64,' + r.pixQrImage : '');
   if (!img) return '';
-  return `<p><strong>Escaneie o QR Code ou copie o código Pix</strong> — ${BRL(r.amount)}</p>`
-    + `<p style="text-align:center"><img src="${img}" alt="QR Code Pix de ${BRL(r.amount)}" style="width:min(280px,80vw);height:auto;background:#fff;padding:8px;border:1px solid #ddd;border-radius:12px"></p>`;
+  return `<div class="pix-qr"><p><strong>Escaneie o QR Code ou copie o código Pix</strong> — ${BRL(r.amount)}</p>`
+    + `<img src="${img}" alt="QR Code Pix de ${BRL(r.amount)}"></div>`;
+}
+function bindPaymentCopyButtons(root) {
+  $$('[data-copy-payment]', root || document).forEach((button) => {
+    button.onclick = () => copyPaymentText(button.dataset.copyPayment || '', button);
+  });
 }
 async function openChargeModal(loanId, inst, method) {
-  const r = await api('/api/generate-charge', { method: 'POST', body: JSON.stringify({ loanId: Number(loanId), installment: Number(inst), method, today: new Date().toISOString().slice(0, 10) }) });
+  const r = await api('/api/generate-charge', { method: 'POST', body: JSON.stringify({ loanId: Number(loanId), installment: Number(inst), method, today: localTodayISO() }) });
+  const groupText = chargeGroupText(r);
+  const amountBox = `<div class="payment-amount"><span>Valor para pagar</span><strong>${BRL(r.amount)}</strong><span>${chargeDueText(r)}</span></div>`;
   if (method === 'boleto') {
     const line = r.identificationField || r.barcode || '';
     const link = r.bankSlipUrl || r.invoiceUrl || '';
-    openModal(`<h3>${chargeTitle(r, 'boleto', inst)}</h3>
-      <p class="small">${chargeDueText(r)} · Cobrança do Asaas${r.asaasEnvironment ? ' (' + (r.asaasEnvironment === 'production' ? 'Produção' : 'Testes/Sandbox') + ')' : ''}</p>
-      ${chargeGroupText(r) ? `<p class="small">${chargeGroupText(r)}</p>` : ''}
-      ${line ? `<p>Linha digitável:</p><code class="pix">${esc(line)}</code>` : ''}
-      <div class="row" style="margin-top:10px">
-        ${line ? `<button class="btn" onclick="navigator.clipboard.writeText(${JSON.stringify(line)});this.textContent='Copiado!'">Copiar linha digitável</button>` : ''}
-        ${link ? `<a class="btn ghost" href="${esc(link)}" target="_blank" rel="noopener">Abrir boleto</a>` : ''}
-        <button class="btn ghost" onclick="document.querySelector('#modal').classList.remove('open')">Fechar</button>
-      </div>
-      <p class="small">Depois do pagamento, a baixa acontece pela sincronização do Asaas ou pelo registro do administrador.</p>`);
-    return r;
+    openModal(`<div class="payment-sheet"><h3>${chargeTitle(r, 'boleto', inst)}</h3>
+      ${amountBox}
+      ${groupText ? `<p class="small">${groupText}</p>` : ''}
+      ${line ? `<p><strong>Linha digitável</strong></p><code class="pix">${esc(line)}</code>
+      <button class="btn payment-copy" data-copy-payment="${esc(line)}">Copiar linha digitável</button>` : ''}
+      ${link ? `<a class="btn ghost payment-copy" style="display:block;text-align:center;text-decoration:none" href="${esc(link)}" target="_blank" rel="noopener">Abrir boleto</a>` : ''}
+      <button class="btn ghost payment-copy" data-switch-payment="pix">Pagar via Pix</button>
+      <button class="btn ghost payment-copy" onclick="document.querySelector('#modal').classList.remove('open')">Fechar</button>
+      <p class="small">Depois do pagamento, a baixa acontece pela sincronização do Asaas ou pelo registro do administrador.</p></div>`);
+  } else {
+    openModal(`<div class="payment-sheet"><h3>${chargeTitle(r, 'pix', inst)}</h3>
+      ${amountBox}
+      ${groupText ? `<p class="small">${groupText}</p>` : ''}
+      ${r.warning ? `<div class="ok">${esc(r.warning)}</div>` : ''}
+      ${pixQrHTML(r)}
+      <p><strong>Pix copia e cola</strong></p><code class="pix">${esc(r.code || '')}</code>
+      <button class="btn payment-copy" data-copy-payment="${esc(r.code || '')}">Copiar código Pix</button>
+      ${pixKeyHTML(r)}
+      <button class="btn ghost payment-copy" data-switch-payment="boleto">Pagar por boleto</button>
+      <button class="btn ghost payment-copy" onclick="document.querySelector('#modal').classList.remove('open')">Fechar</button>
+      <p class="small">Confira o valor e o recebedor no app do banco antes de confirmar. Depois do pagamento, a baixa aparece aqui automaticamente ou após a confirmação do administrador.</p></div>`);
   }
-  openModal(`<h3>${chargeTitle(r, 'pix', inst)}</h3>
-    <p class="small">${chargeDueText(r)} · ${r.provider === 'asaas' ? 'Cobrança real do Asaas' + (r.asaasEnvironment ? ' (' + (r.asaasEnvironment === 'production' ? 'Produção' : 'Testes/Sandbox') + ')' : '') : 'Código gerado pelo app'}</p>
-    ${chargeGroupText(r) ? `<p class="small">${chargeGroupText(r)}</p>` : ''}
-    ${r.warning ? `<p class="small">${esc(r.warning)}</p>` : ''}
-    ${pixQrHTML(r)}
-    <p>Pix copia e cola:</p><code class="pix">${esc(r.code || '')}</code>
-    <div class="row" style="margin-top:10px"><button class="btn" onclick="navigator.clipboard.writeText(${JSON.stringify(r.code || '')});this.textContent='Copiado!'">Copiar código</button><button class="btn ghost" onclick="document.querySelector('#modal').classList.remove('open')">Fechar</button></div>
-    <p class="small">Depois do pagamento, a baixa acontece pela sincronização do Asaas ou pelo registro do administrador.</p>`);
+  bindPaymentCopyButtons($('#modal-box'));
+  $$('[data-switch-payment]', $('#modal-box')).forEach((button) => {
+    button.onclick = async () => {
+      button.disabled = true;
+      try { await openChargeModal(loanId, inst, button.dataset.switchPayment); }
+      catch (err) { button.disabled = false; showErr(err.message); }
+    };
+  });
   return r;
+}
+function fmtDateBRClient(value) {
+  return String(value || '').slice(0, 10).split('-').reverse().join('/');
+}
+function installmentVisual(x, today) {
+  if (x.status === 'paid' || x.remaining <= 0.005) return { kind: 'paid', label: '✓ Paga', row: 'paid' };
+  if (x.status === 'refunded') return { kind: 'cancelled', label: 'Estornada', row: '' };
+  if (x.paid > 0.005) return { kind: 'partial', label: 'Pagamento parcial', row: x.dueDate < today ? 'overdue' : x.dueDate === today ? 'due-today' : '' };
+  if (x.status === 'overdue' || x.dueDate < today) return { kind: 'overdue', label: '⏰ Vencida', row: 'overdue' };
+  if (x.dueDate === today) return { kind: 'dueToday', label: 'Vence hoje', row: 'due-today' };
+  return { kind: 'upcoming', label: 'A vencer', row: '' };
+}
+function clientLoanTimelineHTML(l, apps) {
+  const app = (apps || []).find((a) => a.loanId === l.id);
+  const contract = myData.contract && myData.contract.loanId === l.id ? myData.contract : null;
+  const paidCount = (l.installmentsDetail || []).filter((x) => x.remaining <= 0.005).length;
+  const steps = [
+    { label: 'Pedido recebido', sub: app ? new Date(app.createdAt).toLocaleString('pt-BR') : '', state: 'done' },
+    { label: 'Empréstimo aprovado', sub: l.start_date ? fmtDateBRClient(l.start_date) : '', state: 'done' },
+    contract
+      ? { label: contract.status === 'signed' ? 'Contrato assinado ✓' : 'Contrato aguardando assinatura', sub: contract.signedAt ? new Date(contract.signedAt).toLocaleString('pt-BR') : 'Assine pelo link enviado ao seu e-mail', state: contract.status === 'signed' ? 'done' : 'now' }
+      : { label: 'Contrato', sub: 'Gerado na aprovação', state: 'done' },
+    { label: l.status === 'paid' ? 'Empréstimo quitado ✓' : 'Pagamento das parcelas', sub: `${paidCount} de ${l.installments} parcela(s) paga(s)`, state: l.status === 'paid' ? 'done' : 'now' },
+  ];
+  const icon = { done: '✓', now: '●', todo: '○' };
+  return `<div class="timeline" aria-label="Linha do tempo do empréstimo">${steps.map((st) => `
+    <div class="tl-step ${st.state}"><span class="tl-dot">${icon[st.state] || '○'}</span>
+    <span><span class="tl-label">${esc(st.label)}</span>${st.sub ? `<br><span class="tl-sub">${esc(st.sub)}</span>` : ''}</span></div>`).join('')}</div>`;
+}
+function clientLoanCardHTML(l, apps) {
+  const today = localTodayISO();
+  const details = l.installmentsDetail || [];
+  const paidCount = details.filter((x) => x.remaining <= 0.005).length;
+  const progress = l.total_to_pay > 0 ? Math.min(100, Math.max(0, (l.paid / l.total_to_pay) * 100)) : 0;
+  const next = details.find((x) => x.remaining > 0.005 && x.status !== 'refunded');
+  const nextVisual = next ? installmentVisual(next, today) : null;
+  const status = l.status === 'paid'
+    ? statusBadgeHTML('paid', '✓ Quitado')
+    : l.status === 'cancelled'
+      ? statusBadgeHTML('cancelled', 'Cancelado')
+      : l.overdue > 0
+        ? statusBadgeHTML('overdue', '⏰ Com parcela vencida')
+        : statusBadgeHTML('approved', 'Ativo · em dia');
+  return `<article class="card loan-card">
+    <div class="loan-card-head">
+      <div><h3>Empréstimo #${l.id}</h3><p class="small">${BRL(l.amount)} liberados · ${l.installments}x de ${BRL(l.installment_amount)}</p></div>
+      ${status}
+    </div>
+    <div class="loan-progress" role="progressbar" aria-valuenow="${Math.round(progress)}" aria-valuemin="0" aria-valuemax="100" aria-label="Progresso do pagamento"><i style="width:${progress}%"></i></div>
+    <p class="small"><strong>${paidCount} de ${l.installments} parcelas pagas</strong> · pago ${BRL(l.paid)} · falta ${BRL(l.remaining)} de ${BRL(l.total_to_pay)}</p>
+    ${next && l.status !== 'cancelled' ? `<div class="next-due ${nextVisual.row}">
+      <span class="small">${nextVisual.kind === 'overdue' ? 'Parcela vencida' : nextVisual.kind === 'dueToday' ? 'Vence hoje' : 'Próximo vencimento'}</span><br>
+      <strong>Parcela ${next.installment} · ${BRL(next.remaining)}</strong>
+      <div class="small">Vencimento em ${fmtDateBRClient(next.dueDate)}${next.paid > 0.005 ? ` · já pago ${BRL(next.paid)} desta parcela` : ''}</div>
+      <div class="pay-actions">
+        <button class="btn" data-pay="${l.id}:${next.installment}:pix">Pagar via Pix</button>
+        <button class="btn ghost" data-pay="${l.id}:${next.installment}:boleto">Pagar por boleto</button>
+      </div>
+    </div>` : l.status === 'paid' ? '<div class="next-due"><strong>✓ Tudo pago</strong><div class="small">Seu empréstimo está quitado.</div></div>' : ''}
+    ${clientLoanTimelineHTML(l, apps)}
+    <h3 style="margin-top:16px">Todas as parcelas</h3>
+    <div class="installment-list">
+      ${details.map((x) => {
+        const visual = installmentVisual(x, today);
+        const canPay = l.status !== 'cancelled' && x.remaining > 0.005 && x.status !== 'refunded';
+        return `<div class="installment-row ${visual.row}">
+          <div class="installment-num">${x.installment}</div>
+          <div class="installment-main"><strong>Parcela ${x.installment} de ${l.installments}</strong>
+          <span>Vence em ${fmtDateBRClient(x.dueDate)}${x.paid > 0.005 && x.remaining > 0.005 ? ` · pago ${BRL(x.paid)} · falta ${BRL(x.remaining)}` : ''}</span></div>
+          <div class="installment-side"><strong>${BRL(x.remaining > 0.005 ? x.remaining : x.amount)}</strong>${statusBadgeHTML(visual.kind, visual.label)}
+          ${canPay ? `<div class="installment-pay"><button class="btn sm" data-pay="${l.id}:${x.installment}:pix">Pagar via Pix</button><button class="btn ghost sm" data-pay="${l.id}:${x.installment}:boleto">Boleto</button></div>` : ''}</div>
+        </div>`;
+      }).join('')}
+    </div>
+  </article>`;
+}
+function installmentsHeroHTML(loans) {
+  const active = (loans || []).filter((l) => l.status === 'active' && l.remaining > 0.005);
+  const remaining = active.reduce((sum, l) => sum + Number(l.remaining || 0), 0);
+  const open = active.flatMap((l) => (l.installmentsDetail || [])
+    .filter((x) => x.remaining > 0.005 && x.status !== 'refunded')
+    .map((x) => ({ ...x, loanId: l.id })))
+    .sort((a, b) => String(a.dueDate).localeCompare(String(b.dueDate)) || a.installment - b.installment);
+  const next = open[0];
+  const overdueCount = open.filter((x) => x.dueDate < localTodayISO()).length;
+  const paymentPix = myData.paymentPix || {};
+  return `<section class="card installments-hero">
+    <h2>💳 Minhas parcelas</h2>
+    <p class="small">Acompanhe e pague suas parcelas por Pix ou boleto. Esta tela atualiza sozinha quando um pagamento é confirmado.</p>
+    <div class="installments-summary">
+      <div><span>Total que falta</span><strong>${BRL(remaining)}</strong></div>
+      <div><span>Próximo vencimento</span><strong>${next ? fmtDateBRClient(next.dueDate) : '—'}</strong></div>
+      <div><span>Parcelas vencidas</span><strong>${overdueCount}</strong></div>
+    </div>
+    ${paymentPix.key ? `<p class="small" style="margin-top:14px">🔑 Chave de recebimento (${pixKeyTypeLabel(paymentPix.keyType)}): <strong style="overflow-wrap:anywhere">${esc(paymentPix.key)}</strong></p>` : ''}
+  </section>`;
 }
 function renderClientTrack(body) {
   const apps = myData.applications || [];
   const loans = myData.loans || [];
   const awaiting = apps.filter((a) => a.status === 'awaiting_acceptance');
-  body.innerHTML = contractCardHTML(myData.contract) + `
+  const loansHTML = `<div class="card"><h2>Meus empréstimos e parcelas</h2>
+  ${loans.length === 0 ? '<div class="empty-state">Nenhum empréstimo ainda.<br>Quando um pedido for aprovado, suas parcelas aparecem aqui.</div>' : loans.map((l) => clientLoanCardHTML(l, apps)).join('')}
+  </div>`;
+  body.innerHTML = installmentsHeroHTML(loans) + contractCardHTML(myData.contract) + loansHTML + `
   ${awaiting.map((a) => {
     const approved = a.proposedAmount || a.approvedAmount;
     const approvedN = a.approvedInstallments || a.installments;
@@ -1191,23 +1393,7 @@ function renderClientTrack(body) {
     </div>`).join('')}
   </div>
   <div class="card"><h2>Minhas devoluções</h2><div id="track-refunds-list"><p class="small">Carregando…</p></div></div>
-  <div class="card"><h2>Meus empréstimos</h2>
-  ${loans.length === 0 ? '<p class="small">Nenhum empréstimo ainda.</p>' : loans.map((l) => `
-    <div class="card">
-      <div class="row" style="justify-content:space-between">
-        <div><strong>Empréstimo #${l.id}</strong> — ${BRL(l.amount)} em ${l.installments}x de ${BRL(l.installment_amount)}</div>
-        ${l.status === 'paid' ? statusBadgeHTML('paid', '✓ Quitado') : l.status === 'cancelled' ? statusBadgeHTML('cancelled', 'Cancelado') : (l.overdue > 0 ? statusBadgeHTML('overdue', '⏰ Com parcela vencida') : statusBadgeHTML('approved', 'Ativo · em dia'))}
-      </div>
-      <p class="small">Pago ${BRL(l.paid)} · restante ${BRL(l.remaining)} · total ${BRL(l.total_to_pay)}</p>
-      <table><tr><th>Parcela</th><th>Vencimento</th><th>Valor</th><th>Status</th><th></th></tr>
-      ${l.installmentsDetail.map((x) => `<tr>
-        <td>${x.installment}</td><td>${x.dueDate.split('-').reverse().join('/')}</td><td>${BRL(x.amount)}</td>
-        <td>${x.status === 'paid' ? 'Paga' : x.status === 'refunded' ? 'Estornada' : x.status === 'overdue' ? 'Atrasada' : 'A vencer'}</td>
-        <td>${x.status === 'paid' || x.status === 'refunded' ? '' : `<button class="btn sm" data-pay="${l.id}:${x.installment}:pix">Pagar via Pix</button> <button class="btn ghost sm" data-pay="${l.id}:${x.installment}:boleto">Pagar por boleto</button>`}</td>
-      </tr>`).join('')}
-      </table>
-    </div>`).join('')}
-  </div>`;
+`;
   $$('[data-accept-installments]', body).forEach((sel) => {
     const appId = Number(sel.dataset.acceptInstallments);
     const a = awaiting.find((x) => x.id === appId);
@@ -1307,7 +1493,7 @@ async function renderClientSupport(body) {
       if (act.canRequestLoan === false) {
         el.innerHTML = `<div class="card" style="border:2px solid #b26a00;background:#fff8e1"><h3>Fazer um pedido</h3>
         <p class="small"><strong>${esc(act.requestBlockReason || 'Você já tem um pedido ou empréstimo em andamento.')}</strong> É um pedido por vez: o novo pedido libera após a recusa do pedido atual ou a quitação total do empréstimo.</p>
-        <button class="btn sm" id="btn-go-track-chat">Ver na aba Acompanhar</button></div>`;
+        <button class="btn sm" id="btn-go-track-chat">Ver na aba Minhas parcelas</button></div>`;
         const bgt = $('#btn-go-track-chat');
         if (bgt) bgt.onclick = () => { state.clientTab = 'acompanhar'; renderClient($('#app')); };
       } else if (!act.profileComplete) {
@@ -1698,7 +1884,7 @@ function applicationTimelineHTML(a, contract, loan) {
 }
 // Selos de status consistentes em todas as listas do painel.
 function statusBadgeHTML(kind, label) {
-  const cls = { pending: 'pending', approved: 'approved', rejected: 'rejected', overdue: 'overdue', waiting: 'waiting', dueToday: 'due-today', paid: 'synced', cancelled: 'cancelled' }[kind] || 'pending';
+  const cls = { pending: 'pending', approved: 'approved', rejected: 'rejected', overdue: 'overdue', waiting: 'waiting', dueToday: 'due-today', paid: 'synced', cancelled: 'cancelled', upcoming: 'upcoming', partial: 'partial' }[kind] || 'pending';
   return `<span class="badge ${cls}">${esc(label)}</span>`;
 }
 // Redesenha só o corpo da aba atual, preservando aba/sub-aba, buscas
@@ -2320,13 +2506,13 @@ async function openLoanDetail(id) {
   $$('[data-charge]').forEach((b) => b.onclick = async () => {
     const [loanId, inst, method] = b.dataset.charge.split(':');
     try {
-      const c = await api('/api/generate-charge', { method: 'POST', body: JSON.stringify({ loanId: Number(loanId), installment: Number(inst), method: method || 'pix', today: new Date().toISOString().slice(0, 10) }) });
+      const c = await api('/api/generate-charge', { method: 'POST', body: JSON.stringify({ loanId: Number(loanId), installment: Number(inst), method: method || 'pix', today: localTodayISO() }) });
       if ((method || 'pix') === 'boleto') {
         const line = c.identificationField || c.barcode || '';
         const link = c.bankSlipUrl || c.invoiceUrl || '';
         $('#loan-msg').innerHTML = `<p class="ok">${chargeTitle(c, 'boleto', inst)} gerado no Asaas${c.asaasEnvironment ? ' (' + (c.asaasEnvironment === 'production' ? 'Produção' : 'Testes/Sandbox') + ')' : ''}. ${chargeDueText(c)}.</p>${chargeGroupText(c) ? `<p class="small">${chargeGroupText(c)}</p>` : ''}${line ? `<code class="pix">${esc(line)}</code>` : ''}<div class="row" style="margin-top:8px">${line ? `<button class="btn sm" onclick="navigator.clipboard.writeText(${JSON.stringify(line)});this.textContent='Copiado!'">Copiar linha digitável</button>` : ''}${link ? `<a class="btn ghost sm" href="${esc(link)}" target="_blank" rel="noopener">Abrir boleto</a>` : ''}</div>`;
       } else {
-        $('#loan-msg').innerHTML = `<p class="ok">${chargeTitle(c, 'pix', inst)} gerado (${c.provider === 'asaas' ? 'Asaas' : 'app'}). ${chargeDueText(c)}.</p>${chargeGroupText(c) ? `<p class="small">${chargeGroupText(c)}</p>` : ''}${c.warning ? `<p class="err">${esc(c.warning)}</p>` : ''}${pixQrHTML(c)}<code class="pix">${esc(c.code || '')}</code><div class="row" style="margin-top:8px"><button class="btn sm" onclick="navigator.clipboard.writeText(${JSON.stringify(c.code || '')});this.textContent='Copiado!'">Copiar código</button></div>`;
+        $('#loan-msg').innerHTML = `<p class="ok">${chargeTitle(c, 'pix', inst)} gerado (${c.provider === 'asaas' ? 'Asaas' : 'app'}). ${chargeDueText(c)}.</p>${chargeGroupText(c) ? `<p class="small">${chargeGroupText(c)}</p>` : ''}${c.warning ? `<p class="err">${esc(c.warning)}</p>` : ''}${pixQrHTML(c)}<code class="pix">${esc(c.code || '')}</code><button class="btn payment-copy" data-copy-payment="${esc(c.code || '')}">Copiar código Pix</button>${pixKeyHTML(c)}`; bindPaymentCopyButtons($('#loan-msg'));
       }
     } catch (err) { $('#loan-msg').innerHTML = `<div class="err">${esc(err.message)}</div>`; }
   });

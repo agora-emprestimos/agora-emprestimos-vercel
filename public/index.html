@@ -4,11 +4,11 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Agora Empréstimos | Empréstimos de R$ 10 a R$ 500 via Pix</title>
-<meta name="description" content="Agora Empréstimos: empréstimos de R$ 10 a R$ 500, sob análise de crédito, com parcelas diárias, juros de 7% sobre o valor total em cada parcela e pagamento por Pix. Exemplo: R$ 100,00 em 5x = R$ 27,00 por parcela, total R$ 135,00. Solicite pelo navegador, sem instalar aplicativo.">
+<meta name="description" content="Agora Empréstimos: empréstimos de R$ 10 a R$ 500, sob análise de crédito, de 1 a 30 parcelas diárias e pagamento por Pix. Solicite pelo navegador, sem instalar aplicativo.">
 <meta name="robots" content="index, follow">
 <meta name="theme-color" content="#0b7a3e">
 <meta property="og:title" content="Agora Empréstimos | Empréstimos de R$ 10 a R$ 500 via Pix">
-<meta property="og:description" content="Empréstimos de R$ 10 a R$ 500, sob análise de crédito, com parcelas diárias e pagamento por Pix. Exemplo: R$ 100,00 em 5x = R$ 27,00 por parcela.">
+<meta property="og:description" content="Empréstimos de R$ 10 a R$ 500, sob análise de crédito, de 1 a 30 parcelas diárias e pagamento por Pix.">
 <meta property="og:type" content="website">
 <meta property="og:url" content="https://agora-emprestimos-vercel.vercel.app/">
 <meta name="twitter:card" content="summary">
@@ -230,13 +230,12 @@ function bindCpfFeedback(input, msgEl) {
   input.addEventListener('blur', check);
 }
 function installmentOf(amount, n) { return Math.round((amount / n + 0.07 * amount) * 100) / 100; }
-// Parcelas permitidas na aprovação: 5, 10, 13, 15, 20, 25 ou 30 (máximo 30).
-const APPROVAL_INSTALLMENTS = [5, 10, 13, 15, 20, 25, 30];
+// Parcelas de 1 a 30: cliente pede e administrador aprova nessa faixa.
+const APPROVAL_INSTALLMENTS = Array.from({ length: 30 }, (_, i) => i + 1);
 function defaultApprovalInstallments(requested) {
   const n = Number(requested);
-  if (APPROVAL_INSTALLMENTS.includes(n)) return n;
-  const below = APPROVAL_INSTALLMENTS.filter((x) => x <= n);
-  return below.length ? below[below.length - 1] : APPROVAL_INSTALLMENTS[0];
+  if (!Number.isFinite(n) || n < 1) return 5;
+  return Math.min(30, Math.trunc(n));
 }
 function showErr(msg) { const el = $('#msg'); if (el) el.innerHTML = `<div class="err">${esc(msg)}</div>`; }
 function showOk(msg) {
@@ -525,20 +524,19 @@ function renderAuth(app) {
     <div id="auth-extra"></div>
   </div>
   <div class="card auth-sim">
-    <h3>Simular empréstimo</h3>
+    <h3>Valores liberados</h3>
     <label>Valor (R$ 10 a R$ 500)</label>
     <input id="sim-amount" type="number" min="10" max="500" value="100">
-    <label>Nº de parcelas diárias (5 a 60)</label>
-    <input id="sim-inst" type="number" min="5" max="60" value="5">
+    <label>Nº de parcelas diárias (1 a 30)</label>
+    <input id="sim-inst" type="number" min="1" max="30" value="5">
     <p id="sim-out" style="font-weight:700"></p>
   </div>
     </div>
   </div>`;
   const sim = () => {
     const a = Math.min(500, Math.max(10, Number($('#sim-amount').value) || 0));
-    const n = Math.min(60, Math.max(5, Number($('#sim-inst').value) || 5));
-    const p = installmentOf(a, n);
-    $('#sim-out').textContent = `${n}x de ${BRL(p)} — total ${BRL(p * n)}`;
+    const n = Math.min(30, Math.max(1, Number($('#sim-inst').value) || 5));
+    $('#sim-out').textContent = `Valor de ${BRL(a)} em ${n} parcela(s), sob análise de crédito.`;
   };
   $('#sim-amount').addEventListener('input', sim); $('#sim-inst').addEventListener('input', sim); sim();
   $('#f-login').addEventListener('submit', async (e) => {
@@ -731,7 +729,7 @@ function renderClientRequest(body) {
   body.innerHTML = `
   <div class="card info-card">
     <h3>Sobre o empréstimo</h3>
-    <p>Empréstimos de <strong>R$ 10 a R$ 500, sob análise de crédito</strong>. Parcelas diárias, juros de 7% sobre o valor total em cada parcela. Exemplo: R$ 100,00 em 5x = R$ 27,00 por parcela, total R$ 135,00.</p>
+    <p>Empréstimos de <strong>R$ 10 a R$ 500, sob análise de crédito</strong>, de 1 a 30 parcelas diárias. O valor liberado depende da análise do administrador.</p>
   </div>
   <div class="card">
     <h2>Solicitar empréstimo</h2>
@@ -747,7 +745,7 @@ function renderClientRequest(body) {
       <div id="req-step-1">
         <div class="grid2">
           <div><label>Valor (R$)</label><input name="amount" type="number" min="10" max="500" step="0.01" required value="100"></div>
-          <div><label>Nº de parcelas diárias (5 a 60)</label><input name="installments" type="number" min="5" max="60" required value="5"></div>
+          <div><label>Nº de parcelas diárias (1 a 30)</label><input name="installments" type="number" min="1" max="30" required value="5"></div>
         </div>
         <p id="req-sim" style="font-weight:700"></p>
         <div class="grid2">
@@ -791,9 +789,8 @@ function renderClientRequest(body) {
   const sim = () => {
     const a = Number(f.amount.value) || 0;
     const n = Number(f.installments.value) || 5;
-    if (a >= 10 && a <= 500 && n >= 5 && n <= 60) {
-      const v = installmentOf(a, n);
-      $('#req-sim').textContent = `Simulação: ${n}x de ${BRL(v)} — total ${BRL(v * n)} (7% sobre o valor total em cada parcela)`;
+    if (a >= 10 && a <= 500 && n >= 1 && n <= 30) {
+      $('#req-sim').textContent = `Valor solicitado: ${BRL(a)} em ${n} parcela(s), sob análise de crédito.`;
     } else $('#req-sim').textContent = '';
   };
   f.amount.addEventListener('input', sim); f.installments.addEventListener('input', sim); sim();
@@ -817,14 +814,13 @@ function renderClientRequest(body) {
   const fillReview = () => {
     const a = Number(f.amount.value) || 0;
     const n = Number(f.installments.value) || 5;
-    const v = installmentOf(a, n);
     const docStatus = DOC_DEFS.map((def) => {
       const input = body.querySelector('#' + def.inputId);
       const chosen = input && input.files && input.files[0];
       return `${def.title}: <strong>${chosen ? esc(chosen.name) : 'arquivo já salvo'}</strong>`;
     }).join('<br>');
     $('#req-review').innerHTML = `
-      Valor solicitado: <strong>${BRL(a)}</strong> em <strong>${n}x</strong> de <strong>${BRL(v)}</strong> — total <strong>${BRL(v * n)}</strong><br>
+      Valor solicitado: <strong>${BRL(a)}</strong> em <strong>${n} parcela(s)</strong>, sob análise de crédito<br>
       Nome: <strong>${esc(f.fullName.value)}</strong> · CPF ${esc(f.cpf.value)}<br>
       Endereço: ${esc(f.addressStreet.value)}, ${esc(f.addressNumber.value)} — ${esc(f.addressNeighborhood.value)}, ${esc(f.addressCity.value)}/${esc(f.addressState.value)} · CEP ${esc(f.addressCep.value)}<br>
       Chave Pix para o depósito: <strong>${esc(f.pixKey.value)}</strong><br>
@@ -836,7 +832,7 @@ function renderClientRequest(body) {
     const a = Number(f.amount.value) || 0;
     const n = Number(f.installments.value) || 0;
     if (a < 10 || a > 500) { msg('<div class="err">O valor mínimo, sob análise de crédito, é R$ 10,00 e o máximo é R$ 500,00.</div>'); return; }
-    if (n < 5 || n > 60) { msg('<div class="err">Escolha de 5 a 60 parcelas diárias.</div>'); return; }
+    if (n < 1 || n > 30) { msg('<div class="err">Escolha de 1 a 30 parcelas diárias.</div>'); return; }
     if (!f.pixKey.value.trim()) { msg('<div class="err">Informe a chave Pix para o depósito.</div>'); return; }
     const bdInput = f.querySelector('input[name="birthDate"]');
     if (bdInput) {
@@ -884,7 +880,7 @@ function renderClientRequest(body) {
     }
     try {
       const r = await api('/api/submit-application', { method: 'POST', body: JSON.stringify(fd) });
-      showOk(`Pedido enviado para análise! Parcela de ${BRL(r.installmentAmount)}, total ${BRL(r.totalToPay)}.`);
+      showOk('Pedido enviado para análise! Você acompanha o resultado na aba “Acompanhar”.');
       myData = await api('/api/my-account');
       state.clientTab = 'acompanhar'; renderClient($('#app'));
     } catch (err) { msg(`<div class="err">${esc(err.message)}</div>`); }
@@ -899,13 +895,11 @@ function renderClientTrack(body) {
   ${awaiting.map((a) => {
     const approved = a.proposedAmount || a.approvedAmount;
     const approvedN = a.approvedInstallments || a.installments;
-    const pApproved = installmentOf(approved, approvedN);
-    const pRequested = installmentOf(a.amount, a.installments);
     return `<div class="card" style="border:2px solid #2e7d32;background:#f1f8f1">
     <h2>⚠ Seu pedido foi aprovado por ${BRL(approved)} (você pediu ${BRL(a.amount)})</h2>
-    <p>O administrador fez uma contraproposta no pedido #${a.id}. Você pode aceitar o valor aprovado ou recusar a contraproposta:</p>
-    <p class="small">Valor aprovado: ${BRL(approved)} em ${approvedN}x de ${BRL(pApproved)} — total ${BRL(pApproved * approvedN)}</p>
-    <p class="small">Valor pedido: ${BRL(a.amount)} em ${a.installments}x de ${BRL(pRequested)} — total ${BRL(pRequested * a.installments)}</p>
+    <p>O administrador fez uma contraproposta no pedido #${a.id}. Você pode aceitar o valor liberado ou recusar a contraproposta:</p>
+    <p class="small">Valor liberado, sob análise de crédito: ${BRL(approved)} em ${approvedN} parcela(s)</p>
+    <p class="small">Valor pedido: ${BRL(a.amount)} em ${a.installments} parcela(s)</p>
     <label>Quantidade de parcelas (vale se você aceitar o valor aprovado)</label>
     <select data-accept-installments="${a.id}">${APPROVAL_INSTALLMENTS.map((n) => `<option value="${n}" ${n === approvedN ? 'selected' : ''}>${n} parcelas</option>`).join('')}</select>
     <p class="small" id="accept-sim-${a.id}"></p>
@@ -929,7 +923,7 @@ function renderClientTrack(body) {
       ${a.status === 'approved' && a.approvedAmount !== null && a.approvedAmount !== undefined && a.approvedAmount !== a.amount
         ? `<p>Valor solicitado: <strong>${BRL(a.amount)}</strong> em ${a.installments}x · Valor aprovado: <strong>${BRL(a.approvedAmount)}</strong> em ${a.approvedInstallments || a.installments}x</p>`
         : a.status === 'approved' ? `<p>Valor aprovado: <strong>${BRL(a.approvedAmount ?? a.amount)}</strong> em ${a.approvedInstallments || a.installments}x</p>` : ''}
-      <p class="small">Parcela de ${BRL(a.installmentAmount)} · total ${BRL(a.totalToPay)} · pedido em ${new Date(a.createdAt).toLocaleString('pt-BR')}</p>
+      <p class="small">Pedido em ${new Date(a.createdAt).toLocaleString('pt-BR')} · sob análise de crédito</p>
     </div>`).join('')}
   </div>
   <div class="card"><h2>Minhas devoluções</h2><div id="track-refunds-list"><p class="small">Carregando…</p></div></div>
@@ -957,9 +951,8 @@ function renderClientTrack(body) {
     const approved = a.proposedAmount || a.approvedAmount;
     const update = () => {
       const n = Number(sel.value);
-      const pA = installmentOf(approved, n);
       const el = document.getElementById('accept-sim-' + appId);
-      if (el) el.textContent = `Com ${n} parcelas: valor aprovado ${BRL(approved)} em ${n}x de ${BRL(pA)} (total ${BRL(pA * n)})`;
+      if (el) el.textContent = `Valor liberado: ${BRL(approved)} em ${n} parcela(s), sob análise de crédito.`;
     };
     sel.onchange = update; update();
   });
@@ -1072,7 +1065,7 @@ async function renderClientSupport(body) {
           const a = Number($('#chat-order-amount').value) || 0;
           const n = Number($('#chat-order-installments').value) || 5;
           const el2 = $('#chat-order-sim');
-          if (a >= 10 && a <= 500) { const p = installmentOf(a, n); el2.textContent = `Prévia: ${n}x de ${BRL(p)} — total ${BRL(p * n)} (7% sobre o valor total em cada parcela)`; }
+          if (a >= 10 && a <= 500) { el2.textContent = `Valor solicitado: ${BRL(a)} em ${n} parcela(s), sob análise de crédito.`; }
           else el2.textContent = 'O valor vai de R$ 10,00 a R$ 500,00.';
         };
         $('#chat-order-amount').addEventListener('input', sim); $('#chat-order-installments').addEventListener('change', sim); sim();
@@ -1081,7 +1074,7 @@ async function renderClientSupport(body) {
             const r = await api('/api/support/order', { method: 'POST', body: JSON.stringify({ amount: Number($('#chat-order-amount').value), installments: Number($('#chat-order-installments').value) }) });
             state.supportAction = null; drawAction();
             const chat = await api('/api/support/chat'); state.chatMessages = chat.messages; draw();
-            showOk(`Pedido #${r.id} criado pelo chat! Parcela de ${BRL(r.installmentAmount)}, total ${BRL(r.totalToPay)}.`);
+            showOk(`Pedido #${r.id} criado pelo chat e enviado para análise!`);
             myData = await api('/api/my-account');
           } catch (err) { showErr(err.message); }
         };
@@ -1587,7 +1580,7 @@ async function openApplicationDetail(id) {
   ${pending ? `
   <section class="review-section" data-review-section="3">
     <h3>Etapa 3 de 4 — Decidir valor e parcelas</h3>
-    <p class="small">Você pode aprovar o valor pedido ou um valor diferente, de R$ 10,00 a R$ 500,00, e escolher as parcelas: só 5, 10, 13, 15, 20, 25 ou 30 (30 é o máximo). As parcelas são recalculadas com a mesma regra de 7% sobre o valor total. Se o valor aprovado for diferente do pedido, vira contraproposta: o cliente é avisado (e-mail e notificação) e precisa aceitar no site — recusar cancela o pedido e nenhum valor é enviado.</p>
+    <p class="small">Você pode aprovar o valor pedido ou um valor diferente, de R$ 10,00 a R$ 500,00, e escolher as parcelas: de 1 a 30. As parcelas são recalculadas com a mesma regra de 7% sobre o valor total. Se o valor aprovado for diferente do pedido, vira contraproposta: o cliente é avisado (e-mail e notificação) e precisa aceitar no site — recusar cancela o pedido e nenhum valor é enviado.</p>
     <label>Valor aprovado (R$)</label>
     <input id="approved-amount" type="number" min="10" max="500" step="0.01" value="${a.amount}">
     <label>Quantidade de parcelas</label>

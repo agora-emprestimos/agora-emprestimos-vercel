@@ -198,6 +198,7 @@ async function initDb() {
     provider TEXT NOT NULL DEFAULT 'local',
     provider_payment_id TEXT,
     provider_status TEXT,
+    installments_json TEXT,
     created_at TEXT NOT NULL,
     UNIQUE (loan_id, installment, method)
   );
@@ -364,6 +365,12 @@ async function initDb() {
   try { await db.exec('ALTER TABLE installment_charges ADD COLUMN identification_field TEXT'); } catch {}
   try { await db.exec('ALTER TABLE installment_charges ADD COLUMN bank_slip_url TEXT'); } catch {}
   try { await db.exec('ALTER TABLE installment_charges ADD COLUMN invoice_url TEXT'); } catch {}
+  // Agrupamento de parcelas na cobrança: o Asaas tem valor mínimo por
+  // cobrança (boleto R$ 10,00; Pix R$ 5,00), então parcelas pequenas são
+  // agrupadas numa cobrança só. installments_json guarda as parcelas
+  // cobertas (ex.: '[1,2,3,4]'); cobranças antigas ficam NULL e valem
+  // só para a parcela da coluna installment.
+  try { await db.exec('ALTER TABLE installment_charges ADD COLUMN installments_json TEXT'); } catch {}
   // Data de nascimento do cliente (cadastro). Perfis antigos ficam sem a
   // data (NULL) até o cliente completar em "Meus dados" ou no próximo pedido.
   try { await db.exec('ALTER TABLE client_profiles ADD COLUMN birth_date TEXT'); } catch {}
@@ -647,6 +654,40 @@ function fmtCPF(cpf) {
 }
 function fmtBRL(n) {
   return Number(n || 0).toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' });
+}
+
+// Valor mínimo por cobrança no Asaas: boleto só a partir de R$ 10,00 e
+// cobrança Pix só a partir de R$ 5,00. Parcela abaixo do mínimo do
+// método escolhido é agrupada com as parcelas seguintes ainda não
+// pagas até o total atingir o mínimo (escolha do Diego em 25/12/2026,
+// depois de a parcela de R$ 2,70 não gerar boleto nem cobrança Pix).
+const ASAAS_MIN_BOLETO = 10;
+const ASAAS_MIN_PIX = 5;
+function asaasMinForMethod(method) {
+  return method === 'boleto' ? ASAAS_MIN_BOLETO : ASAAS_MIN_PIX;
+}
+// Parcelas cobertas por uma cobrança: installments_json ('[1,2,3,4]')
+// nas cobranças agrupadas; cobranças antigas (NULL) cobrem só a parcela
+// da coluna installment.
+function chargeInstallments(row) {
+  if (row && row.installments_json) {
+    try {
+      const list = JSON.parse(row.installments_json);
+      if (Array.isArray(list) && list.length) return list.map(Number).filter((n) => n >= 1);
+    } catch { /* cai para a parcela única */ }
+  }
+  return row ? [Number(row.installment)] : [];
+}
+// "parcela 3" ou "parcelas 1 a 4", para descrições e avisos.
+// Cobrança do Asaas que cobre uma parcela (única ou agrupada), para o
+// estorno ser feito sobre a cobrança certa.
+async function findAsaasChargeForInstallment(loanId, installment) {
+  const rows = await db.prepare("SELECT * FROM installment_charges WHERE loan_id = ? AND provider = 'asaas' AND provider_payment_id IS NOT NULL ORDER BY id DESC").all(loanId);
+  return rows.find((c) => chargeInstallments(c).includes(installment)) || null;
+}
+function installmentsLabel(list) {
+  if (!list || list.length <= 1) return `parcela ${list && list[0]}`;
+  return `parcelas ${list[0]} a ${list[list.length - 1]}`;
 }
 
 // BR Code (Pix copia e cola) válido: campos com o comprimento certo e
@@ -1185,7 +1226,10 @@ async function loanInstallments(loan) {
   const paidMap = new Map();
   for (const p of paid) paidMap.set(p.installment, round2((paidMap.get(p.installment) || 0) + p.amount));
   const charges = await db.prepare('SELECT * FROM installment_charges WHERE loan_id = ?').all(loan.id);
-  const chargeMap = new Map(charges.map((c) => [`${c.installment}:${c.method}`, c]));
+  const chargeMap = new Map();
+  for (const c of charges) {
+    for (const covered of chargeInstallments(c)) chargeMap.set(`${covered}:${c.method}`, c);
+  }
   const out = [];
   for (let i = 1; i <= loan.installments; i++) {
     const due = addDays(loan.start_date, i - 1);
@@ -2472,7 +2516,7 @@ route('POST', '/api/support/refund-request', async (req, res) => {
   // Cobrança correspondente no Asaas (se houver): o estorno é feito sobre
   // ela quando o administrador aprovar. Sem cobrança no Asaas, a aprovação
   // falha de forma visível — o estorno precisa ser feito manualmente.
-  const charge = await db.prepare("SELECT * FROM installment_charges WHERE loan_id = ? AND installment = ? AND provider = 'asaas' AND provider_payment_id IS NOT NULL ORDER BY id DESC LIMIT 1").get(loan.id, installment);
+  const charge = await findAsaasChargeForInstallment(loan.id, installment);
   const info = await db.prepare(`INSERT INTO refund_requests
     (loan_id, installment, amount, reason, client_account_id, client_name, client_cpf,
      asaas_payment_id, status, requested_at, created_at, updated_at)
@@ -2608,7 +2652,7 @@ route('POST', '/api/admin/refund-requests/:id/review', async (req, res, params) 
   const settings = await getAsaasSettings();
   let error = null;
   let refundId = null;
-  const chargeRow = await db.prepare("SELECT provider_payment_id FROM installment_charges WHERE loan_id = ? AND installment = ? AND provider = 'asaas' AND provider_payment_id IS NOT NULL ORDER BY id DESC LIMIT 1").get(r.loan_id, r.installment);
+  const chargeRow = await findAsaasChargeForInstallment(r.loan_id, r.installment);
   const asaasPaymentId = r.asaas_payment_id || (chargeRow && chargeRow.provider_payment_id);
   if (!settings || !settings.api_key) {
     error = 'Asaas não conectado: configure a chave do Asaas na aba Asaas para executar o estorno.';
@@ -2691,16 +2735,30 @@ route('DELETE', '/api/admin/support-answer/:key', async (req, res, params) => {
 // O cliente escolhe Pix ou boleto. Com o Asaas conectado, a cobrança é
 // criada no Asaas (billingType PIX ou BOLETO) e reaproveitada enquanto
 // estiver pendente/vencida, sem duplicar cobrança do mesmo tipo para a
-// mesma parcela. Sem Asaas, o Pix pode cair para o código gerado pelo
-// app com a chave de recebimento do Caixa; boleto NÃO é inventado pelo
-// app — sem Asaas, a resposta orienta pagar via Pix ou falar com o
-// administrador, sem erro técnico cru para o cliente.
+// mesma parcela. O Asaas tem valor mínimo por cobrança (boleto
+// R$ 10,00; Pix R$ 5,00): parcela abaixo do mínimo é agrupada com as
+// parcelas seguintes ainda não pagas até o total atingir o mínimo, e a
+// cobrança cobre todas elas (installments_json). Se nem o saldo
+// restante atingir o mínimo, tenta o Asaas com o total restante mesmo
+// assim; recusado, o Pix cai para o código local do total e o boleto
+// devolve mensagem clara sobre o mínimo. Sem Asaas, o Pix pode cair
+// para o código gerado pelo app com a chave de recebimento do Caixa;
+// boleto NÃO é inventado pelo app — sem Asaas, a resposta orienta pagar
+// via Pix ou falar com o administrador, sem erro técnico cru para o
+// cliente. Quando o Asaas falha e o Pix cai para o código local, o
+// administrador recebe o motivo (warning/asaasError) e o cliente uma
+// mensagem simples.
 function chargeResponse(row, extra = {}) {
   if (!row) return null;
+  const covered = chargeInstallments(row);
   return {
     id: row.id,
     loanId: row.loan_id !== undefined ? row.loan_id : row.loanId,
     installment: row.installment,
+    installments: covered,
+    firstInstallment: covered[0],
+    lastInstallment: covered[covered.length - 1],
+    grouped: covered.length > 1,
     amount: row.amount,
     dueDate: row.due_date || row.dueDate,
     originalDueDate: extra.originalDueDate || row.due_date || row.dueDate,
@@ -2717,6 +2775,8 @@ function chargeResponse(row, extra = {}) {
     providerStatus: row.provider_status || row.providerStatus || null,
     asaasEnvironment: extra.asaasEnvironment || null,
     reused: !!extra.reused,
+    warning: extra.warning || null,
+    asaasError: extra.asaasError || null,
   };
 }
 route('POST', '/api/generate-charge', async (req, res) => {
@@ -2734,21 +2794,42 @@ route('POST', '/api/generate-charge', async (req, res) => {
     return sendError(res, 403, 'Este empréstimo não é seu.');
   }
   if (installment < 1 || installment > loan.installments) return sendError(res, 400, 'Parcela inválida.');
-  const paid = await db.prepare('SELECT COALESCE(SUM(amount),0) AS total FROM payments WHERE loan_id = ? AND installment = ?').get(loanId, installment);
-  if (paid && paid.total >= loan.installment_amount - 0.005) {
+  // Saldo restante de cada parcela (valor da parcela menos o já pago):
+  // é o que entra no agrupamento e no valor da cobrança.
+  const paidRows = await db.prepare('SELECT installment, COALESCE(SUM(amount),0) AS total FROM payments WHERE loan_id = ? GROUP BY installment').all(loanId);
+  const paidMap = new Map(paidRows.map((x) => [x.installment, x.total]));
+  const remainingOf = (i) => round2(loan.installment_amount - (paidMap.get(i) || 0));
+  if (remainingOf(installment) <= 0.005) {
     return sendError(res, 400, 'Esta parcela já está paga e não precisa de nova cobrança.');
   }
   const originalDueDate = addDays(loan.start_date, installment - 1);
   // O Asaas não aceita vencimento no passado: parcela vencida gera a
   // cobrança com vencimento para hoje (data válida mais próxima), e a
-  // tela avisa o ajuste.
+  // tela avisa o ajuste. Na cobrança agrupada vale o vencimento da
+  // primeira parcela do grupo.
   const dueDate = originalDueDate < today ? today : originalDueDate;
   const dueDateAdjusted = dueDate !== originalDueDate;
-  const amount = loan.installment_amount;
   const settings = await getAsaasSettings();
   const asaasConnected = !!(settings && settings.api_key);
-  const existing = await db.prepare('SELECT * FROM installment_charges WHERE loan_id = ? AND installment = ? AND method = ?')
-    .get(loanId, installment, method);
+  // Agrupamento até o mínimo do Asaas: parcelas consecutivas ainda não
+  // pagas a partir da escolhida. Sem Asaas conectado não há mínimo
+  // (Pix local de uma parcela só; boleto nem é gerado).
+  const minAmount = asaasConnected ? asaasMinForMethod(method) : 0;
+  const group = [];
+  let amount = 0;
+  for (let i = installment; i <= loan.installments && amount < minAmount - 0.005; i++) {
+    const remaining = remainingOf(i);
+    if (remaining <= 0.005) break;
+    group.push(i);
+    amount = round2(amount + remaining);
+  }
+  if (!group.length) { group.push(installment); amount = remainingOf(installment); }
+  const belowMinimum = asaasConnected && amount < minAmount - 0.005;
+  const groupLabel = installmentsLabel(group);
+  // Cobrança existente do mesmo método cobrindo a parcela pedida
+  // (inclusive agrupada começando antes dela): reaproveita sem duplicar.
+  const sameMethod = await db.prepare('SELECT * FROM installment_charges WHERE loan_id = ? AND method = ? ORDER BY id DESC').all(loanId, method);
+  const existing = sameMethod.find((c) => chargeInstallments(c).includes(installment)) || null;
   if (existing && existing.provider === 'asaas') {
     const status = String(existing.provider_status || 'PENDING').toUpperCase();
     const usable = ['PENDING', 'OVERDUE'].includes(status)
@@ -2775,8 +2856,17 @@ route('POST', '/api/generate-charge', async (req, res) => {
   } else if (existing && method === 'pix') {
     return sendJSON(res, 200, { ok: true, ...chargeResponse(existing, { originalDueDate, reused: true }) });
   }
+  // Cobranças do mesmo método sobrepostas ao novo grupo (ex.: boleto
+  // das parcelas 2 a 5 e agora um das 1 a 4): apaga os registros locais
+  // substituídos para não cobrar a mesma parcela em duas cobranças.
+  for (const c of sameMethod) {
+    if (existing && c.id === existing.id) continue;
+    if (chargeInstallments(c).some((i) => group.includes(i))) {
+      await db.prepare('DELETE FROM installment_charges WHERE id = ?').run(c.id);
+    }
+  }
 
-  let asaasFailed = false;
+  let asaasError = null;
   if (asaasConnected) {
     try {
       const app = await db.prepare('SELECT * FROM loan_applications WHERE loan_id = ? ORDER BY id DESC LIMIT 1').get(loanId);
@@ -2796,8 +2886,12 @@ route('POST', '/api/generate-charge', async (req, res) => {
         billingType: method === 'boleto' ? 'BOLETO' : 'PIX',
         value: amount,
         dueDate,
-        description: `Parcela ${installment} — Agora Empréstimos`,
-        externalReference: `agora-loan-${loanId}-installment-${installment}-${method}`,
+        description: group.length > 1
+          ? `Parcelas ${group[0]} a ${group[group.length - 1]} — Agora Empréstimos`
+          : `Parcela ${installment} — Agora Empréstimos`,
+        externalReference: group.length > 1
+          ? `agora-loan-${loanId}-installments-${group[0]}-${group[group.length - 1]}-${method}`
+          : `agora-loan-${loanId}-installment-${installment}-${method}`,
       });
       let code = null;
       let pixQrImage = null;
@@ -2819,10 +2913,11 @@ route('POST', '/api/generate-charge', async (req, res) => {
         }
       }
       const row = await db.prepare(`INSERT INTO installment_charges
-        (loan_id, installment, amount, due_date, method, code, barcode, identification_field, bank_slip_url, invoice_url, provider, provider_payment_id, provider_status, created_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'asaas', ?, ?, ?)`)
-        .run(loanId, installment, amount, dueDate, method, code, identificationField,
-          identificationField, bankSlipUrl, invoiceUrl, pay.id, pay.status || 'PENDING', nowISO());
+        (loan_id, installment, amount, due_date, method, code, barcode, identification_field, bank_slip_url, invoice_url, provider, provider_payment_id, provider_status, installments_json, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'asaas', ?, ?, ?, ?)`)
+        .run(loanId, group[0], amount, dueDate, method, code, identificationField,
+          identificationField, bankSlipUrl, invoiceUrl, pay.id, pay.status || 'PENDING',
+          JSON.stringify(group), nowISO());
       const saved = await db.prepare('SELECT * FROM installment_charges WHERE id = ?').get(Number(row.lastInsertRowid));
       return sendJSON(res, 200, {
         ok: true,
@@ -2830,8 +2925,13 @@ route('POST', '/api/generate-charge', async (req, res) => {
       });
     } catch (e) {
       console.error(`Asaas ${method} falhou:`, e.message);
-      asaasFailed = true;
+      asaasError = e.message;
       if (method === 'boleto') {
+        if (belowMinimum) {
+          return sendError(res, 400, s.role === 'admin'
+            ? `Não foi possível gerar o boleto: o Asaas só gera boleto a partir de ${fmtBRL(ASAAS_MIN_BOLETO)} e o saldo restante (${groupLabel}) é ${fmtBRL(amount)}. Erro do Asaas: ${e.message}`
+            : `O boleto só pode ser gerado a partir de ${fmtBRL(ASAAS_MIN_BOLETO)} e o saldo restante é ${fmtBRL(amount)}. Pague via Pix ou fale com o administrador.`);
+        }
         return sendError(res, 400, s.role === 'admin'
           ? `Não foi possível gerar o boleto no Asaas (${settings.environment === 'production' ? 'Produção' : 'Testes/Sandbox'}): ${e.message}`
           : 'Não foi possível gerar o boleto agora. Tente pagar via Pix ou fale com o administrador.');
@@ -2845,12 +2945,13 @@ route('POST', '/api/generate-charge', async (req, res) => {
 
   // Pix gerado pelo próprio app (BR Code válido, com a chave de
   // recebimento cadastrada pelo administrador na aba Caixa), quando o
-  // Asaas não está conectado ou falhou.
+  // Asaas não está conectado ou falhou. Com agrupamento, o código local
+  // é do total do grupo.
   const appSettings = await getAppSettings();
   if (!appSettings || !appSettings.receive_pix_key) {
     return sendError(res, 400, s.role === 'admin'
-      ? (asaasFailed
-        ? 'O Asaas não gerou a cobrança Pix agora e a chave Pix para receber pagamentos não está configurada. Cadastre a chave na aba Caixa para gerar o código pelo app.'
+      ? (asaasError
+        ? `O Asaas não gerou a cobrança Pix agora (${asaasError}) e a chave Pix para receber pagamentos não está configurada. Cadastre a chave na aba Caixa para gerar o código pelo app.`
         : 'Asaas não conectado e chave Pix para receber pagamentos não configurada. Conecte o Asaas ou cadastre a chave na aba Caixa.')
       : 'Não foi possível gerar o código Pix agora. Fale com o administrador.');
   }
@@ -2859,14 +2960,29 @@ route('POST', '/api/generate-charge', async (req, res) => {
     name: appSettings.receive_pix_name,
     city: appSettings.receive_pix_city,
     amount,
-    description: `Parcela ${installment} - Agora Emprestimos`,
+    description: group.length > 1
+      ? `Parcelas ${group[0]} a ${group[group.length - 1]} - Agora Emprestimos`
+      : `Parcela ${installment} - Agora Emprestimos`,
   });
   const row = await db.prepare(`INSERT INTO installment_charges
-    (loan_id, installment, amount, due_date, method, code, barcode, provider, provider_payment_id, provider_status, created_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?, 'local', NULL, NULL, ?)`)
-    .run(loanId, installment, amount, dueDate, method, code, null, nowISO());
+    (loan_id, installment, amount, due_date, method, code, barcode, provider, provider_payment_id, provider_status, installments_json, created_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, 'local', NULL, NULL, ?, ?)`)
+    .run(loanId, group[0], amount, dueDate, method, code, null, JSON.stringify(group), nowISO());
   const saved = await db.prepare('SELECT * FROM installment_charges WHERE id = ?').get(Number(row.lastInsertRowid));
-  sendJSON(res, 200, { ok: true, ...chargeResponse(saved, { originalDueDate, dueDateAdjusted }) });
+  sendJSON(res, 200, {
+    ok: true,
+    ...chargeResponse(saved, {
+      originalDueDate, dueDateAdjusted,
+      // Asaas falhou e caiu para o código local: o administrador vê o
+      // motivo; o cliente, uma mensagem simples.
+      warning: asaasError
+        ? (s.role === 'admin'
+          ? `O Asaas não gerou a cobrança Pix (${asaasError}); foi gerado o código Pix do app, sem baixa automática.`
+          : 'Código Pix gerado pelo app. Depois do pagamento, a baixa pode levar um tempo — se demorar, fale com o administrador.')
+        : null,
+      asaasError: asaasError && s.role === 'admin' ? asaasError : null,
+    }),
+  });
 });
 
 route('GET', '/api/receipt/:id', async (req, res, params) => {
@@ -4442,7 +4558,7 @@ route('GET', '/api/asaas-charges', async (req, res) => {
   const a = await adminFromSession(req, res); if (!a) return;
   const charges = await db.prepare(`SELECT ic.*, l.client_name AS clientName FROM installment_charges ic
     JOIN loans l ON l.id = ic.loan_id WHERE ic.provider = 'asaas' ORDER BY ic.id DESC`).all();
-  sendJSON(res, 200, { ok: true, charges });
+  sendJSON(res, 200, { ok: true, charges: charges.map((c) => ({ ...c, installments: chargeInstallments(c) })) });
 });
 
 route('GET', '/api/asaas-transfers', async (req, res) => {
@@ -4485,42 +4601,62 @@ route('POST', '/api/sync-asaas-payments', async (req, res) => {
       const status = (pay.status || '').toUpperCase();
       if (status === 'RECEIVED' || status === 'CONFIRMED' || status === 'RECEIVED_IN_CASH') {
         await db.prepare('UPDATE installment_charges SET provider_status = ? WHERE id = ?').run(status, ch.id);
-        const exists = await db.prepare('SELECT id FROM payments WHERE loan_id = ? AND installment = ?').get(ch.loan_id, ch.installment);
-        if (!exists) {
+        const loan = await db.prepare('SELECT * FROM loans WHERE id = ?').get(ch.loan_id);
+        // Distribui o valor recebido entre as parcelas cobertas pela
+        // cobrança (agrupada ou única): um registro de pagamento por
+        // parcela, só do saldo que ainda faltava em cada uma.
+        const covered = chargeInstallments(ch);
+        let toDistribute = round2(ch.amount);
+        let insertedTotal = 0;
+        const paidNow = [];
+        if (loan) {
+          for (const inst of covered) {
+            if (toDistribute <= 0.005) break;
+            const already = (await db.prepare('SELECT COALESCE(SUM(amount),0) AS total FROM payments WHERE loan_id = ? AND installment = ?').get(ch.loan_id, inst)).total;
+            const remaining = round2(loan.installment_amount - already);
+            if (remaining <= 0.005) continue;
+            const part = round2(Math.min(remaining, toDistribute));
+            const payMethod = ch.method === 'boleto' ? 'Boleto' : 'Pix';
+            await db.prepare("INSERT INTO payments (loan_id, installment, amount, method, paid_at, created_at) VALUES (?, ?, ?, ?, ?, ?)")
+              .run(ch.loan_id, inst, part, payMethod, nowISO(), nowISO());
+            toDistribute = round2(toDistribute - part);
+            insertedTotal = round2(insertedTotal + part);
+            paidNow.push(inst);
+          }
+        }
+        if (insertedTotal > 0) {
           const payMethod = ch.method === 'boleto' ? 'Boleto' : 'Pix';
-          await db.prepare("INSERT INTO payments (loan_id, installment, amount, method, paid_at, created_at) VALUES (?, ?, ?, ?, ?, ?)")
-            .run(ch.loan_id, ch.installment, ch.amount, payMethod, nowISO(), nowISO());
+          const label = installmentsLabel(paidNow);
           await db.prepare("INSERT INTO cash_entries (type, amount, method, description, date, loan_id, created_at) VALUES ('in', ?, ?, ?, ?, ?, ?)")
-            .run(ch.amount, payMethod, `${payMethod} recebido (Asaas) — parcela ${ch.installment}`, todayStr(), ch.loan_id, nowISO());
-          const loan = await db.prepare('SELECT * FROM loans WHERE id = ?').get(ch.loan_id);
+            .run(insertedTotal, payMethod, `${payMethod} recebido (Asaas) — ${label}`, todayStr(), ch.loan_id, nowISO());
           const after = await loanSummary(loan);
           if (after.remaining <= 0) await db.prepare("UPDATE loans SET status = 'paid' WHERE id = ?").run(ch.loan_id);
           // Baixa nova vinda do Asaas: avisa o cliente e o administrador.
           // Só neste ramo (pagamento ainda não existia), para não duplicar
           // avisos em sincronizações repetidas.
-          if (loan) {
-            const clientEmail = await clientEmailForLoan(loan);
-            if (clientEmail) {
-              emailNotifications.push(notificationEmail(clientEmail, after.remaining <= 0 ? 'Empréstimo quitado — Agora Empréstimos' : 'Pagamento confirmado — Agora Empréstimos', [
-                `Olá, ${loan.client_name}!`,
-                `Confirmamos o pagamento via ${payMethod} de ${fmtBRL(ch.amount)} referente à parcela ${ch.installment} de ${loan.installments} do seu empréstimo.`,
-                after.remaining <= 0
-                  ? 'Seu empréstimo está totalmente quitado. Obrigado! Você já pode solicitar um novo empréstimo pelo site, sempre sob análise de crédito.'
-                  : `Saldo restante do empréstimo: ${fmtBRL(after.remaining)}. Acompanhe as próximas parcelas pelo site.`,
-              ]));
-            }
-            emailNotifications.push(notifyClientPushFor(loan, 'Pagamento confirmado', after.remaining <= 0
-              ? `Parcela ${ch.installment} de ${fmtBRL(ch.amount)} confirmada via ${payMethod}. Empréstimo totalmente quitado!`
-              : `Parcela ${ch.installment} de ${fmtBRL(ch.amount)} confirmada via ${payMethod}. Saldo restante: ${fmtBRL(after.remaining)}.`));
-            emailNotifications.push(notifyAdminPush('Pagamento recebido', `${loan.client_name} pagou ${fmtBRL(ch.amount)} via ${payMethod} (parcela ${ch.installment} de ${loan.installments}).`));
-            emailNotifications.push(notifyAdminByEmail(`Pagamento recebido — ${loan.client_name}`, [
-              'Olá!',
-              `Pagamento via ${payMethod} confirmado na sincronização com o Asaas: ${loan.client_name} pagou ${fmtBRL(ch.amount)} (parcela ${ch.installment} de ${loan.installments} do empréstimo #${loan.id}).`,
+          const clientEmail = await clientEmailForLoan(loan);
+          if (clientEmail) {
+            emailNotifications.push(notificationEmail(clientEmail, after.remaining <= 0 ? 'Empréstimo quitado — Agora Empréstimos' : 'Pagamento confirmado — Agora Empréstimos', [
+              `Olá, ${loan.client_name}!`,
+              paidNow.length > 1
+                ? `Confirmamos o pagamento via ${payMethod} de ${fmtBRL(insertedTotal)} referente às ${label} de ${loan.installments} do seu empréstimo.`
+                : `Confirmamos o pagamento via ${payMethod} de ${fmtBRL(insertedTotal)} referente à parcela ${paidNow[0]} de ${loan.installments} do seu empréstimo.`,
               after.remaining <= 0
-                ? 'O empréstimo ficou totalmente quitado.'
-                : `Saldo restante do empréstimo: ${fmtBRL(after.remaining)}.`,
+                ? 'Seu empréstimo está totalmente quitado. Obrigado! Você já pode solicitar um novo empréstimo pelo site, sempre sob análise de crédito.'
+                : `Saldo restante do empréstimo: ${fmtBRL(after.remaining)}. Acompanhe as próximas parcelas pelo site.`,
             ]));
           }
+          emailNotifications.push(notifyClientPushFor(loan, 'Pagamento confirmado', after.remaining <= 0
+            ? `${paidNow.length > 1 ? `Parcelas ${paidNow[0]} a ${paidNow[paidNow.length - 1]}` : `Parcela ${paidNow[0]}`} de ${fmtBRL(insertedTotal)} confirmada via ${payMethod}. Empréstimo totalmente quitado!`
+            : `${paidNow.length > 1 ? `Parcelas ${paidNow[0]} a ${paidNow[paidNow.length - 1]}` : `Parcela ${paidNow[0]}`} de ${fmtBRL(insertedTotal)} confirmada via ${payMethod}. Saldo restante: ${fmtBRL(after.remaining)}.`));
+          emailNotifications.push(notifyAdminPush('Pagamento recebido', `${loan.client_name} pagou ${fmtBRL(insertedTotal)} via ${payMethod} (${label} de ${loan.installments}).`));
+          emailNotifications.push(notifyAdminByEmail(`Pagamento recebido — ${loan.client_name}`, [
+            'Olá!',
+            `Pagamento via ${payMethod} confirmado na sincronização com o Asaas: ${loan.client_name} pagou ${fmtBRL(insertedTotal)} (${label} de ${loan.installments} do empréstimo #${loan.id}).`,
+            after.remaining <= 0
+              ? 'O empréstimo ficou totalmente quitado.'
+              : `Saldo restante do empréstimo: ${fmtBRL(after.remaining)}.`,
+          ]));
         }
         done++;
       } else {

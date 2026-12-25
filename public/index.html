@@ -234,6 +234,17 @@ function bindCpfFeedback(input, msgEl) {
 function installmentOf(amount, n) { return Math.round((amount / n + 0.07 * amount) * 100) / 100; }
 // Parcelas de 1 a 30: cliente pede e administrador aprova nessa faixa.
 const APPROVAL_INSTALLMENTS = Array.from({ length: 30 }, (_, i) => i + 1);
+// Motivos pré-definidos da recusa de um pedido: o administrador escolhe
+// um (obrigatório) e pode detalhar em texto livre. O motivo é enviado
+// ao cliente por e-mail e no chat de Atendimento.
+const REJECTION_REASONS = [
+  'Documentos incompletos ou ilegíveis',
+  'Comprovante de endereço não confere',
+  'Renda não comprovada',
+  'Histórico de pagamentos',
+  'Limite de crédito no momento',
+  'Outro motivo',
+];
 function defaultApprovalInstallments(requested) {
   const n = Number(requested);
   if (!Number.isFinite(n) || n < 1) return 5;
@@ -1081,6 +1092,7 @@ function renderClientTrack(body) {
       ${a.status === 'awaiting_acceptance' ? `<p><strong>Aprovado por ${BRL(a.proposedAmount || a.approvedAmount)}</strong> — aceite o valor aprovado ou recuse a contraproposta no cartão acima.</p>` : ''}
       ${a.status === 'approved' && a.acceptanceChoice ? `<p>Você escolheu receber <strong>${BRL(a.approvedAmount)}</strong> em ${a.approvedInstallments || a.installments}x (aceitou o valor aprovado)</p>` : ''}
       ${a.status === 'rejected' && a.acceptanceChoice === 'declined' ? `<p><strong>Você recusou a contraproposta</strong> — o pedido foi cancelado e nenhum valor foi enviado.</p>` : ''}
+      ${a.status === 'rejected' && a.acceptanceChoice !== 'declined' && a.rejectionReason ? `<p><strong>Motivo da recusa:</strong> ${esc(a.rejectionReason)}</p><p class="small">Você pode corrigir o que for necessário e fazer um novo pedido em outro momento — ele passará por uma nova análise de crédito.</p>` : ''}
       ${a.status === 'approved' && a.approvedAmount !== null && a.approvedAmount !== undefined && a.approvedAmount !== a.amount
         ? `<p>Valor solicitado: <strong>${BRL(a.amount)}</strong> em ${a.installments}x · Valor aprovado: <strong>${BRL(a.approvedAmount)}</strong> em ${a.approvedInstallments || a.installments}x</p>`
         : a.status === 'approved' ? `<p>Valor aprovado: <strong>${BRL(a.approvedAmount ?? a.amount)}</strong> em ${a.approvedInstallments || a.installments}x</p>` : ''}
@@ -1696,7 +1708,7 @@ async function renderAdminPedidos(body) {
       ${a.status !== 'pending' ? approvedLine : ''}
       ${a.status === 'approved' ? `<p class="small">${transferStatusText(a)}</p>` : ''}
       ${a.status === 'rejected' && a.acceptance_choice === 'declined' ? '<p class="small"><strong>Cancelado pelo cliente</strong> — contraproposta recusada, nenhum empréstimo criado e nenhum valor enviado.</p>' : ''}
-      ${a.status === 'rejected' && a.acceptance_choice !== 'declined' ? '<p class="small">Recusado na análise de crédito.</p>' : ''}
+      ${a.status === 'rejected' && a.acceptance_choice !== 'declined' ? `<p class="small">Recusado na análise de crédito.${a.rejectionReason || a.rejection_reason ? ' <strong>Motivo da recusa:</strong> ' + esc(a.rejectionReason || a.rejection_reason) : ''}</p>` : ''}
       ${nextStep}
       <p class="small">Pedido em ${new Date(a.createdAt).toLocaleString('pt-BR')}${a.status === 'pending' ? ` · aguardando ${waitingTimeText(a.createdAt)}` : ''}</p>
       <p class="small">CPF ${esc(fmtCPF(a.cpf))} · Tel ${esc(a.phone)} · ${esc(a.email)}</p>
@@ -1750,6 +1762,7 @@ async function openApplicationDetail(id) {
   ${a.status === 'awaiting_acceptance' ? `<div class="card" style="border:2px solid #2e7d32;background:#f1f8f1"><strong>Aguardando aceite do cliente.</strong><br>Você aprovou ${BRL(a.proposed_amount || a.approved_amount)} em ${a.approvedInstallments || a.installments}x (pedido ${BRL(a.amount)} em ${a.installments}x). O empréstimo ainda não foi criado e o valor ainda não foi enviado — o cliente vai aceitar o valor aprovado ou recusar a contraproposta na área dele. Se recusar, o pedido é cancelado e nenhum empréstimo é criado.</div>` : ''}
   ${a.status === 'approved' && a.acceptance_choice ? `<p><strong>Escolha do cliente:</strong> recebeu ${BRL(a.approved_amount)} em ${a.approvedInstallments || a.installments}x (aceitou o valor aprovado)${a.acceptance_responded_at ? ' em ' + new Date(a.acceptance_responded_at).toLocaleString('pt-BR') : ''}.</p>` : ''}
   ${a.status === 'rejected' && a.acceptance_choice === 'declined' ? `<p><strong>O cliente recusou a contraproposta</strong>${a.acceptance_responded_at ? ' em ' + new Date(a.acceptance_responded_at).toLocaleString('pt-BR') : ''} — o pedido foi cancelado e nenhum empréstimo foi criado.</p>` : ''}
+  ${a.status === 'rejected' && a.acceptance_choice !== 'declined' && (a.rejectionReason || a.rejection_reason) ? `<p><strong>Motivo da recusa:</strong> ${esc(a.rejectionReason || a.rejection_reason)}</p>` : ''}
   ${stepsNav}
   <section class="review-section" data-review-section="1">
     <h3>${pending ? 'Etapa 1 de 4 — ' : ''}Conferir dados e documentos</h3>
@@ -1871,12 +1884,46 @@ async function openApplicationDetail(id) {
       renderAdmin($('#app'));
     } catch (err) { $('#review-msg').innerHTML = `<div class="err">${esc(err.message)}</div>`; }
   });
-  $('#btn-refuse').onclick = (e) => withBusy(e.currentTarget, async () => {
-    if (!confirm(`Recusar o pedido #${a.id} de ${a.full_name}? O cliente será avisado.`)) return;
+  $('#btn-refuse').onclick = () => openRejectApplicationModal(a);
+}
+
+// Modal de recusa do pedido: o motivo é obrigatório (pré-definido e/ou
+// texto livre) e é enviado ao cliente por e-mail e no chat de
+// Atendimento, além de ficar gravado no pedido.
+function openRejectApplicationModal(a) {
+  openModal(`
+  <h2>Recusar o pedido #${a.id} — ${esc(a.full_name)}</h2>
+  <p>Pedido de <strong>${BRL(a.amount)}</strong> em ${a.installments}x. Informe o <strong>motivo da recusa</strong>: ele será enviado ao cliente por <strong>e-mail</strong> e no <strong>chat de Atendimento</strong>, e ficará visível no pedido recusado.</p>
+  <label>Motivo da recusa (obrigatório)</label>
+  <select id="rejection-reason">
+    <option value="">Selecione o motivo…</option>
+    ${REJECTION_REASONS.map((r) => `<option value="${esc(r)}">${esc(r)}</option>`).join('')}
+  </select>
+  <label>Detalhe do motivo (opcional; obrigatório se escolher “Outro motivo”)</label>
+  <textarea id="rejection-detail" rows="3" maxlength="500" placeholder="Ex.: a foto do documento está cortada; envie uma foto nítida da frente e do verso."></textarea>
+  <div id="reject-msg"></div>
+  <div class="row" style="margin-top:12px">
+    <button class="btn danger" id="btn-confirm-reject">Recusar e avisar o cliente</button>
+    <button class="btn ghost" id="btn-back-reject">Voltar</button>
+  </div>`);
+  $('#btn-back-reject').onclick = () => openApplicationDetail(a.id);
+  $('#btn-confirm-reject').onclick = (e) => withBusy(e.currentTarget, async () => {
+    const rejectionReason = $('#rejection-reason').value;
+    const rejectionDetail = $('#rejection-detail').value.trim();
+    if (!rejectionReason && !rejectionDetail) {
+      $('#reject-msg').innerHTML = '<div class="err">Escolha o motivo da recusa ou escreva o motivo no campo de detalhe.</div>';
+      return;
+    }
+    if (rejectionReason === 'Outro motivo' && !rejectionDetail) {
+      $('#reject-msg').innerHTML = '<div class="err">Você escolheu “Outro motivo”: escreva o motivo no campo de detalhe.</div>';
+      return;
+    }
     try {
-      await api('/api/review-application', { method: 'POST', body: JSON.stringify({ id: a.id, approve: false }) });
-      closeModal(); showOk('Pedido recusado. O cliente foi avisado.'); renderAdmin($('#app'));
-    } catch (err) { $('#review-msg').innerHTML = `<div class="err">${esc(err.message)}</div>`; }
+      await api('/api/review-application', { method: 'POST', body: JSON.stringify({ id: a.id, approve: false, rejectionReason, rejectionDetail }) });
+      closeModal();
+      showOk('Pedido recusado. O motivo foi enviado ao cliente por e-mail e no chat de Atendimento.');
+      renderAdmin($('#app'));
+    } catch (err) { $('#reject-msg').innerHTML = `<div class="err">${esc(err.message)}</div>`; }
   });
 }
 
@@ -1901,7 +1948,7 @@ async function renderAdminLoans(body) {
     </div>`).join('')}
   </div>
   <div class="card"><h3>Histórico de cancelamentos e exclusões</h3>
-  ${(audit.audit || []).length === 0 ? '<p class="small">Nenhum cancelamento ou exclusão registrado.</p>' : audit.audit.map((x) => `<p class="small">${new Date(x.created_at).toLocaleString('pt-BR')} · ${esc(x.adminName || 'Cliente')} · ${{ cancel_loan: 'Cancelou', delete_loan: 'Excluiu', delete_client: 'Excluiu cliente', approval_awaiting_acceptance: 'Aprovou aguardando aceite do cliente', client_acceptance: 'Cliente aceitou o valor', client_declined_counteroffer: 'Cliente recusou a contraproposta', refund_requested: 'Cliente pediu devolução', refund_approved: 'Aprovou e estornou', refund_failed: 'Estorno falhou', refund_rejected: 'Recusou devolução', credit_check: 'Consultou Serasa', credit_check_result: 'Registrou resultado da consulta Serasa', contract_signed: 'Assinou o contrato', client_email_changed: 'Trocou o e-mail', client_email_recovered: 'Recuperou o e-mail' }[x.action] || x.action} ${x.target_loan_id ? 'o empréstimo #' + x.target_loan_id : ''} (${BRL(x.amount || 0)})${x.details ? ' · ' + esc(x.details) : ''}</p>`).join('')}
+  ${(audit.audit || []).length === 0 ? '<p class="small">Nenhum cancelamento ou exclusão registrado.</p>' : audit.audit.map((x) => `<p class="small">${new Date(x.created_at).toLocaleString('pt-BR')} · ${esc(x.adminName || 'Cliente')} · ${{ cancel_loan: 'Cancelou', delete_loan: 'Excluiu', delete_client: 'Excluiu cliente', approval_awaiting_acceptance: 'Aprovou aguardando aceite do cliente', client_acceptance: 'Cliente aceitou o valor', client_declined_counteroffer: 'Cliente recusou a contraproposta', refund_requested: 'Cliente pediu devolução', refund_approved: 'Aprovou e estornou', refund_failed: 'Estorno falhou', refund_rejected: 'Recusou devolução', application_rejected: 'Recusou o pedido', credit_check: 'Consultou Serasa', credit_check_result: 'Registrou resultado da consulta Serasa', contract_signed: 'Assinou o contrato', client_email_changed: 'Trocou o e-mail', client_email_recovered: 'Recuperou o e-mail' }[x.action] || x.action} ${x.target_loan_id ? 'o empréstimo #' + x.target_loan_id : ''} (${BRL(x.amount || 0)})${x.details ? ' · ' + esc(x.details) : ''}</p>`).join('')}
   </div>`;
   $$('[data-loan]', body).forEach((b) => b.onclick = () => openLoanDetail(Number(b.dataset.loan)));
   $$('[data-cancel-loan]', body).forEach((b) => b.onclick = async () => {
@@ -2473,7 +2520,7 @@ async function openCustomerOverview(cpf) {
   <h3>Consulta de crédito (Serasa)</h3>
   <div id="ov-credit">${creditCheckBlockHTML(ov.creditCheck, ov.cpf, { serasaDirectConfigured: ov.serasaDirectConfigured, asaasConnected: ov.asaas.connected })}</div>
   <h3>Pedidos</h3>
-  ${ov.applications.length === 0 ? '<p class="small">Nenhum pedido.</p>' : ov.applications.map((a) => `<p class="small">Pedido #${a.id} · ${BRL(a.amount)} em ${a.installments}x${a.approvedAmount ? ' · aprovado ' + BRL(a.approvedAmount) + ' em ' + (a.approvedInstallments || a.installments) + 'x' : ''} · ${a.status === 'approved' ? 'Aprovado' : a.status === 'rejected' ? 'Recusado' : 'Aguardando análise'} · ${new Date(a.createdAt).toLocaleDateString('pt-BR')}</p>`).join('')}
+  ${ov.applications.length === 0 ? '<p class="small">Nenhum pedido.</p>' : ov.applications.map((a) => `<p class="small">Pedido #${a.id} · ${BRL(a.amount)} em ${a.installments}x${a.approvedAmount ? ' · aprovado ' + BRL(a.approvedAmount) + ' em ' + (a.approvedInstallments || a.installments) + 'x' : ''} · ${a.status === 'approved' ? 'Aprovado' : a.status === 'rejected' ? 'Recusado' : 'Aguardando análise'}${a.status === 'rejected' && a.rejectionReason ? ' · motivo: ' + esc(a.rejectionReason) : ''} · ${new Date(a.createdAt).toLocaleDateString('pt-BR')}</p>`).join('')}
   <h3>Empréstimos</h3>
   ${ov.loans.length === 0 ? '<p class="small">Nenhum empréstimo.</p>' : ov.loans.map((l) => `<p class="small">Empréstimo #${l.id} · ${BRL(l.amount)} em ${l.installments}x de ${BRL(l.installment_amount)} · pago ${BRL(l.paid)} · restante ${BRL(l.remaining)} · ${l.status === 'paid' ? 'Quitado' : l.status === 'cancelled' ? 'Cancelado' : 'Ativo'}</p>`).join('')}
   <p><strong>Total emprestado: ${BRL(ov.totals.totalBorrowed)} · total pago: ${BRL(ov.totals.totalPaid)} · ainda deve: ${BRL(ov.totals.totalRemaining)}</strong></p>

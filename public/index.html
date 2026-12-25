@@ -120,6 +120,8 @@ code.pix{background:#f1f5f2;border:1px solid var(--border);border-radius:8px;pad
 .upload-area:hover{background:#e7f6ec}
 .upload-area input{display:none}
 .doc-saved{background:#e7f6ec;border:1px solid #bfe6cc;color:var(--green-d);border-radius:8px;padding:10px;margin:10px 0;font-size:14px}
+.doc-card.missing{border:2px solid #b00020;background:#fff5f5;box-shadow:0 0 0 3px rgba(176,0,32,.12)}
+.doc-error{background:#fdecea;border:1px solid #f2b8b5;color:#7a0016;border-radius:8px;padding:10px;margin:10px 0 0;font-size:14px;font-weight:700}
 .doc-chosen{background:#fff8e1;border:1px solid #f2d98c;color:#6b5200;border-radius:8px;padding:10px;margin:10px 0 0;font-size:14px;word-break:break-all}
 .review-box{background:#f2faf5;border:1px solid #cfe3d6;border-radius:12px;padding:14px;margin:12px 0;line-height:1.7}
 /* ---------- painel do administrador fluido e por etapas ---------- */
@@ -685,8 +687,37 @@ function docCardHTML(def, idx, total) {
     <ul class="doc-rules">${def.rules.map((r) => `<li>${r}</li>`).join('')}</ul>
     ${saved ? `<div class="doc-saved">✓ ${def.savedLabel}${p[def.savedName] ? ': ' + esc(p[def.savedName]) : ''}. Você pode manter esse arquivo ou enviar outro para trocar.</div>` : ''}
     <label class="upload-area" for="${def.inputId}">📎 ${saved ? 'Toque para trocar o arquivo' : def.sendLabel}<input type="file" id="${def.inputId}" accept="${def.accept}"></label>
-    <div class="doc-chosen hidden" id="chosen-${def.key}"></div>
+    <div class="doc-chosen hidden" id="chosen-${def.key}"></div><div class="doc-error hidden" id="doc-error-${def.key}" role="alert"></div>
   </div>`;
+}
+function validateDocFile(def, file) {
+  if (!file) return def.missingMsg;
+  if (file.size > 3 * 1024 * 1024) return `${def.title} muito grande (máx. 3 MB). Escolha uma foto menor ou comprima o arquivo e tente de novo.`;
+  const name = String(file.name || '').toLowerCase();
+  const type = String(file.type || '').toLowerCase();
+  const isImage = type.startsWith('image/') || /\.(jpg|jpeg|png|webp|heic|heif|gif|bmp)$/.test(name);
+  const isPdf = type === 'application/pdf' || name.endsWith('.pdf');
+  if (def.key === 'selfie') {
+    if (!isImage) return 'Selfie com o documento: formato não aceito. Envie uma foto (JPG, PNG ou similar), de até 3 MB.';
+  } else if (!isImage && !isPdf) {
+    return `${def.title}: formato não aceito. Envie foto (JPG, PNG ou similar) ou PDF, de até 3 MB.`;
+  }
+  return '';
+}
+function markDocMissing(root, def, message) {
+  const card = root.querySelector(`[data-doc-card="${def.key}"]`);
+  const err = root.querySelector('#doc-error-' + def.key);
+  if (card) {
+    card.classList.add('missing');
+    card.scrollIntoView({ behavior: 'smooth', block: 'center' });
+  }
+  if (err) { err.textContent = message || def.missingMsg; err.classList.remove('hidden'); }
+}
+function clearDocMissing(root, def) {
+  const card = root.querySelector(`[data-doc-card="${def.key}"]`);
+  const err = root.querySelector('#doc-error-' + def.key);
+  if (card) card.classList.remove('missing');
+  if (err) { err.textContent = ''; err.classList.add('hidden'); }
 }
 function bindDocCards(root) {
   DOC_DEFS.forEach((def) => {
@@ -694,18 +725,37 @@ function bindDocCards(root) {
     if (!input) return;
     input.addEventListener('change', () => {
       const box = root.querySelector('#chosen-' + def.key);
-      if (!box) return;
-      if (input.files && input.files[0]) {
-        box.textContent = 'Arquivo escolhido: ' + input.files[0].name + ' — toque na área acima se quiser trocar.';
+      const file = input.files && input.files[0];
+      if (!file) {
+        if (box) { box.textContent = ''; box.classList.add('hidden'); }
+        return;
+      }
+      const error = validateDocFile(def, file);
+      if (error) {
+        // Arquivo inválido não conta como anexado: limpa a escolha para
+        // o cliente trocar o arquivo e tentar de novo, sem avançar.
+        input.value = '';
+        if (box) { box.textContent = ''; box.classList.add('hidden'); }
+        markDocMissing(root, def, error);
+        return;
+      }
+      clearDocMissing(root, def);
+      if (box) {
+        box.textContent = 'Arquivo escolhido: ' + file.name + ' — toque na área acima se quiser trocar.';
         box.classList.remove('hidden');
-      } else { box.textContent = ''; box.classList.add('hidden'); }
+      }
     });
   });
 }
 function docReady(root, def) {
   const input = root.querySelector('#' + def.inputId);
   const p = myData.profile || {};
-  return !!((input && input.files && input.files[0]) || p[def.savedFlag]);
+  const file = input && input.files && input.files[0];
+  if (file) return !validateDocFile(def, file);
+  return !!p[def.savedFlag];
+}
+function firstMissingDoc(root) {
+  return DOC_DEFS.findIndex((def) => !docReady(root, def));
 }
 async function readProofFile(input) {
   if (!input.files || !input.files[0]) return null;
@@ -817,7 +867,7 @@ function renderClientRequest(body) {
     const docStatus = DOC_DEFS.map((def) => {
       const input = body.querySelector('#' + def.inputId);
       const chosen = input && input.files && input.files[0];
-      return `${def.title}: <strong>${chosen ? esc(chosen.name) : 'arquivo já salvo'}</strong>`;
+      return `${def.title}: <strong>${chosen ? esc(chosen.name) : docReady(body, def) ? 'arquivo já salvo' : 'NÃO ANEXADO'}</strong>`;
     }).join('<br>');
     $('#req-review').innerHTML = `
       Valor solicitado: <strong>${BRL(a)}</strong> em <strong>${n} parcela(s)</strong>, sob análise de crédito<br>
@@ -849,8 +899,26 @@ function renderClientRequest(body) {
   $('#btn-doc-next').onclick = () => {
     msg('');
     const def = DOC_DEFS[docIdx];
-    if (!docReady(body, def)) { msg(`<div class="err">${esc(def.missingMsg)}</div>`); return; }
-    if (docIdx < DOC_DEFS.length - 1) docIdx++; else step = 3;
+    if (!docReady(body, def)) {
+      const message = `Falta anexar: ${def.title}. ${def.missingMsg} A solicitação não avança sem esse documento.`;
+      msg(`<div class="err">${esc(message)}</div>`);
+      markDocMissing(body, def, message);
+      return;
+    }
+    clearDocMissing(body, def);
+    if (docIdx < DOC_DEFS.length - 1) { docIdx++; drawSteps(); return; }
+    // Antes da revisão, confere os 3 documentos (novo ou já salvo).
+    const missingIdx = firstMissingDoc(body);
+    if (missingIdx >= 0) {
+      docIdx = missingIdx;
+      drawSteps();
+      const missingDef = DOC_DEFS[missingIdx];
+      const message = `Falta anexar: ${missingDef.title}. ${missingDef.missingMsg} A solicitação não avança sem esse documento.`;
+      msg(`<div class="err">${esc(message)}</div>`);
+      markDocMissing(body, missingDef, message);
+      return;
+    }
+    step = 3;
     drawSteps();
   };
   $('#btn-review-back').onclick = () => { msg(''); step = 2; docIdx = DOC_DEFS.length - 1; drawSteps(); };
@@ -859,6 +927,15 @@ function renderClientRequest(body) {
     e.preventDefault();
     const fd = Object.fromEntries(new FormData(f));
     fd.amount = Number(fd.amount); fd.installments = Number(fd.installments);
+    const missingIdx = firstMissingDoc(body);
+    if (missingIdx >= 0) {
+      const missingDef = DOC_DEFS[missingIdx];
+      const message = `Falta anexar: ${missingDef.title}. ${missingDef.missingMsg} A solicitação não avança sem esse documento.`;
+      msg(`<div class="err">${esc(message)}</div>`);
+      step = 2; docIdx = missingIdx; drawSteps();
+      markDocMissing(body, missingDef, message);
+      return;
+    }
     const proof = await readProofFile($('#f-proof'));
     if (proof) fd.proof = proof;
     const idDocument = await readProofFile($('#f-id-document'));
@@ -867,8 +944,8 @@ function renderClientRequest(body) {
     if (selfie) fd.selfie = selfie;
     for (let i = 0; i < DOC_DEFS.length; i++) {
       if (!docReady(body, DOC_DEFS[i])) {
-        msg(`<div class="err">${esc(DOC_DEFS[i].missingMsg)}</div>`);
-        step = 2; docIdx = i; drawSteps();
+        msg(`<div class="err">Falta anexar: ${esc(DOC_DEFS[i].title)}. ${esc(DOC_DEFS[i].missingMsg)}</div>`);
+        step = 2; docIdx = i; drawSteps(); markDocMissing(body, DOC_DEFS[i]);
         return;
       }
     }
@@ -887,6 +964,37 @@ function renderClientRequest(body) {
   });
 }
 
+function chargeDueText(r) {
+  const due = String(r.dueDate || '').split('-').reverse().join('/');
+  const original = String(r.originalDueDate || r.dueDate || '').split('-').reverse().join('/');
+  return r.dueDateAdjusted
+    ? `Vencimento da cobrança: ${due} (a parcela venceu em ${original}; a cobrança foi gerada com vencimento para hoje)`
+    : `Vencimento ${due}`;
+}
+async function openChargeModal(loanId, inst, method) {
+  const r = await api('/api/generate-charge', { method: 'POST', body: JSON.stringify({ loanId: Number(loanId), installment: Number(inst), method, today: new Date().toISOString().slice(0, 10) }) });
+  if (method === 'boleto') {
+    const line = r.identificationField || r.barcode || '';
+    const link = r.bankSlipUrl || r.invoiceUrl || '';
+    openModal(`<h3>Boleto da parcela ${inst} — ${BRL(r.amount)}</h3>
+      <p class="small">${chargeDueText(r)} · Cobrança do Asaas${r.asaasEnvironment ? ' (' + (r.asaasEnvironment === 'production' ? 'Produção' : 'Testes/Sandbox') + ')' : ''}</p>
+      ${line ? `<p>Linha digitável:</p><code class="pix">${esc(line)}</code>` : ''}
+      <div class="row" style="margin-top:10px">
+        ${line ? `<button class="btn" onclick="navigator.clipboard.writeText(${JSON.stringify(line)});this.textContent='Copiado!'">Copiar linha digitável</button>` : ''}
+        ${link ? `<a class="btn ghost" href="${esc(link)}" target="_blank" rel="noopener">Abrir boleto</a>` : ''}
+        <button class="btn ghost" onclick="document.querySelector('#modal').classList.remove('open')">Fechar</button>
+      </div>
+      <p class="small">Depois do pagamento, a baixa acontece pela sincronização do Asaas ou pelo registro do administrador.</p>`);
+    return r;
+  }
+  openModal(`<h3>Pix da parcela ${inst} — ${BRL(r.amount)}</h3>
+    <p class="small">${chargeDueText(r)} · ${r.provider === 'asaas' ? 'Cobrança real do Asaas' + (r.asaasEnvironment ? ' (' + (r.asaasEnvironment === 'production' ? 'Produção' : 'Testes/Sandbox') + ')' : '') : 'Código gerado pelo app'}</p>
+    ${r.pixQrImage ? `<p><img src="data:image/png;base64,${r.pixQrImage}" alt="QR Code Pix" style="max-width:220px"></p>` : ''}
+    <p>Pix copia e cola:</p><code class="pix">${esc(r.code || '')}</code>
+    <div class="row" style="margin-top:10px"><button class="btn" onclick="navigator.clipboard.writeText(${JSON.stringify(r.code || '')});this.textContent='Copiado!'">Copiar código</button><button class="btn ghost" onclick="document.querySelector('#modal').classList.remove('open')">Fechar</button></div>
+    <p class="small">Depois do pagamento, a baixa acontece pela sincronização do Asaas ou pelo registro do administrador.</p>`);
+  return r;
+}
 function renderClientTrack(body) {
   const apps = myData.applications || [];
   const loans = myData.loans || [];
@@ -939,7 +1047,7 @@ function renderClientTrack(body) {
       ${l.installmentsDetail.map((x) => `<tr>
         <td>${x.installment}</td><td>${x.dueDate.split('-').reverse().join('/')}</td><td>${BRL(x.amount)}</td>
         <td>${x.status === 'paid' ? 'Paga' : x.status === 'refunded' ? 'Estornada' : x.status === 'overdue' ? 'Atrasada' : 'A vencer'}</td>
-        <td>${x.status === 'paid' || x.status === 'refunded' ? '' : `<button class="btn sm" data-pay="${l.id}:${x.installment}">Pagar via Pix</button>`}</td>
+        <td>${x.status === 'paid' || x.status === 'refunded' ? '' : `<button class="btn sm" data-pay="${l.id}:${x.installment}:pix">Pagar via Pix</button> <button class="btn ghost sm" data-pay="${l.id}:${x.installment}:boleto">Pagar por boleto</button>`}</td>
       </tr>`).join('')}
       </table>
     </div>`).join('')}
@@ -971,16 +1079,9 @@ function renderClientTrack(body) {
     } catch (err) { showErr(err.message); }
   });
   $$('[data-pay]', body).forEach((b) => b.onclick = async () => {
-    const [loanId, inst] = b.dataset.pay.split(':');
-    try {
-      const r = await api('/api/generate-charge', { method: 'POST', body: JSON.stringify({ loanId: Number(loanId), installment: Number(inst), method: 'pix', today: new Date().toISOString().slice(0, 10) }) });
-      openModal(`<h3>Pix da parcela ${inst} — ${BRL(r.amount)}</h3>
-        <p class="small">Vencimento ${r.dueDate.split('-').reverse().join('/')} · ${r.provider === 'asaas' ? 'Cobrança real do Asaas' : 'Código gerado pelo app'}</p>
-        ${r.pixQrImage ? `<p><img src="data:image/png;base64,${r.pixQrImage}" alt="QR Code Pix" style="max-width:220px"></p>` : ''}
-        <p>Pix copia e cola:</p><code class="pix">${esc(r.code || '')}</code>
-        <div class="row" style="margin-top:10px"><button class="btn" onclick="navigator.clipboard.writeText(${JSON.stringify(r.code || '')});this.textContent='Copiado!'">Copiar código</button><button class="btn ghost" onclick="document.querySelector('#modal').classList.remove('open')">Fechar</button></div>
-        <p class="small">Depois do pagamento, a baixa acontece pela sincronização do Asaas ou pelo registro do administrador.</p>`);
-    } catch (err) { showErr(err.message); }
+    const [loanId, inst, method] = b.dataset.pay.split(':');
+    try { await openChargeModal(loanId, inst, method || 'pix'); }
+    catch (err) { showErr(err.message); }
   });
   // Pedidos de devolução do cliente (estado: pendente, estornado, recusado ou erro).
   api('/api/support/refunds').then((rr) => {
@@ -1011,7 +1112,7 @@ async function renderClientSupport(body) {
     if (!act) { el.innerHTML = ''; return; }
     if (act.type === 'cancel-loan') {
       el.innerHTML = `<div class="card" style="border:2px solid #b00020;background:#fff5f5"><h3>Cancelar empréstimo</h3>
-      ${act.loans.length === 0 ? '<p class="small">Você não tem empréstimos ativos para cancelar.</p>' : `<p class="small">Escolha o empréstimo ativo que você quer cancelar. O cancelamento para as cobranças futuras — inclusive as cobranças Pix pendentes no Asaas — e o administrador é avisado na hora.</p>` + act.loans.map((l) => `
+      ${act.loans.length === 0 ? '<p class="small">Você não tem empréstimos ativos para cancelar.</p>' : `<p class="small">Escolha o empréstimo ativo que você quer cancelar. O cancelamento para as cobranças futuras — inclusive as cobranças Pix e boleto pendentes no Asaas — e o administrador é avisado na hora.</p>` + act.loans.map((l) => `
         <div class="row" style="justify-content:space-between"><div><strong>Empréstimo #${l.id}</strong> — ${BRL(l.amount)} em ${l.installments}x de ${BRL(l.installmentAmount)} · pago ${BRL(l.paid)} · restante ${BRL(l.remaining)}</div>
         <button class="btn danger sm" data-chat-cancel="${l.id}">Cancelar empréstimo</button></div>`).join('')}
       </div>`;
@@ -1433,7 +1534,7 @@ function transferStatusText(a) {
   if (t.status === 'done') return `Envio Pix concluído${t.provider === 'asaas' ? ' pelo Asaas' : ''} (${new Date(t.createdAt).toLocaleString('pt-BR')}).`;
   if (t.status === 'failed') return `Envio Pix falhou${t.errorMessage ? ': ' + esc(t.errorMessage) : '.'}`;
   if (t.provider === 'asaas') return `Envio Pix em andamento no Asaas${t.providerStatus ? ' (status ' + esc(t.providerStatus) + ')' : ''} — confira em Empréstimos/Asaas.`;
-  return 'Envio Pix ainda não feito pelo Asaas — abra o empréstimo para enviar ou faça a transferência por fora.';
+  return 'Envio Pix ainda não feito pelo Asaas — use “Tentar enviar novamente” ou faça a transferência por fora.';
 }
 
 async function renderAdminPedidos(body) {
@@ -1522,11 +1623,17 @@ async function renderAdminPedidos(body) {
       <div class="row">
         <button class="btn sm" data-detail="${a.id}">${a.status === 'pending' ? 'Analisar pedido' : 'Ver detalhes'}</button>
         ${a.status === 'approved' && a.loan_id ? `<button class="btn ghost sm" data-loan-link="${a.loan_id}">Ver empréstimo #${a.loan_id}</button>` : ''}
+        ${a.status === 'approved' && a.loan_id && a.transfer && a.transfer.status !== 'done' && !(a.transfer.provider === 'asaas' && ['PENDING','PROCESSING'].includes(String(a.transfer.providerStatus || '').toUpperCase())) ? `<button class="btn sm" data-retry-transfer="${a.loan_id}">Tentar enviar novamente</button>` : ''}
+        ${a.status === 'approved' ? `<span class="small">${a.approvalEmailSentAt ? 'E-mail de aprovação já enviado.' : 'E-mail de aprovação ainda não enviado.'}</span>` : ''}
       </div>
     </div>`;
     }).join('');
     $$('[data-detail]', body).forEach((b) => b.onclick = () => openApplicationDetail(Number(b.dataset.detail)));
     $$('[data-loan-link]', body).forEach((b) => b.onclick = () => openLoanDetail(Number(b.dataset.loanLink)));
+    $$('[data-retry-transfer]', body).forEach((b) => b.onclick = (e) => withBusy(e.currentTarget, async () => {
+      try { await api('/api/send-transfer', { method: 'POST', body: JSON.stringify({ loanId: Number(b.dataset.retryTransfer) }) }); showOk('Envio tentado novamente. Confira a situação do envio.'); await loadApps(); draw(); }
+      catch (err) { showErr(err.message); await loadApps(); draw(); }
+    }));
   };
   $$('[data-apps-tab]', body).forEach((b) => b.onclick = () => { state.appsTab = b.dataset.appsTab; draw(); });
   $('#btn-refresh-apps').onclick = (e) => withBusy(e.currentTarget, async () => { await loadApps(); draw(); });
@@ -1753,11 +1860,12 @@ async function openLoanDetail(id) {
   <h3>Parcelas</h3>
   <table><tr><th>#</th><th>Vencimento</th><th>Valor</th><th>Status</th><th>Ações</th></tr>
   ${l.installmentsDetail.map((x) => `<tr><td>${x.installment}</td><td>${x.dueDate.split('-').reverse().join('/')}</td><td>${BRL(x.amount)}</td><td>${x.status === 'paid' ? 'Paga' : x.status === 'refunded' ? 'Estornada' : x.status === 'overdue' ? 'Atrasada' : 'A vencer'}</td>
-  <td>${x.status === 'paid' || x.status === 'refunded' ? '' : `<button class="btn sm" data-charge="${l.id}:${x.installment}">Gerar Pix</button> <button class="btn ghost sm" data-pay="${l.id}:${x.installment}">Registrar pagamento</button>`}</td></tr>`).join('')}
+  <td>${x.status === 'paid' || x.status === 'refunded' ? '' : `<button class="btn sm" data-charge="${l.id}:${x.installment}:pix">Gerar Pix</button> <button class="btn ghost sm" data-charge="${l.id}:${x.installment}:boleto">Gerar boleto</button> <button class="btn ghost sm" data-pay="${l.id}:${x.installment}">Registrar pagamento</button>`}</td></tr>`).join('')}
   </table>
   <h3>Pagamentos</h3>
   ${(r.payments || []).length === 0 ? '<p class="small">Nenhum pagamento registrado.</p>' : r.payments.map((p) => `<p class="small">Parcela ${p.installment} — ${BRL(p.amount)} · ${esc(p.method)} · ${new Date(p.paid_at).toLocaleString('pt-BR')} · <button class="btn ghost sm" data-receipt="${p.id}">Recibo</button></p>`).join('')}
-  ${(r.transfers || []).length ? `<h3>Envios</h3>${r.transfers.map((t) => `<p class="small">${BRL(t.amount)} · ${esc(t.destination)} · ${esc(t.status)}${t.error_message ? ' · ' + esc(t.error_message) : ''}</p>`).join('')}` : ''}
+  ${(r.transfers || []).length ? `<h3>Envios</h3>${r.transfers.map((t) => `<p class="small">${BRL(t.amount)} · ${esc(t.destination)} · ${t.status === 'done' ? 'concluído' : t.status === 'failed' ? 'falhou' : 'pendente'}${t.provider_status ? ' · Asaas ' + esc(t.provider_status) : ''}${t.error_message ? ' · ' + esc(t.error_message) : ''}</p>`).join('')}
+  ${(() => { const last = (r.transfers || [])[0]; const done = (r.transfers || []).some((t) => t.status === 'done'); const processing = (r.transfers || []).some((t) => t.provider === 'asaas' && t.provider_transfer_id && ['PENDING','PROCESSING'].includes(String(t.provider_status || '').toUpperCase())); return last && !done && !processing && l.status !== 'cancelled' ? `<div class="row"><button class="btn sm" id="btn-retry-transfer">Tentar enviar novamente</button></div>` : ''; })()}` : ''}
   <div id="loan-msg"></div>
   <div class="row" style="margin-top:10px">
     ${l.status === 'active' ? '<button class="btn ghost" id="btn-cancel-loan">Cancelar empréstimo</button>' : ''}
@@ -1771,13 +1879,24 @@ async function openLoanDetail(id) {
     try { await api('/api/cancel-loan', { method: 'POST', body: JSON.stringify({ loanId: l.id }) }); closeModal(); showOk('Empréstimo cancelado.'); renderAdmin($('#app')); }
     catch (err) { $('#loan-msg').innerHTML = `<div class="err">${esc(err.message)}</div>`; }
   };
+  const btnRetryTransfer = $('#btn-retry-transfer');
+  if (btnRetryTransfer) btnRetryTransfer.onclick = (e) => withBusy(e.currentTarget, async () => {
+    try { await api('/api/send-transfer', { method: 'POST', body: JSON.stringify({ loanId: l.id }) }); showOk('Envio tentado novamente. Confira a situação do envio.'); openLoanDetail(id); }
+    catch (err) { $('#loan-msg').innerHTML = `<div class="err">${esc(err.message)}</div>`; }
+  });
   const btnDeleteLoan = $('#btn-delete-loan');
   if (btnDeleteLoan) btnDeleteLoan.onclick = () => { closeModal(); openDeleteLoanModal(l.id); };
   $$('[data-charge]').forEach((b) => b.onclick = async () => {
-    const [loanId, inst] = b.dataset.charge.split(':');
+    const [loanId, inst, method] = b.dataset.charge.split(':');
     try {
-      const c = await api('/api/generate-charge', { method: 'POST', body: JSON.stringify({ loanId: Number(loanId), installment: Number(inst), method: 'pix', today: new Date().toISOString().slice(0, 10) }) });
-      $('#loan-msg').innerHTML = `<p class="ok">Pix gerado (${c.provider === 'asaas' ? 'Asaas' : 'app'}):</p><code class="pix">${esc(c.code || '')}</code><div class="row" style="margin-top:8px"><button class="btn sm" onclick="navigator.clipboard.writeText(${JSON.stringify(c.code || '')});this.textContent='Copiado!'">Copiar código</button></div>`;
+      const c = await api('/api/generate-charge', { method: 'POST', body: JSON.stringify({ loanId: Number(loanId), installment: Number(inst), method: method || 'pix', today: new Date().toISOString().slice(0, 10) }) });
+      if ((method || 'pix') === 'boleto') {
+        const line = c.identificationField || c.barcode || '';
+        const link = c.bankSlipUrl || c.invoiceUrl || '';
+        $('#loan-msg').innerHTML = `<p class="ok">Boleto gerado no Asaas${c.asaasEnvironment ? ' (' + (c.asaasEnvironment === 'production' ? 'Produção' : 'Testes/Sandbox') + ')' : ''}. ${chargeDueText(c)}.</p>${line ? `<code class="pix">${esc(line)}</code>` : ''}<div class="row" style="margin-top:8px">${line ? `<button class="btn sm" onclick="navigator.clipboard.writeText(${JSON.stringify(line)});this.textContent='Copiado!'">Copiar linha digitável</button>` : ''}${link ? `<a class="btn ghost sm" href="${esc(link)}" target="_blank" rel="noopener">Abrir boleto</a>` : ''}</div>`;
+      } else {
+        $('#loan-msg').innerHTML = `<p class="ok">Pix gerado (${c.provider === 'asaas' ? 'Asaas' : 'app'}). ${chargeDueText(c)}.</p><code class="pix">${esc(c.code || '')}</code><div class="row" style="margin-top:8px"><button class="btn sm" onclick="navigator.clipboard.writeText(${JSON.stringify(c.code || '')});this.textContent='Copiado!'">Copiar código</button></div>`;
+      }
     } catch (err) { $('#loan-msg').innerHTML = `<div class="err">${esc(err.message)}</div>`; }
   });
   $$('[data-pay]').forEach((b) => b.onclick = async () => {
@@ -1811,7 +1930,7 @@ function openDeleteLoanModal(loanId) {
   openModal(`
   <h2>${bulk ? 'Excluir todos os empréstimos cancelados' : 'Excluir empréstimo #' + loanId}</h2>
   <p><strong>Atenção: esta ação é permanente e não pode ser desfeita.</strong></p>
-  <p class="small">${bulk ? 'Todos os empréstimos cancelados serão apagados com todos os dados: parcelas, cobranças Pix, pagamentos, envios e lançamentos de caixa. O registro fica na auditoria.' : 'O empréstimo será apagado com todos os dados: parcelas, cobranças Pix, pagamentos, envios e lançamentos de caixa. O pedido aprovado ligado a ele também é apagado. O registro fica na auditoria.'}</p>
+  <p class="small">${bulk ? 'Todos os empréstimos cancelados serão apagados com todos os dados: parcelas, cobranças Pix/boleto, pagamentos, envios e lançamentos de caixa. O registro fica na auditoria.' : 'O empréstimo será apagado com todos os dados: parcelas, cobranças Pix/boleto, pagamentos, envios e lançamentos de caixa. O pedido aprovado ligado a ele também é apagado. O registro fica na auditoria.'}</p>
   <label>Digite <strong>EXCLUIR</strong> para confirmar</label>
   <input id="del-confirm" placeholder="EXCLUIR">
   <div id="del-msg"></div>
@@ -1843,8 +1962,8 @@ async function openDeleteClientModal(cpf) {
   openModal(`
   <h2>Excluir cliente — ${esc(name)}</h2>
   <p><strong>Atenção: esta ação é permanente e não pode ser desfeita.</strong></p>
-  <p class="small">Serão apagados do app: perfil e conta de acesso, ${apps} pedido(s), ${loans.length} empréstimo(s)${active ? ` (${active} ativo(s) — serão cancelados antes, e as cobranças Pix pendentes no Asaas serão canceladas)` : ''}, parcelas, cobranças, pagamentos, envios, lançamentos de caixa, conversas de atendimento, pedidos de devolução e o registro de sincronização.</p>
-  <p class="small"><strong>O cadastro do cliente NÃO é apagado no Asaas</strong> — o registro financeiro fica lá. Só as cobranças Pix pendentes são canceladas.</p>
+  <p class="small">Serão apagados do app: perfil e conta de acesso, ${apps} pedido(s), ${loans.length} empréstimo(s)${active ? ` (${active} ativo(s) — serão cancelados antes, e as cobranças Pix e boleto pendentes no Asaas serão canceladas)` : ''}, parcelas, cobranças, pagamentos, envios, lançamentos de caixa, conversas de atendimento, pedidos de devolução e o registro de sincronização.</p>
+  <p class="small"><strong>O cadastro do cliente NÃO é apagado no Asaas</strong> — o registro financeiro fica lá. Só as cobranças Pix e boleto pendentes são canceladas.</p>
   <label>Digite <strong>EXCLUIR</strong> para confirmar</label>
   <input id="del-client-confirm" placeholder="EXCLUIR">
   <div id="del-client-msg"></div>
@@ -2266,7 +2385,9 @@ async function renderAdminAsaas(body) {
   <div class="card"><h2>Asaas</h2>
     <p class="small">A integração usa a chave de API do Asaas (cabeçalho <code>access_token</code>), nunca o CPF e a senha do Asaas. Comece pelo ambiente de Testes (Sandbox) e só depois mude para Produção.</p>
     <div id="msg2"></div>
-    <p>Status: ${st.configured ? `<span class="badge synced">Conectado — ${esc(st.environment)}</span> ${esc(st.accountName || '')} · chave ${esc(st.maskedKey || '')} · CPF ${esc(fmtCPF(st.accountCpf))}` : '<span class="badge failed">Não conectado</span>'}</p>
+    <p>Status: ${st.configured ? `<span class="badge synced">Conectado — ${st.environment === 'production' ? 'Produção' : 'Testes (Sandbox)'}</span> ${esc(st.accountName || '')} · chave ${esc(st.maskedKey || '')} · CPF ${esc(fmtCPF(st.accountCpf))}` : '<span class="badge failed">Não conectado</span>'}</p>
+    ${st.configured && st.environment !== 'production' ? '<p class="small"><strong>Atenção:</strong> o Asaas está em Testes (Sandbox). Cobranças Pix/boleto e envios nesse ambiente são de teste e não movimentam dinheiro real. Para uso real, cole a chave de Produção e confira a permissão de saque.</p>' : ''}
+    ${!st.configured ? '<p class="small"><strong>Asaas não conectado:</strong> boleto indisponível e envio ao cliente não é feito pelo Asaas. O Pix da parcela só funciona com a chave de recebimento cadastrada na aba Caixa.</p>' : ''}
     <form id="f-asaas">
       <label>CPF do titular da conta Asaas</label><input name="accountCpf" required value="${esc(st.accountCpf || '')}">
       <label>Ambiente</label><select name="environment"><option value="sandbox" ${st.environment !== 'production' ? 'selected' : ''}>Testes (Sandbox)</option><option value="production" ${st.environment === 'production' ? 'selected' : ''}>Produção</option></select>
@@ -2302,11 +2423,11 @@ async function renderAdminAsaas(body) {
   </div>
   <div class="card"><h3>Envios aos clientes (após aprovação)</h3>
     <div class="row" style="margin-bottom:8px"><button class="btn sm" id="btn-sync-tr">Sincronizar envios</button></div>
-    ${transfers.transfers.length === 0 ? '<p class="small">Nenhum envio ainda.</p>' : transfers.transfers.slice(0, 20).map((t) => `<p class="small">${esc(t.clientName)} — ${BRL(t.amount)} · ${esc(t.destination)} · ${esc(t.status)}${t.provider_transfer_id ? ' · Asaas ' + esc(t.provider_transfer_id) : ''}${t.error_message ? ' · ' + esc(t.error_message) : ''} ${t.status !== 'done' ? `<button class="btn ghost sm" data-retry-tr="${t.loan_id}">Tentar de novo</button>` : ''}</p>`).join('')}
+    ${transfers.transfers.length === 0 ? '<p class="small">Nenhum envio ainda.</p>' : transfers.transfers.slice(0, 20).map((t) => `<p class="small">${esc(t.clientName)} — ${BRL(t.amount)} · ${esc(t.destination)} · ${esc(t.status)}${t.provider_transfer_id ? ' · Asaas ' + esc(t.provider_transfer_id) : ''}${t.error_message ? ' · ' + esc(t.error_message) : ''} ${t.status !== 'done' && !(t.provider === 'asaas' && t.provider_transfer_id && ['PENDING','PROCESSING'].includes(String(t.provider_status || '').toUpperCase())) ? `<button class="btn ghost sm" data-retry-tr="${t.loan_id}">Tentar enviar novamente</button>` : ''}</p>`).join('')}
   </div>
-  <div class="card"><h3>Cobranças Pix (parcelas)</h3>
+  <div class="card"><h3>Cobranças Pix e boleto (parcelas)</h3>
     <div class="row" style="margin-bottom:8px"><button class="btn sm" id="btn-sync-pay">Sincronizar recebimentos</button></div>
-    ${charges.charges.length === 0 ? '<p class="small">Nenhuma cobrança Pix do Asaas ainda.</p>' : charges.charges.slice(0, 20).map((c) => `<p class="small">${esc(c.clientName)} — parcela ${c.installment} · ${BRL(c.amount)} · venc. ${c.due_date} · ${esc(c.provider_status || '')}</p>`).join('')}
+    ${charges.charges.length === 0 ? '<p class="small">Nenhuma cobrança Pix ou boleto do Asaas ainda.</p>' : charges.charges.slice(0, 20).map((c) => `<p class="small">${esc(c.clientName)} — parcela ${c.installment} · ${c.method === 'boleto' ? 'Boleto' : 'Pix'} · ${BRL(c.amount)} · venc. ${String(c.due_date || '').split('-').reverse().join('/')} · ${esc(c.provider_status || '')}${c.method === 'boleto' && (c.bank_slip_url || c.invoice_url) ? ` · <a href="${esc(c.bank_slip_url || c.invoice_url)}" target="_blank" rel="noopener">abrir boleto</a>` : ''}</p>`).join('')}
   </div>
   <div class="card"><h3>Clientes no Asaas</h3>
     ${filterCpf ? `<p class="small">Mostrando o cadastro de <strong>${esc((shownCustomers[0] && shownCustomers[0].name) || fmtCPF(filterCpf))}</strong>, aberto a partir da análise do pedido. <button class="btn ghost sm" id="btn-clear-asaas-filter">Mostrar todos os clientes</button></p>` : ''}
@@ -2369,8 +2490,8 @@ async function renderAdminAsaas(body) {
   $('#btn-sync-pay').onclick = async () => { const r = await api('/api/sync-asaas-payments', { method: 'POST', body: '{}' }); showOk(`Cobranças conferidas, baixas feitas: ${r.done}.`); };
   $('#btn-sync-all').onclick = async () => { const r = await api('/api/sync-all-asaas-customers', { method: 'POST', body: '{}' }); showOk(`Clientes sincronizados: ${r.done}, falhas: ${r.failed}.`); renderAdmin($('#app')); };
   $$('[data-retry-tr]').forEach((b) => b.onclick = async () => {
-    try { await api('/api/send-transfer', { method: 'POST', body: JSON.stringify({ loanId: Number(b.dataset.retryTr) }) }); showOk('Envio tentado de novo.'); renderAdmin($('#app')); }
-    catch (err) { showErr(err.message); }
+    try { await api('/api/send-transfer', { method: 'POST', body: JSON.stringify({ loanId: Number(b.dataset.retryTr) }) }); showOk('Envio tentado novamente. Confira a situação do envio.'); renderAdmin($('#app')); }
+    catch (err) { showErr(err.message); renderAdmin($('#app')); }
   });
   $$('[data-sync-cust]').forEach((b) => b.onclick = async () => {
     try { await api('/api/sync-asaas-customer', { method: 'POST', body: JSON.stringify({ cpf: b.dataset.syncCust }) }); showOk('Cliente sincronizado.'); renderAdmin($('#app')); }
@@ -2387,6 +2508,7 @@ async function renderAdminAsaas(body) {
 async function renderAdminAccount(body) {
   const emailSettings = await api('/api/admin/email-settings').catch(() => ({ settings: null }));
   const es = (emailSettings && emailSettings.settings) || {};
+  const approvedPreview = await api('/api/admin/approved-email-notifications').then((r) => r.preview).catch(() => null);
   body.innerHTML = `
   <div class="card"><h2>Minha conta (administrador)</h2><div id="msg2"></div>
     <form id="f-admin-acc">
@@ -2415,6 +2537,14 @@ async function renderAdminAccount(body) {
       </div>
     </form>
     <div id="email-settings-msg"></div>
+    <hr>
+    <h4>Notificar clientes aprovados por e-mail</h4>
+    <p class="small">Envia o e-mail de aprovação (valor liberado e quantidade de parcelas) para quem já foi aprovado e ainda não recebeu esse aviso. Cada pedido aprovado recebe uma única vez; quem aprovar depois já recebe automaticamente.</p>
+    <p class="small" id="approved-email-preview">${approvedPreview ? (approvedPreview.brevoConfigured
+      ? `${approvedPreview.eligible} cliente(s) aprovado(s) com e-mail válido serão notificados. ${approvedPreview.alreadyNotified} já foram notificados e ${approvedPreview.invalidEmail} estão sem e-mail válido (total de aprovados: ${approvedPreview.totalApproved}).`
+      : 'Notificações por e-mail não configuradas: salve a chave do Brevo acima antes de notificar os clientes aprovados. Nenhum e-mail será enviado.') : 'Não foi possível carregar a contagem de clientes aprovados.'}</p>
+    <div class="row"><button class="btn ghost" type="button" id="btn-notify-approved" ${approvedPreview && approvedPreview.brevoConfigured && approvedPreview.eligible ? '' : 'disabled'}>Notificar clientes aprovados por e-mail</button></div>
+    <div id="approved-email-msg"></div>
   </div>`;
   bindPushCard();
   $('#f-admin-acc').addEventListener('submit', async (e) => {
@@ -2428,6 +2558,22 @@ async function renderAdminAccount(body) {
     const fd = Object.fromEntries(new FormData(e.target));
     try { await api('/api/admin/email-settings', { method: 'POST', body: JSON.stringify(fd) }); showOk('Notificações por e-mail salvas.'); renderAdminAccount(body); }
     catch (err) { const m = $('#email-settings-msg'); if (m) m.innerHTML = `<div class="err">${esc(err.message)}</div>`; }
+  });
+  const btnNotifyApproved = $('#btn-notify-approved');
+  if (btnNotifyApproved) btnNotifyApproved.onclick = (e) => withBusy(e.currentTarget, async () => {
+    const m = $('#approved-email-msg');
+    try {
+      const preview = (await api('/api/admin/approved-email-notifications')).preview;
+      if (!preview.brevoConfigured) { if (m) m.innerHTML = '<div class="err">Notificações por e-mail não configuradas: salve a chave do Brevo antes de notificar. Nenhum e-mail foi enviado.</div>'; return; }
+      if (!preview.eligible) { if (m) m.innerHTML = '<div class="ok">Nenhum cliente aprovado aguardando o e-mail de aprovação.</div>'; return; }
+      if (!confirm(`Enviar o e-mail de aprovação para ${preview.eligible} cliente(s) aprovado(s) com e-mail válido? Cada pedido recebe uma única vez.`)) return;
+      const r = await api('/api/admin/approved-email-notifications/send', { method: 'POST', body: '{}' });
+      const rep2 = r.report || {};
+      if (m) m.innerHTML = `<div class="ok">Notificação aos aprovados concluída: ${rep2.sent || 0} e-mail(s) enviado(s), ${rep2.alreadyNotified || 0} já tinham sido notificados, ${rep2.invalidEmail || 0} sem e-mail válido e ${rep2.failed || 0} falha(s).</div>`;
+      const pv = $('#approved-email-preview');
+      if (pv && r.preview) pv.textContent = `${r.preview.eligible} cliente(s) aprovado(s) com e-mail válido serão notificados. ${r.preview.alreadyNotified} já foram notificados e ${r.preview.invalidEmail} estão sem e-mail válido (total de aprovados: ${r.preview.totalApproved}).`;
+      btnNotifyApproved.disabled = !(r.preview && r.preview.eligible);
+    } catch (err) { if (m) m.innerHTML = `<div class="err">${esc(err.message)}</div>`; }
   });
   $('#btn-email-test').onclick = (e) => withBusy(e.currentTarget, async () => {
     const m = $('#email-settings-msg');

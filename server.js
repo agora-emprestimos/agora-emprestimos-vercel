@@ -1,9 +1,12 @@
-// Agora Empréstimos — versão Vercel (serverless) + Turso (libSQL).
-// Serve o frontend em public/ e uma API JSON. O banco é libSQL: local
+// Agora Empréstimos — servidor Node (Render, `node server.js`) + Turso
+// (libSQL). Serve o frontend em public/ e uma API JSON na mesma porta
+// (PORT/HOST do ambiente; o Render injeta PORT). O banco é libSQL: local
 // (arquivo data/agora.db) quando TURSO_DATABASE_URL não está definida, ou
 // remoto no Turso quando ela aponta para uma URL libsql://.
-// O disco da Vercel é efêmero: comprovantes vão para o banco (base64) e
-// nenhum arquivo é gravado em runtime. Nenhuma credencial, CPF, e-mail ou
+// O disco da hospedagem é efêmero: comprovantes vão para o banco
+// (base64) e nenhum arquivo é gravado em runtime. api/index.js é o
+// adaptador serverless legado da Vercel e não é usado no Render.
+// Nenhuma credencial, CPF, e-mail ou
 // chave é embutida no código: a chave do Asaas vem só da tela de
 // configurações do administrador (ou da variável ASAAS_API_KEY, opcional).
 'use strict';
@@ -14,6 +17,7 @@ const path = require('node:path');
 const crypto = require('node:crypto');
 const net = require('node:net');
 const tls = require('node:tls');
+const zlib = require('node:zlib');
 const { createClient } = require('@libsql/client');
 
 const PORT = parseInt(process.env.PORT || '3000', 10);
@@ -1292,12 +1296,26 @@ function clientInstallment(amount, installments) {
   // Ex.: R$ 100,00 em 5x = R$ 29,40/parcela (total R$ 147,00).
   return round2(amount / installments + INTEREST_RATE * amount);
 }
+// Compressão gzip (zlib nativo, sem dependência) para respostas grandes:
+// o index.html tem ~310 KB e listas do painel passam de 100 KB; com
+// gzip caem para ~1/5, o que segura a transferência no plano grátis.
+function acceptsGzip(req) {
+  return /(^|,)\s*gzip\s*(;|,|$)/i.test(String((req && req.headers && req.headers['accept-encoding']) || ''));
+}
 function sendJSON(res, status, obj) {
-  const body = JSON.stringify(obj);
-  res.writeHead(status, {
+  const body = Buffer.from(JSON.stringify(obj), 'utf8');
+  const headers = {
     'Content-Type': 'application/json; charset=utf-8',
-    'Content-Length': Buffer.byteLength(body),
-  });
+    'Cache-Control': 'no-store',
+    Vary: 'Accept-Encoding',
+  };
+  if (body.length > 1024 && acceptsGzip(res.req)) {
+    const gz = zlib.gzipSync(body);
+    res.writeHead(status, { ...headers, 'Content-Encoding': 'gzip', 'Content-Length': gz.length });
+    res.end(gz);
+    return;
+  }
+  res.writeHead(status, { ...headers, 'Content-Length': body.length });
   res.end(body);
 }
 function sendError(res, status, message) { sendJSON(res, status, { ok: false, error: message }); }
@@ -6794,12 +6812,35 @@ async function adminLiveSummary() {
   const pixParceladoPending = await count("SELECT COUNT(*) AS n FROM pix_parcelado_uses WHERE status = 'awaiting_approval'");
   const latest = { id: appCounts.latestApplicationId };
   // Empréstimos/parcelas: vencidas, a receber hoje e total em aberto.
-  const activeLoans = await db.prepare("SELECT * FROM loans WHERE status = 'active'").all();
+  // Resumo enxuto (polling de 1 min): só escalares, sem listas nem
+  // base64, e sem N+1 — pagamentos agrupados numa consulta só e
+  // parcelas calculadas em memória (mesma regra de loanInstallments:
+  // vencida = vencimento anterior a hoje com saldo em aberto).
+  const activeLoans = await db.prepare(
+    "SELECT id, total_to_pay, installment_amount, installments, start_date FROM loans WHERE status = 'active'").all();
+  const paidByLoanInst = new Map();
+  const paidByLoan = new Map();
+  if (activeLoans.length) {
+    const paidRows = await db.prepare(
+      `SELECT loan_id, installment, SUM(amount) AS t FROM payments
+       WHERE loan_id IN (${activeLoans.map(() => '?').join(',')}) GROUP BY loan_id, installment`)
+      .all(...activeLoans.map((l) => l.id));
+    for (const r of paidRows) {
+      paidByLoanInst.set(`${r.loan_id}:${r.installment}`, round2(r.t));
+      paidByLoan.set(r.loan_id, round2((paidByLoan.get(r.loan_id) || 0) + r.t));
+    }
+  }
   let overdueInstallments = 0, overdueAmount = 0, dueTodayAmount = 0, openAmount = 0;
+  const today = todayStr();
   for (const loan of activeLoans) {
-    const s = await loanSummary(loan);
-    overdueInstallments += s.installmentsDetail.filter((x) => x.status === 'overdue').length;
-    overdueAmount += s.overdue; dueTodayAmount += s.dueToday; openAmount += Math.max(0, s.remaining);
+    openAmount += Math.max(0, round2(loan.total_to_pay - (paidByLoan.get(loan.id) || 0)));
+    for (let i = 1; i <= loan.installments; i++) {
+      const remaining = round2(loan.installment_amount - (paidByLoanInst.get(`${loan.id}:${i}`) || 0));
+      if (remaining <= 0) continue;
+      const due = addDays(loan.start_date, i - 1);
+      if (due < today) { overdueInstallments++; overdueAmount += remaining; }
+      else if (due === today) dueTodayAmount += remaining;
+    }
   }
   const receivedToday = round2((await db.prepare("SELECT COALESCE(SUM(amount),0) AS t FROM payments WHERE paid_at >= ?").get(todayStr() + 'T00:00:00')).t);
   // Caixa: saldo atual e movimento de hoje.
@@ -6811,15 +6852,15 @@ async function adminLiveSummary() {
   const pendingContracts = await count("SELECT COUNT(*) AS n FROM loan_contracts WHERE status = 'pending'");
   // Atendimento: conversas cuja última mensagem é do cliente (aguardando
   // retorno) + marcador da conversa mais recente para detectar mensagem nova.
-  const chats = await db.prepare('SELECT messages, updated_at FROM support_chats').all();
+  // Só o papel da última mensagem sai do banco (nunca o texto das
+  // conversas): json_extract no próprio SQLite/libSQL.
+  const chats = await db.prepare(`SELECT updated_at,
+      CASE WHEN json_valid(messages) THEN json_extract(messages, '$[#-1].role') END AS last_role
+    FROM support_chats`).all();
   let waitingChats = 0, latestSupportAt = '';
   for (const c of chats) {
     if (c.updated_at > latestSupportAt) latestSupportAt = c.updated_at;
-    try {
-      const msgs = JSON.parse(c.messages || '[]');
-      const last = msgs[msgs.length - 1];
-      if (last && last.role === 'user') waitingChats++;
-    } catch {}
+    if (c.last_role === 'user') waitingChats++;
   }
   // Asaas: conexão e pendências (só leitura do banco local).
   const asaasSettings = await getAsaasSettings().catch(() => null);
@@ -7597,23 +7638,77 @@ async function handleContractPdf(req, res, token) {
 }
 
 // ------------------------------------------------------- arquivos estáticos
-// (só usados no servidor local: na Vercel, os arquivos de public/ são
-// servidos pela CDN e a função só recebe /api/*)
+// Servidos pelo próprio servidor (Render/local), com cache, ETag e
+// gzip. Na Vercel (legado), a CDN servia public/ e a função só /api/*.
 const MIME = {
   '.html': 'text/html; charset=utf-8', '.css': 'text/css; charset=utf-8',
   '.js': 'text/javascript; charset=utf-8', '.json': 'application/json; charset=utf-8',
   '.svg': 'image/svg+xml', '.png': 'image/png', '.jpg': 'image/jpeg',
-  '.webmanifest': 'application/manifest+json',
+  '.webmanifest': 'application/manifest+json', '.txt': 'text/plain; charset=utf-8',
+  '.xml': 'application/xml; charset=utf-8',
 };
+// Cache dos estáticos (plano grátis: cada download conta transferência):
+// página sempre revalidada (ETag -> 304 sem corpo quando não mudou),
+// service worker sem cache longo (atualização chega na hora) e
+// ícones/manifest/robots/sitemap com 1 dia de cache.
+function staticCacheControl(fileName) {
+  if (fileName === 'sw.js') return 'no-cache';
+  if (fileName.endsWith('.html')) return 'public, max-age=0, must-revalidate';
+  return 'public, max-age=86400';
+}
+const staticGzipCache = new Map(); // caminho -> { mtimeMs, size, gz }
+function serveStatic(req, res, filePath) {
+  const stat = fs.statSync(filePath);
+  const ext = path.extname(filePath).toLowerCase();
+  const etag = `W/"${stat.size}-${Math.trunc(stat.mtimeMs)}"`;
+  const headers = {
+    'Content-Type': MIME[ext] || 'application/octet-stream',
+    'Cache-Control': staticCacheControl(path.basename(filePath)),
+    ETag: etag,
+    Vary: 'Accept-Encoding',
+  };
+  if (String(req.headers['if-none-match'] || '') === etag) {
+    res.writeHead(304, headers);
+    res.end();
+    return;
+  }
+  const compressible = ['.html', '.css', '.js', '.json', '.svg', '.webmanifest', '.txt', '.xml'].includes(ext);
+  if (compressible && stat.size > 1024 && acceptsGzip(req)) {
+    let cached = staticGzipCache.get(filePath);
+    if (!cached || cached.mtimeMs !== stat.mtimeMs || cached.size !== stat.size) {
+      cached = { mtimeMs: stat.mtimeMs, size: stat.size, gz: zlib.gzipSync(fs.readFileSync(filePath)) };
+      staticGzipCache.set(filePath, cached);
+    }
+    res.writeHead(200, { ...headers, 'Content-Encoding': 'gzip', 'Content-Length': cached.gz.length });
+    res.end(req.method === 'HEAD' ? undefined : cached.gz);
+    return;
+  }
+  res.writeHead(200, { ...headers, 'Content-Length': stat.size });
+  if (req.method === 'HEAD') { res.end(); return; }
+  fs.createReadStream(filePath).pipe(res);
+}
 
-// Handler de requisição (o mesmo no servidor local e na função serverless
-// da Vercel, em api/index.js). Garante o banco inicializado antes de
-// atender — no serverless, cada cold start roda initDb() uma única vez.
+// Handler de requisição (servidor Node do Render/local e, no legado,
+// a função serverless da Vercel em api/index.js). Garante o banco
+// inicializado antes de atender (uma única vez por processo/cold start),
+// exceto no /healthz, que responde sem banco.
 async function handleRequest(req, res) {
-  await ensureInit();
   try {
     const url = new URL(req.url, 'http://x');
     const pathname = url.pathname;
+    // Health check do Render: responde sem tocar no banco (nem acordar
+    // o Turso), para o serviço saber que o processo está de pé.
+    if (pathname === '/healthz' && (req.method === 'GET' || req.method === 'HEAD')) {
+      const body = JSON.stringify({ ok: true });
+      res.writeHead(200, {
+        'Content-Type': 'application/json; charset=utf-8',
+        'Content-Length': Buffer.byteLength(body),
+        'Cache-Control': 'no-store',
+      });
+      res.end(req.method === 'HEAD' ? undefined : body);
+      return;
+    }
+    await ensureInit();
     if (pathname.startsWith('/api/')) {
       const m = matchRoute(req.method, pathname);
       if (!m) return sendError(res, 404, 'Rota não encontrada.');
@@ -7639,9 +7734,7 @@ async function handleRequest(req, res) {
     if (!fs.existsSync(filePath) || fs.statSync(filePath).isDirectory()) {
       filePath = path.join(PUBLIC_DIR, 'index.html');
     }
-    const ext = path.extname(filePath).toLowerCase();
-    res.writeHead(200, { 'Content-Type': MIME[ext] || 'application/octet-stream' });
-    fs.createReadStream(filePath).pipe(res);
+    serveStatic(req, res, filePath);
   } catch (e) {
     console.error(e);
     if (!res.headersSent) sendError(res, 500, 'Erro interno do servidor.');
@@ -7650,8 +7743,9 @@ async function handleRequest(req, res) {
 
 module.exports = { handleRequest, ensureInit };
 
-// Servidor local (npm start): só escuta a porta quando executado direto.
-// Quando importado pela função serverless (api/index.js), não escuta nada.
+// Servidor (npm start / Render): só escuta a porta quando executado
+// direto (`node server.js`), em PORT/HOST do ambiente. Quando importado
+// pela função serverless legada (api/index.js), não escuta nada.
 if (require.main === module) {
   const server = http.createServer((req, res) => { handleRequest(req, res); });
   server.listen(PORT, HOST, () => {

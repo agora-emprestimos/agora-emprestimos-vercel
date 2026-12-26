@@ -3276,8 +3276,9 @@ async function renderAdminAsaas(body) {
 // Central de e-mails (aba 9): o administrador escolhe um dos 25 modelos
 // prontos, escolhe quem recebe (um cliente, todos ou um grupo), vê a
 // prévia completa e só envia depois de confirmar quantos receberão.
-// O envio sai pelo Brevo já configurado, com o e-mail oficial do
-// negócio (Yahoo) como remetente. Seleção e prévia ficam no state para
+// O envio sai pelo provedor configurado em Minha conta (Yahoo SMTP
+// direto ou Brevo), com o e-mail oficial do negócio como remetente.
+// Seleção e prévia ficam no state para
 // a atualização ao vivo não apagar o que ele estava montando.
 async function renderAdminEmails(body) {
   let data = null;
@@ -3301,10 +3302,10 @@ async function renderAdminEmails(body) {
       <h3>Prévia do e-mail</h3>
       <p class="small">${preview.recipientCount} cliente(s) receberão este e-mail${preview.skippedNoEmail ? ` · ${preview.skippedNoEmail} sem e-mail válido serão pulados` : ''}${preview.previewFor ? ` · prévia com os dados de ${esc(preview.previewFor)}` : ''}.</p>
       ${preview.recipients && preview.recipients.length ? `<p class="small"><strong>Vai exatamente para (${preview.recipientCount}):</strong></p><ul class="small" style="margin:4px 0 8px 18px;padding:0">${preview.recipients.map((r) => `<li>${esc(r.name)} · ${esc(r.email)}</li>`).join('')}</ul>` : ''}
-      ${preview.exceedsDailyLimit ? `<div class="err">Este envio passaria do limite do Brevo grátis (${preview.dailyLimit} e-mails/dia; restam ${preview.remainingToday} hoje). Reduza os destinatários ou tente amanhã.</div>` : ''}
+      ${preview.exceedsDailyLimit ? `<div class="err">Este envio passaria do limite diário de segurança (${preview.dailyLimit} e-mails/dia; restam ${preview.remainingToday} hoje). Reduza os destinatários ou tente amanhã.</div>` : ''}
       <p><strong>Assunto:</strong> ${esc(preview.subject)}</p>
       <div style="white-space:pre-wrap;border:1px solid var(--border);border-radius:8px;padding:12px;background:#fff">${esc(preview.body)}</div>
-      <p class="small">Remetente: Agora Empréstimos &lt;${esc(data.senderEmail || '')}&gt; · Limite de hoje: ${preview.sentToday}/${preview.dailyLimit} e-mails enviados.</p>
+      <p class="small">Remetente: Agora Empréstimos &lt;${esc(data.senderEmail || '')}&gt; pelo ${esc(data.providerLabel || 'provedor configurado')} · Limite de hoje: ${preview.sentToday}/${preview.dailyLimit} e-mails enviados.</p>
       <div class="row" style="margin-top:12px">
         <button class="btn" type="button" id="btn-email-send" ${(!data.configured || !preview.recipientCount || preview.exceedsDailyLimit) ? 'disabled' : ''}>Enviar para ${preview.recipientCount} cliente(s)</button>
       </div>
@@ -3312,8 +3313,8 @@ async function renderAdminEmails(body) {
   const recent = data.recentSends || [];
   body.innerHTML = `
   <div class="card"><h2>✉️ E-mails para clientes</h2><div id="msg2"></div>
-    <p class="small">Mensagens prontas para você enviar quando quiser: pendências, atrasos, pagamentos e avisos. São 25 modelos prontos (mais os seus, se salvar) ou crie uma mensagem personalizada — escolha, escolha quem recebe, confira a prévia e confirme. Nada é enviado sem a sua confirmação. O envio sai do e-mail oficial do negócio (${esc(data.senderEmail || '')}) pelo Brevo. Hoje: ${data.sentToday}/${data.dailyLimit} e-mails enviados (limite do plano grátis).</p>
-    ${data.configured ? '' : `<div class="err">E-mail ainda não configurado: salve a chave do Brevo em <strong>Minha conta → Notificações por e-mail</strong> para poder enviar. <button class="btn ghost sm" type="button" id="btn-go-email-settings">Ir para Minha conta</button></div>`}
+    <p class="small">Mensagens prontas para você enviar quando quiser: pendências, atrasos, pagamentos e avisos. São 25 modelos prontos (mais os seus, se salvar) ou crie uma mensagem personalizada — escolha, escolha quem recebe, confira a prévia e confirme. Nada é enviado sem a sua confirmação. O envio sai do e-mail oficial do negócio (${esc(data.senderEmail || '')}) pelo ${esc(data.providerLabel || 'provedor configurado em Minha conta')}. Hoje: ${data.sentToday}/${data.dailyLimit} e-mails enviados (limite diário de segurança).</p>
+    ${data.configured ? '' : `<div class="err">E-mail ainda não configurado: salve a senha de aplicativo do Yahoo (recomendado) ou a chave do Brevo em <strong>Minha conta → Notificações por e-mail</strong> para poder enviar. <button class="btn ghost sm" type="button" id="btn-go-email-settings">Ir para Minha conta</button></div>`}
     <label>1) Modelo da mensagem</label>
     <select id="email-template">
       <option value="personalizada" ${isCustom ? 'selected' : ''}>✍️ Criar mensagem personalizada</option>
@@ -3378,7 +3379,7 @@ async function renderAdminEmails(body) {
   </div>
   <div id="email-preview-box">${previewHTML}</div>
   <div class="card"><h3>Últimos envios</h3>
-    ${recent.length ? recent.map((x) => `<p class="small">${new Date(x.createdAt).toLocaleString('pt-BR')} · <strong>${esc(x.templateTitle)}</strong> → ${esc(x.recipientName || '')} (${esc(x.recipientEmail || '')}) · ${x.status === 'sent' ? '<span class="badge synced">enviado</span>' : '<span class="badge failed">falhou</span>'}</p>`).join('') : '<p class="small">Nenhum e-mail enviado por esta aba ainda.</p>'}
+    ${recent.length ? recent.map((x) => `<p class="small">${new Date(x.createdAt).toLocaleString('pt-BR')} · <strong>${esc(x.templateTitle)}</strong> → ${esc(x.recipientName || '')} (${esc(x.recipientEmail || '')}) · ${x.status === 'sent' ? '<span class="badge synced">enviado</span>' : `<span class="badge failed">falhou</span>${x.errorMessage ? `<br><span class="err" style="display:inline-block;margin-top:4px">${esc(x.errorMessage)}</span>` : ''}`}</p>`).join('') : '<p class="small">Nenhum e-mail enviado por esta aba ainda.</p>'}
   </div>`;
   const msg = (html) => { const m = $('#email-center-msg'); if (m) m.innerHTML = html; };
   const goSettings = $('#btn-go-email-settings');
@@ -3499,7 +3500,7 @@ async function renderAdminEmails(body) {
       const r = await api('/api/admin/email-center/send', { method: 'POST', body: JSON.stringify({ ...payload(), confirm: true }) });
       const rep = r.report || {};
       state.emailPreview = null;
-      state.emailResult = `<div class="ok">Envio concluído: ${rep.sent || 0} e-mail(s) enviado(s)${rep.failed ? `, ${rep.failed} falha(s)` : ''}${rep.skippedNoEmail ? `, ${rep.skippedNoEmail} sem e-mail válido pulado(s)` : ''}. Hoje: ${r.sentToday}/${data.dailyLimit}.</div>`;
+      state.emailResult = `<div class="${rep.failed ? 'err' : 'ok'}">Envio concluído: ${rep.sent || 0} e-mail(s) enviado(s)${rep.failed ? `, ${rep.failed} falha(s) — veja o motivo em Últimos envios abaixo` : ''}${rep.skippedNoEmail ? `, ${rep.skippedNoEmail} sem e-mail válido pulado(s)` : ''}. Hoje: ${r.sentToday}/${data.dailyLimit}.</div>`;
       renderAdminEmails(body);
     } catch (err) { msg(`<div class="err">${esc(err.message)}</div>`); }
   });
@@ -3520,12 +3521,24 @@ async function renderAdminAccount(body) {
   </div>
   ${pushCardHTML('admin')}
   <div class="card"><h3>Notificações por e-mail</h3>
-    <p class="small">Avisos automáticos por e-mail, enviados pelo Brevo (plano grátis): você recebe aviso de novo pedido, pedido pelo chat, pedido de devolução e pagamento recebido; o cliente recebe por e-mail todas as etapas: confirmação do pedido, aprovação, contraproposta ou recusa/cancelamento, o contrato para assinatura digital, a confirmação da assinatura, cada pagamento confirmado e a quitação. Sem a chave do Brevo salva, nenhum e-mail é enviado.</p>
-    <p class="small">Status: ${es.configured ? `<span class="badge synced">Configurada</span> chave ${esc(es.maskedKey || '')}` : '<span class="badge failed">Não configurada</span>'}</p>
+    <p class="small">Avisos automáticos por e-mail: você recebe aviso de novo pedido, pedido pelo chat, pedido de devolução e pagamento recebido; o cliente recebe por e-mail todas as etapas: confirmação do pedido, aprovação, contraproposta ou recusa/cancelamento, o contrato para assinatura digital, a confirmação da assinatura, cada pagamento confirmado e a quitação. O envio pode sair direto pela sua conta Yahoo (recomendado) ou pelo Brevo. Sem o provedor escolhido configurado, nenhum e-mail é enviado.</p>
+    <p class="small">Status: ${es.configured ? `<span class="badge synced">Configurada</span> provedor ${esc(es.providerLabel || '')} · credencial ${esc(es.maskedKey || '')}` : '<span class="badge failed">Não configurada</span>'}</p>
     <form id="f-email-settings">
-      <label>Chave de API do Brevo ${es.configured ? '(deixe em branco para manter a atual)' : ''}</label>
-      <input name="brevoApiKey" type="password" placeholder="${es.configured ? 'Chave já salva — preencha só para trocar' : 'Cole a chave de API do Brevo'}" autocomplete="off">
-      <label>E-mail remetente (precisa estar verificado no Brevo)</label>
+      <label>Provedor de envio</label>
+      <select name="provider" id="email-provider">
+        <option value="yahoo" ${es.provider !== 'brevo' ? 'selected' : ''}>Yahoo direto (SMTP) — recomendado</option>
+        <option value="brevo" ${es.provider === 'brevo' ? 'selected' : ''}>Brevo (alternativa)</option>
+      </select>
+      <div id="email-yahoo-box">
+        <label>Senha de aplicativo do Yahoo ${es.yahooConfigured ? '(deixe em branco para manter a atual)' : ''}</label>
+        <input name="yahooAppPassword" type="password" placeholder="${es.yahooConfigured ? 'Senha já salva — preencha só para trocar' : 'Cole a senha de aplicativo do Yahoo (16 letras)'}" autocomplete="off">
+        <p class="small">Como gerar: entre na sua conta Yahoo → <strong>Segurança da conta</strong> → <strong>Gerar senha do aplicativo</strong>, dê um nome (ex.: Agora Empréstimos) e cole aqui a senha de 16 letras gerada. Não é a senha normal do Yahoo. Ela fica salva só no servidor e nunca é exibida.</p>
+      </div>
+      <div id="email-brevo-box">
+        <label>Chave de API do Brevo ${es.brevoConfigured ? '(deixe em branco para manter a atual)' : ''}</label>
+        <input name="brevoApiKey" type="password" placeholder="${es.brevoConfigured ? 'Chave já salva — preencha só para trocar' : 'Cole a chave de API do Brevo'}" autocomplete="off">
+      </div>
+      <label>E-mail Yahoo remetente (a conta que envia; no Brevo, precisa estar verificado lá)</label>
       <input name="senderEmail" type="email" value="${esc(es.senderEmail || 'agoraemprestimos@yahoo.com')}" required>
       <label>E-mail do administrador para receber os avisos</label>
       <input name="adminEmail" type="email" value="${esc(es.adminEmail || 'agoraemprestimos@yahoo.com')}" required>
@@ -3547,10 +3560,10 @@ async function renderAdminAccount(body) {
     <hr>
     <h4>Notificar clientes aprovados por e-mail</h4>
     <p class="small">Envia o e-mail de aprovação (valor liberado e quantidade de parcelas) para quem já foi aprovado e ainda não recebeu esse aviso. Cada pedido aprovado recebe uma única vez; quem aprovar depois já recebe automaticamente.</p>
-    <p class="small" id="approved-email-preview">${approvedPreview ? (approvedPreview.brevoConfigured
-      ? `${approvedPreview.eligible} cliente(s) aprovado(s) com e-mail válido serão notificados. ${approvedPreview.alreadyNotified} já foram notificados e ${approvedPreview.invalidEmail} estão sem e-mail válido (total de aprovados: ${approvedPreview.totalApproved}).`
-      : 'Notificações por e-mail não configuradas: salve a chave do Brevo acima antes de notificar os clientes aprovados. Nenhum e-mail será enviado.') : 'Não foi possível carregar a contagem de clientes aprovados.'}</p>
-    <div class="row"><button class="btn ghost" type="button" id="btn-notify-approved" ${approvedPreview && approvedPreview.brevoConfigured && approvedPreview.eligible ? '' : 'disabled'}>Notificar clientes aprovados por e-mail</button></div>
+    <p class="small" id="approved-email-preview">${approvedPreview ? (approvedPreview.configured
+      ? `${approvedPreview.eligible} cliente(s) aprovado(s) com e-mail válido serão notificados pelo ${esc(approvedPreview.providerLabel || 'provedor configurado')}. ${approvedPreview.alreadyNotified} já foram notificados e ${approvedPreview.invalidEmail} estão sem e-mail válido (total de aprovados: ${approvedPreview.totalApproved}).`
+      : 'Notificações por e-mail não configuradas: salve a senha de aplicativo do Yahoo ou a chave do Brevo acima antes de notificar os clientes aprovados. Nenhum e-mail será enviado.') : 'Não foi possível carregar a contagem de clientes aprovados.'}</p>
+    <div class="row"><button class="btn ghost" type="button" id="btn-notify-approved" ${approvedPreview && approvedPreview.configured && approvedPreview.eligible ? '' : 'disabled'}>Notificar clientes aprovados por e-mail</button></div>
     <div id="approved-email-msg"></div>
   </div>`;
   bindPushCard();
@@ -3560,6 +3573,14 @@ async function renderAdminAccount(body) {
     try { await api('/api/update-admin-account', { method: 'POST', body: JSON.stringify(fd) }); showOk('Conta atualizada.'); }
     catch (err) { const m = $('#msg2'); m.innerHTML = `<div class="err">${esc(err.message)}</div>`; }
   });
+  const emailProviderSelect = $('#email-provider');
+  const toggleEmailProviderBoxes = () => {
+    const isYahoo = !emailProviderSelect || emailProviderSelect.value !== 'brevo';
+    const yb = $('#email-yahoo-box'); if (yb) yb.style.display = isYahoo ? '' : 'none';
+    const bb = $('#email-brevo-box'); if (bb) bb.style.display = isYahoo ? 'none' : '';
+  };
+  if (emailProviderSelect) emailProviderSelect.onchange = toggleEmailProviderBoxes;
+  toggleEmailProviderBoxes();
   $('#f-email-settings').addEventListener('submit', async (e) => {
     e.preventDefault();
     const fd = Object.fromEntries(new FormData(e.target));
@@ -3571,7 +3592,7 @@ async function renderAdminAccount(body) {
     const m = $('#approved-email-msg');
     try {
       const preview = (await api('/api/admin/approved-email-notifications')).preview;
-      if (!preview.brevoConfigured) { if (m) m.innerHTML = '<div class="err">Notificações por e-mail não configuradas: salve a chave do Brevo antes de notificar. Nenhum e-mail foi enviado.</div>'; return; }
+      if (!preview.configured) { if (m) m.innerHTML = '<div class="err">Notificações por e-mail não configuradas: salve a senha de aplicativo do Yahoo ou a chave do Brevo antes de notificar. Nenhum e-mail foi enviado.</div>'; return; }
       if (!preview.eligible) { if (m) m.innerHTML = '<div class="ok">Nenhum cliente aprovado aguardando o e-mail de aprovação.</div>'; return; }
       if (!confirm(`Enviar o e-mail de aprovação para ${preview.eligible} cliente(s) aprovado(s) com e-mail válido? Cada pedido recebe uma única vez.`)) return;
       const r = await api('/api/admin/approved-email-notifications/send', { method: 'POST', body: '{}' });
@@ -3579,14 +3600,14 @@ async function renderAdminAccount(body) {
       if (m) m.innerHTML = `<div class="ok">Notificação aos aprovados concluída: ${rep2.sent || 0} e-mail(s) enviado(s), ${rep2.alreadyNotified || 0} já tinham sido notificados, ${rep2.invalidEmail || 0} sem e-mail válido e ${rep2.failed || 0} falha(s).</div>`;
       const pv = $('#approved-email-preview');
       if (pv && r.preview) pv.textContent = `${r.preview.eligible} cliente(s) aprovado(s) com e-mail válido serão notificados. ${r.preview.alreadyNotified} já foram notificados e ${r.preview.invalidEmail} estão sem e-mail válido (total de aprovados: ${r.preview.totalApproved}).`;
-      btnNotifyApproved.disabled = !(r.preview && r.preview.eligible);
+      btnNotifyApproved.disabled = !(r.preview && r.preview.configured && r.preview.eligible);
     } catch (err) { if (m) m.innerHTML = `<div class="err">${esc(err.message)}</div>`; }
   });
   $('#btn-email-test').onclick = (e) => withBusy(e.currentTarget, async () => {
     const m = $('#email-settings-msg');
     try {
       const r = await api('/api/admin/email-settings/test', { method: 'POST', body: '{}' });
-      if (m) m.innerHTML = `<div class="ok">E-mail de teste enviado para ${esc(r.sentTo || '')}. Confira a caixa de entrada (e o spam).</div>`;
+      if (m) m.innerHTML = `<div class="ok">E-mail de teste enviado para ${esc(r.sentTo || '')} pelo ${esc(r.providerLabel || 'provedor configurado')}. Confira a caixa de entrada (e o spam).</div>`;
     } catch (err) { if (m) m.innerHTML = `<div class="err">${esc(err.message)}</div>`; }
   });
   const btnContractTest = $('#btn-contract-test');

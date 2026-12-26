@@ -400,6 +400,13 @@ const INTEREST_RATE = 0.094;
 function installmentOf(amount, n) { return Math.round((amount / n + INTEREST_RATE * amount) * 100) / 100; }
 // Parcelas de 1 a 30: cliente pede e administrador aprova nessa faixa.
 const APPROVAL_INSTALLMENTS = Array.from({ length: 30 }, (_, i) => i + 1);
+// Polling espaçado para não estourar o plano grátis de hospedagem
+// (em 26/12/2026 a Vercel pausou o site: 1 milhão de requisições com
+// polling de 5–10s). Administrador e cliente atualizam a cada 1 minuto,
+// só com a aba visível; trocar de aba, agir ou voltar para a aba
+// atualiza na hora.
+const ADMIN_LIVE_MS = 60000;
+const CLIENT_LIVE_MS = 60000;
 // Motivos pré-definidos da recusa de um pedido: o administrador escolhe
 // um (obrigatório) e pode detalhar em texto livre. O motivo é enviado
 // ao cliente por e-mail e no chat de Atendimento.
@@ -950,8 +957,12 @@ async function renderClient(app) {
       paymentPix: data.paymentPix ? data.paymentPix.key : null,
       notifications: (notifications || []).length,
     });
-    clientTimer = setInterval(async () => {
-      if (document.visibilityState !== 'visible') return;
+    clientLiveTick = async () => {
+      if (document.hidden || clientLiveBusy) return;
+      clientLiveBusy = true;
+      try { await clientLiveRefresh(); } finally { clientLiveBusy = false; }
+    };
+    const clientLiveRefresh = async () => {
       try {
         const fresh = await api('/api/my-account');
         const freshN = (await api('/api/client/notifications')).notifications || [];
@@ -962,7 +973,8 @@ async function renderClient(app) {
         myData = fresh; state.pendingAcceptance = freshN;
         if (state.clientTab === 'acompanhar') renderClient($('#app'));
       } catch {}
-    }, 5000);
+    };
+    clientTimer = setInterval(clientLiveTick, CLIENT_LIVE_MS);
   }
 }
 
@@ -2023,6 +2035,16 @@ function renderClientAccount(body) {
 // -------------------------------------------------------------- administrador
 let adminTimer = null;
 let clientTimer = null;
+let clientLiveTick = null;
+let clientLiveBusy = false;
+// Polling pausa com a aba oculta (os ticks conferem document.hidden) e
+// retoma com atualização imediata ao voltar — sem gastar requisição
+// com a tela fechada/minimizada.
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) return;
+  if (state.role === 'admin') adminLiveTick();
+  else if (state.role === 'client' && clientLiveTick && state.clientTab === 'acompanhar') clientLiveTick();
+});
 // Navegação do administrador: ícone + nome curto + ajuda de uma linha.
 // A ordem é o fluxo do dia: ver o resumo, analisar pedidos, acompanhar
 // empréstimos e clientes, conferir caixa/Asaas, atender e ajustar a conta.
@@ -2052,7 +2074,7 @@ async function renderAdmin(app) {
   app.innerHTML = `
   <div id="msg"></div>
   <h1>Painel do administrador</h1>
-  <div class="live-bar"><span class="live-dot" aria-hidden="true"></span><span class="small" id="admin-live-status">Ao vivo — atualizando sozinho a cada 10 segundos</span></div>
+  <div class="live-bar"><span class="live-dot" aria-hidden="true"></span><span class="small" id="admin-live-status">Ao vivo — atualiza sozinho a cada 1 minuto</span></div>
   <div class="admin-search">
     <input id="admin-global-search" type="search" placeholder="🔎 Buscar cliente ou pedido (nome, CPF ou nº)…" value="${esc(state.adminQuery || '')}" autocomplete="off">
   </div>
@@ -2146,7 +2168,7 @@ function clearAdminBadges() {
 function markAdminLive() {
   state.adminLiveAt = Date.now();
   const el = document.getElementById('admin-live-status');
-  if (el) el.textContent = 'Ao vivo — atualizado agora mesmo · atualiza sozinho a cada 10 segundos';
+  if (el) el.textContent = 'Ao vivo — atualizado agora mesmo · atualiza sozinho a cada 1 minuto';
 }
 function showAdminNews(text) {
   const box = document.getElementById('admin-news');
@@ -2266,17 +2288,20 @@ function refreshAdminBody() {
   }[state.adminTab];
   if (render) Promise.resolve(render()).then(done).catch(done);
 }
-// Atualização ao vivo de TODAS as abas: a cada 10 segundos, só com a aba
+// Atualização ao vivo de TODAS as abas: a cada 1 minuto, só com a aba
 // do navegador visível, busca o resumo leve (/api/admin/live-summary,
 // somente leitura). Selos e indicador atualizam sempre; o corpo da aba
 // redesenha quando algo mudou — mas nunca com modal aberto nem campo
 // focado/digitando (adia para o próximo ciclo, sem perder formulário,
 // busca, sub-aba ou rolagem). Pedido/mensagem nova gera toast breve.
-const ADMIN_LIVE_MS = 10000;
-function startAdminPolling() {
-  clearInterval(adminTimer);
-  adminTimer = setInterval(async () => {
-    if (state.role !== 'admin' || document.hidden) return;
+// Voltar para a aba do navegador atualiza na hora (visibilitychange).
+let adminLiveBusy = false;
+async function adminLiveTick() {
+    if (state.role !== 'admin' || document.hidden || adminLiveBusy) return;
+    adminLiveBusy = true;
+    try { await adminLiveRefresh(); } finally { adminLiveBusy = false; }
+}
+async function adminLiveRefresh() {
     try {
       const b = await api('/api/admin/live-summary');
       const prev = state.adminBadges;
@@ -2307,7 +2332,10 @@ function startAdminPolling() {
       state.adminLivePending = false;
       refreshAdminBody();
     } catch { clearAdminBadges(); }
-  }, ADMIN_LIVE_MS);
+}
+function startAdminPolling() {
+  clearInterval(adminTimer);
+  adminTimer = setInterval(adminLiveTick, ADMIN_LIVE_MS);
 }
 
 // Visão geral = central de comando: fila de tarefas do dia ordenada por

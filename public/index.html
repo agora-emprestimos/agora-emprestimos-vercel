@@ -40,6 +40,18 @@ h1,h2,h3{margin:0 0 8px}
 .btn.ghost{background:#fff;color:var(--green);border:1px solid var(--green)}
 .btn.danger{background:var(--red)}
 .btn.sm{padding:7px 10px;font-size:13px}
+a.btn{display:inline-block;text-decoration:none}
+.btn.whatsapp{background:#1faa55;color:#fff}
+.btn.whatsapp:hover{background:#178a45}
+.btn.whatsapp[disabled]{opacity:.55;cursor:not-allowed}
+.wa-menu{position:relative;display:inline-block}
+.wa-menu summary{list-style:none}
+.wa-menu summary::-webkit-details-marker{display:none}
+.wa-menu .wa-options{position:absolute;left:0;top:calc(100% + 6px);z-index:45;background:#fff;border:1px solid var(--border);border-radius:10px;box-shadow:0 10px 28px rgba(0,0,0,.22);padding:6px;min-width:240px}
+.wa-menu .wa-options a{display:block;padding:9px 10px;border-radius:8px;color:var(--green-d);font-weight:600;text-decoration:none;font-size:14px}
+.wa-menu .wa-options a:hover{background:#e7f6ec}
+.wa-float{position:fixed;right:16px;bottom:16px;z-index:40;background:#1faa55;color:#fff;border-radius:999px;padding:13px 18px;font-weight:800;text-decoration:none;box-shadow:0 10px 28px rgba(0,0,0,.28);font-size:15px}
+.wa-float:hover{background:#178a45}
 .card{background:var(--card);border:1px solid var(--border);border-radius:12px;padding:16px;margin:12px 0}
 .info-card{border-left:4px solid var(--green);background:#f2faf5}
 .info-card h3{color:var(--green-d)}
@@ -256,13 +268,87 @@ code.pix{background:#f1f5f2;border:1px solid var(--border);border-radius:8px;pad
 <script>
 'use strict';
 // ------------------------------------------------------------------ estado
-const state = { token: localStorage.getItem('ae_token') || '', role: '', name: '', hasAdmin: null, adminTab: 'hoje', clientTab: 'solicitar', cashPeriod: 'all', apps: [], lastAppsAt: null, seenAppIds: new Set(), summary: null, loans: [], clients: [], asaas: null, asaasCustomerCpf: '', chatMessages: [], supportTopics: [], flashMsg: '', appsQuery: '', appsTab: 'pendentes', appsCounts: null, clientsQuery: '', adminBadges: null, adminQuery: '', adminLiveAt: 0, adminLivePending: false, adminBadgesUpdatedAt: '', emailTemplateId: '', emailTargetType: 'client', emailClientCpf: '', emailClientCpfs: [], emailClientQuery: '', emailGroup: 'pendencia', emailPreview: null, emailResult: '', emailCustomSubject: '', emailCustomBody: '', emailCustomName: '' };
+const state = { token: localStorage.getItem('ae_token') || '', role: '', name: '', hasAdmin: null, adminTab: 'hoje', clientTab: 'solicitar', cashPeriod: 'all', apps: [], lastAppsAt: null, seenAppIds: new Set(), summary: null, loans: [], clients: [], asaas: null, asaasCustomerCpf: '', chatMessages: [], supportTopics: [], flashMsg: '', appsQuery: '', appsTab: 'pendentes', appsCounts: null, clientsQuery: '', adminBadges: null, adminQuery: '', adminLiveAt: 0, adminLivePending: false, adminBadgesUpdatedAt: '', emailTemplateId: '', emailTargetType: 'client', emailClientCpf: '', emailClientCpfs: [], emailClientQuery: '', emailGroup: 'pendencia', emailPreview: null, emailResult: '', emailCustomSubject: '', emailCustomBody: '', emailCustomName: '', businessWhatsapp: null };
 const $ = (s, el) => (el || document).querySelector(s);
 const $$ = (s, el) => Array.from((el || document).querySelectorAll(s));
 const BRL = (n) => Number(n || 0).toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' });
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const onlyDigits = (s) => String(s || '').replace(/\D/g, '');
 function fmtCPF(v) { const d = onlyDigits(v); return d.length === 11 ? `${d.slice(0,3)}.${d.slice(3,6)}.${d.slice(6,9)}-${d.slice(9)}` : v; }
+// ------------------------------------------------ WhatsApp gratuito (wa.me)
+// Botões que abrem o WhatsApp com a mensagem pronta: o administrador
+// aperta enviar. Nada é enviado automaticamente e não há API paga.
+// Normaliza telefone brasileiro para o wa.me (só dígitos, DDI 55):
+// aceita "(81) 99220-7503", "81992207503" e "+55 81 99220-7503";
+// devolve '' se não for válido (DDD 11–99 + celular de 9 dígitos
+// começando com 9, ou fixo de 8). Mesma regra do servidor.
+function normalizeWhatsappPhone(raw) {
+  let d = onlyDigits(raw);
+  if (d.startsWith('00')) d = d.slice(2);
+  if (d.length === 10 || d.length === 11) d = '55' + d;
+  if (d.length !== 12 && d.length !== 13) return '';
+  if (!d.startsWith('55')) return '';
+  const ddd = Number(d.slice(2, 4));
+  if (ddd < 11 || ddd > 99) return '';
+  const sub = d.slice(4);
+  if (/^(\d)\1+$/.test(sub)) return '';
+  if (sub.length === 9 && sub[0] !== '9') return '';
+  if (sub.length === 8 && !/^[2-9]/.test(sub)) return '';
+  return d;
+}
+function whatsappLink(phone, text) {
+  const n = normalizeWhatsappPhone(phone);
+  return n ? `https://wa.me/${n}?text=${encodeURIComponent(text)}` : '';
+}
+const firstNameOf = (name) => String(name || '').trim().split(/\s+/)[0] || '';
+const fmtDateBR = (iso) => iso ? String(iso).slice(0, 10).split('-').reverse().join('/') : '';
+const siteLink = () => location.origin + '/';
+// Mensagens prontas por contexto. Curtas, educadas, com o nome do
+// cliente e o link do site; nunca prometem aprovação ("sob análise
+// de crédito") e nunca mostram juros/taxa. Valor só aparece em
+// parcela de empréstimo já liberado (vencendo hoje ou vencida).
+// ctx: { name, pending, awaiting, contractPending,
+//        dueToday: {amount, dueDate}, overdue: {amount, dueDate, count},
+//        settled }
+function whatsappOptionsFor(ctx) {
+  const c = ctx || {};
+  const nome = firstNameOf(c.name);
+  const ola = nome ? `Olá, ${nome}!` : 'Olá!';
+  const site = siteLink();
+  const out = [];
+  if (c.overdue) out.push({ key: 'vencida', label: 'Parcela vencida (cobrança amigável)', text: `${ola} Aqui é do Agora Empréstimos. Sua parcela de ${BRL(c.overdue.amount)} venceu em ${fmtDateBR(c.overdue.dueDate)} e ainda está em aberto${c.overdue.count > 1 ? ` (são ${c.overdue.count} parcelas vencidas)` : ''}. Consegue regularizar hoje? Você pode pagar por Pix ou boleto em Minhas parcelas: ${site} Se já pagou, desconsidere esta mensagem.` });
+  if (c.dueToday) out.push({ key: 'vence-hoje', label: 'Parcela vence hoje', text: `${ola} Aqui é do Agora Empréstimos. Sua parcela de ${BRL(c.dueToday.amount)} vence hoje (${fmtDateBR(c.dueToday.dueDate)}). Você pode pagar por Pix ou boleto em Minhas parcelas: ${site} Se já pagou, desconsidere esta mensagem.` });
+  if (c.contractPending) out.push({ key: 'contrato', label: 'Contrato aguardando assinatura', text: `${ola} Aqui é do Agora Empréstimos. Falta só você assinar o contrato do seu empréstimo para concluirmos. O link de assinatura foi enviado para o seu e-mail; se não encontrar, entre no site: ${site}` });
+  if (c.awaiting) out.push({ key: 'aguardando-aceite', label: 'Proposta aguardando confirmação', text: `${ola} Aqui é do Agora Empréstimos. Sua proposta está pronta e aguardando a sua confirmação. Entre no site para ver o valor liberado e aceitar ou recusar: ${site}` });
+  if (c.pending) out.push({ key: 'em-analise', label: 'Pedido recebido, em análise', text: `${ola} Aqui é do Agora Empréstimos. Recebemos o seu pedido e ele está em análise de crédito. Assim que houver resposta, avisamos por aqui. Você também pode acompanhar no site: ${site}` });
+  if (c.settled) out.push({ key: 'quitado', label: 'Empréstimo quitado (agradecimento)', text: `${ola} Aqui é do Agora Empréstimos. Seu empréstimo foi quitado — obrigado pela confiança! Quando precisar de novo, faça um novo pedido no site (de R$ 10 a R$ 500, sob análise de crédito): ${site}` });
+  out.push({ key: 'geral', label: 'Mensagem geral', text: `${ola} Aqui é do Agora Empréstimos. Como posso ajudar? ${site}` });
+  return out;
+}
+// Contexto de parcelas a partir do detalhe do empréstimo
+// (installmentsDetail do servidor): primeira vencida e a de hoje.
+function installmentWhatsappCtx(detail) {
+  const list = detail || [];
+  const overdueList = list.filter((x) => x.status === 'overdue');
+  const firstOverdue = overdueList[0] || null;
+  const dueToday = list.find((x) => x.dueDate === localTodayISO() && x.remaining > 0.005) || null;
+  return {
+    overdue: firstOverdue ? { amount: firstOverdue.remaining, dueDate: firstOverdue.dueDate, count: overdueList.length } : null,
+    dueToday: dueToday ? { amount: dueToday.remaining, dueDate: dueToday.dueDate } : null,
+  };
+}
+// Botão de WhatsApp do administrador: sem telefone válido fica
+// desativado com aviso; com uma mensagem vira link direto; com
+// várias, um menu simples para escolher a mensagem.
+function whatsappButtonHTML(phone, ctx) {
+  const n = normalizeWhatsappPhone(phone);
+  if (!n) return '<button class="btn whatsapp sm" type="button" disabled title="Cliente sem telefone válido no cadastro">💬 WhatsApp (sem telefone válido)</button>';
+  const options = whatsappOptionsFor(ctx);
+  if (options.length === 1) {
+    return `<a class="btn whatsapp sm" href="${esc(whatsappLink(n, options[0].text))}" target="_blank" rel="noopener">💬 WhatsApp</a>`;
+  }
+  return `<details class="wa-menu"><summary class="btn whatsapp sm">💬 WhatsApp ▾</summary><div class="wa-options">${options.map((o) => `<a href="${esc(whatsappLink(n, o.text))}" target="_blank" rel="noopener">${esc(o.label)}</a>`).join('')}</div></details>`;
+}
 // Validação dos dígitos do CPF no navegador (mesma regra do servidor:
 // dígitos verificadores). Só confirma formato e dígitos — não consulta
 // nenhuma base externa.
@@ -537,8 +623,31 @@ async function bindPushCard() {
 
 <script>
 // -------------------------------------------------------------- render raiz
+// Botão flutuante "Falar no WhatsApp" do cliente: só aparece se o
+// administrador configurou o WhatsApp do negócio em Minha conta, e
+// nunca no painel do administrador. Sem configuração, não aparece.
+function updateWhatsappFloat() {
+  let el = document.getElementById('wa-float');
+  const cfg = state.businessWhatsapp;
+  const show = !!(cfg && cfg.configured && cfg.link) && state.role !== 'admin';
+  if (!show) { if (el) el.remove(); return; }
+  if (!el) {
+    el = document.createElement('a');
+    el.id = 'wa-float';
+    el.className = 'wa-float';
+    el.target = '_blank';
+    el.rel = 'noopener';
+    el.textContent = '💬 Falar no WhatsApp';
+    document.body.appendChild(el);
+  }
+  el.href = cfg.link;
+}
 async function boot() {
   registerServiceWorker();
+  try {
+    const pc = await api('/api/public-config');
+    state.businessWhatsapp = pc.whatsapp || null;
+  } catch { state.businessWhatsapp = null; }
   try {
     const s = await api('/api/auth-status');
     state.hasAdmin = s.hasAdmin;
@@ -555,6 +664,7 @@ async function boot() {
   render();
 }
 function render() {
+  updateWhatsappFloat();
   $('#topbar').style.display = state.role ? 'flex' : 'none';
   $('#whoami').textContent = state.role ? `${state.name} · ${state.role === 'admin' ? 'Administrador' : 'Cliente'}` : '';
   const app = $('#app');
@@ -2227,6 +2337,7 @@ async function renderAdminPedidos(body) {
         ${a.status === 'approved' && a.loan_id && a.transfer && a.transfer.status !== 'done' && !(a.transfer.provider === 'asaas' && ['PENDING','PROCESSING'].includes(String(a.transfer.providerStatus || '').toUpperCase())) ? `<button class="btn sm" data-retry-transfer="${a.loan_id}">Tentar enviar novamente</button>` : ''}
         ${a.status === 'approved' ? `<span class="small">${a.approvalEmailSentAt ? 'E-mail de aprovação já enviado.' : 'E-mail de aprovação ainda não enviado.'}</span>` : ''}
         <button class="btn ghost sm" data-app-ficha="${esc(a.cpf)}">👥 Ficha do cliente</button>
+        ${whatsappButtonHTML(a.phone, { name: a.full_name, pending: a.status === 'pending', awaiting: a.status === 'awaiting_acceptance' })}
         <button class="btn ghost sm" data-app-chat="1">💬 Atendimento</button>
         <button class="btn danger sm" data-delete-app="${a.id}" data-delete-app-name="${esc(a.full_name)}">Excluir pedido</button>
       </div>
@@ -2290,6 +2401,7 @@ async function openApplicationDetail(id) {
   ${a.status === 'rejected' && a.acceptance_choice !== 'declined' && (a.rejectionReason || a.rejection_reason) ? `<p><strong>Motivo da recusa:</strong> ${esc(a.rejectionReason || a.rejection_reason)}</p>` : ''}
   <h3>🧭 Linha do tempo</h3>
   ${applicationTimelineHTML(a, tlContract, tlLoan)}
+  <div class="row" style="margin:10px 0">${whatsappButtonHTML(a.phone, { name: a.full_name, pending: a.status === 'pending', awaiting: a.status === 'awaiting_acceptance', contractPending: !!(tlContract && tlContract.status === 'pending'), settled: !!(tlLoan && tlLoan.status === 'paid'), ...(tlLoan ? installmentWhatsappCtx(tlLoan.installmentsDetail) : {}) })}<span class="small">Abre o seu WhatsApp com a mensagem pronta — você confere e aperta enviar.</span></div>
   ${stepsNav}
   ${pending ? `<div class="row" style="margin:10px 0;justify-content:space-between">
     <span class="small">Não vai aprovar? Você pode recusar em qualquer etapa da análise — o motivo é pedido na tela seguinte.</span>
@@ -2495,6 +2607,7 @@ async function renderAdminLoans(body) {
       </div>
       <p class="small">Pago ${BRL(l.paid)} · restante ${BRL(l.remaining)} · total ${BRL(l.total_to_pay)}</p>
       <div class="row"><button class="btn sm" data-loan="${l.id}">Detalhes e pagamentos</button>
+        ${whatsappButtonHTML(l.clientPhone, { name: l.client_name, settled: l.status === 'paid', ...installmentWhatsappCtx(l.installmentsDetail) })}
         ${l.status === 'active' ? `<button class="btn ghost sm" data-cancel-loan="${l.id}">Cancelar empréstimo</button>` : ''}
         <button class="btn danger sm" data-delete-loan="${l.id}">Excluir empréstimo</button></div>
     </div>`).join('')}
@@ -2540,6 +2653,7 @@ async function openLoanDetail(id) {
   openModal(`
   <h2>Empréstimo #${l.id} — ${esc(l.client_name)}</h2>
   <p>${BRL(l.amount)} em ${l.installments}x de ${BRL(l.installment_amount)} · total ${BRL(l.total_to_pay)} · pago ${BRL(l.paid)} · restante ${BRL(l.remaining)}</p>
+  <div class="row" style="margin:10px 0">${whatsappButtonHTML(l.clientPhone, { name: l.client_name, settled: l.status === 'paid', ...installmentWhatsappCtx(l.installmentsDetail) })}<span class="small">Abre o seu WhatsApp com a mensagem pronta — você confere e aperta enviar.</span></div>
   <h3>Parcelas</h3>
   <table><tr><th>#</th><th>Vencimento</th><th>Valor</th><th>Status</th><th>Ações</th></tr>
   ${l.installmentsDetail.map((x) => `<tr><td>${x.installment}</td><td>${x.dueDate.split('-').reverse().join('/')}</td><td>${BRL(x.amount)}</td><td>${x.status === 'paid' ? 'Paga' : x.status === 'refunded' ? 'Estornada' : x.status === 'overdue' ? 'Atrasada' : 'A vencer'}</td>
@@ -2916,6 +3030,7 @@ function clientsListHTML(clients) {
         <button class="btn sm" data-limit="${c.id}">Definir limite</button>
         <button class="btn ghost sm" data-notapp="${c.id}">Marcar não aprovado</button>` : '<span class="small">Ainda sem cadastro de cliente (só conta/pedido) — defina o limite pela ficha.</span>'}
         <button class="btn ghost sm" data-ficha="${esc(c.cpf)}">Ver ficha</button>
+        ${whatsappButtonHTML(c.phone, { name: c.name, pending: !!c.pendingApplication, awaiting: !!c.awaitingAcceptance, contractPending: !!(c.contract && c.contract.status === 'pending'), overdue: c.overdueDetail || null, dueToday: c.dueTodayDetail || null, settled: !!c.settledLoan })}
         ${c.contract ? `<button class="btn ghost sm" data-contract-view="${c.contract.loanId}">Ver contrato</button>` : ''}
         ${c.contract ? `<button class="btn ghost sm" data-contract-pdf="/api/admin/contract/${c.contract.loanId}/pdf">Baixar PDF</button>` : ''}
         ${c.contract && c.contract.status === 'pending' ? `<button class="btn ghost sm" data-contract-resend="${c.contract.loanId}">Reenviar e-mail do contrato</button>` : ''}
@@ -3049,6 +3164,7 @@ async function openCustomerOverview(cpf) {
   openModal(`
   <h2>${esc(p.name)}</h2>
   <p><span class="badge ${d.delinquent ? 'failed' : 'synced'}">${d.delinquent ? 'Inadimplente' : 'Adimplente'}</span> · CPF ${esc(fmtCPF(p.cpf))} · ${esc(p.email || '')} · ${esc(p.phone || '')}</p>
+  <div class="row" style="margin:10px 0">${whatsappButtonHTML(p.phone, { name: p.name, pending: (ov.applications || []).some((x) => x.status === 'pending'), awaiting: (ov.applications || []).some((x) => x.status === 'awaiting_acceptance'), contractPending: !!(ov.contract && ov.contract.status === 'pending'), settled: !(ov.loans || []).some((x) => x.status === 'active' && x.remaining > 0.005) && (ov.loans || []).some((x) => x.status === 'paid'), ...installmentWhatsappCtx(((ov.loans || []).find((x) => x.status === 'active' && x.remaining > 0.005) || {}).installmentsDetail) })}<span class="small">Abre o seu WhatsApp com a mensagem pronta — você confere e aperta enviar.</span></div>
   <div id="ov-msg"></div>
   <h3>Cadastro no Agora</h3>
   <p class="small">${esc(addr) || 'Endereço não informado.'}</p>
@@ -3510,6 +3626,8 @@ async function renderAdminAccount(body) {
   const emailSettings = await api('/api/admin/email-settings').catch(() => ({ settings: null }));
   const es = (emailSettings && emailSettings.settings) || {};
   const approvedPreview = await api('/api/admin/approved-email-notifications').then((r) => r.preview).catch(() => null);
+  const waSettings = await api('/api/admin/whatsapp-settings').then((r) => r.settings).catch(() => null);
+  const wa = waSettings || { configured: false, number: '', link: '' };
   body.innerHTML = `
   <div class="card"><h2>Minha conta (administrador)</h2><div id="msg2"></div>
     <form id="f-admin-acc">
@@ -3520,6 +3638,18 @@ async function renderAdminAccount(body) {
     </form>
   </div>
   ${pushCardHTML('admin')}
+  <div class="card"><h3>💬 WhatsApp do negócio (grátis)</h3>
+    <p class="small">Botões de WhatsApp sem custo: no painel, cada cliente/pedido/empréstimo tem um botão que abre o seu WhatsApp com a mensagem pronta (você confere e aperta enviar — nada sai sozinho). O número abaixo é o que o cliente chama pelo botão flutuante <strong>"Falar no WhatsApp"</strong> do site, com a mensagem "Olá! Vim pelo site do Agora Empréstimos e preciso de ajuda." Sem número salvo, esse botão não aparece para o cliente.</p>
+    <p class="small">Status: ${wa.configured ? `<span class="badge synced">Configurado</span> ${esc(wa.number)} · <a href="${esc(wa.link)}" target="_blank" rel="noopener">testar o link do cliente</a>` : '<span class="badge failed">Não configurado</span> o botão do cliente está escondido.'}</p>
+    <form id="f-whatsapp-settings">
+      <label>WhatsApp do negócio (com DDD)</label>
+      <input name="businessWhatsapp" placeholder="Ex.: (81) 99220-7503 — deixe vazio para remover o botão" value="${esc(wa.number || '')}">
+      <label>Sua senha de administrador (para salvar)</label>
+      <input name="adminPassword" type="password" required>
+      <div class="row" style="margin-top:14px"><button class="btn whatsapp" type="submit">Salvar WhatsApp do negócio</button></div>
+    </form>
+    <div id="whatsapp-settings-msg"></div>
+  </div>
   <div class="card"><h3>Notificações por e-mail</h3>
     <p class="small">Avisos automáticos por e-mail: você recebe aviso de novo pedido, pedido pelo chat, pedido de devolução e pagamento recebido; o cliente recebe por e-mail todas as etapas: confirmação do pedido, aprovação, contraproposta ou recusa/cancelamento, o contrato para assinatura digital, a confirmação da assinatura, cada pagamento confirmado e a quitação. O envio pode sair direto pela sua conta Yahoo (recomendado) ou pelo Brevo. Sem o provedor escolhido configurado, nenhum e-mail é enviado.</p>
     <p class="small">Status: ${es.configured ? `<span class="badge synced">Configurada</span> provedor ${esc(es.providerLabel || '')} · credencial ${esc(es.maskedKey || '')}` : '<span class="badge failed">Não configurada</span>'}</p>
@@ -3567,6 +3697,17 @@ async function renderAdminAccount(body) {
     <div id="approved-email-msg"></div>
   </div>`;
   bindPushCard();
+  const fWa = $('#f-whatsapp-settings');
+  if (fWa) fWa.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const fd = Object.fromEntries(new FormData(fWa));
+    try {
+      const r = await api('/api/admin/whatsapp-settings', { method: 'POST', body: JSON.stringify(fd) });
+      state.businessWhatsapp = r.settings;
+      showOk(r.settings && r.settings.configured ? 'WhatsApp do negócio salvo. O botão "Falar no WhatsApp" já aparece para o cliente.' : 'WhatsApp do negócio removido. O botão do cliente não aparece mais.');
+      renderAdminAccount(body);
+    } catch (err) { const m = $('#whatsapp-settings-msg'); if (m) m.innerHTML = `<div class="err">${esc(err.message)}</div>`; }
+  });
   $('#f-admin-acc').addEventListener('submit', async (e) => {
     e.preventDefault();
     const fd = Object.fromEntries(new FormData(e.target));

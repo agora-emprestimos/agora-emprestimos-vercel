@@ -393,7 +393,9 @@ function bindCpfFeedback(input, msgEl) {
   input.addEventListener('input', check);
   input.addEventListener('blur', check);
 }
-function installmentOf(amount, n) { return Math.round((amount / n + 0.07 * amount) * 100) / 100; }
+// Taxa de 9,40% do valor total em cada parcela (confirmada em 26/12/2026).
+const INTEREST_RATE = 0.094;
+function installmentOf(amount, n) { return Math.round((amount / n + INTEREST_RATE * amount) * 100) / 100; }
 // Parcelas de 1 a 30: cliente pede e administrador aprova nessa faixa.
 const APPROVAL_INSTALLMENTS = Array.from({ length: 30 }, (_, i) => i + 1);
 // Motivos pré-definidos da recusa de um pedido: o administrador escolhe
@@ -2154,7 +2156,7 @@ function renderAdminHoje(body) {
   </div>
   <div class="card info-card">
     <h3>Sobre o empréstimo</h3>
-    <p>Empréstimos de <strong>R$ 10 a R$ 500, sob análise de crédito</strong>. Parcelas diárias, juros de 7% sobre o valor total em cada parcela. Exemplo: R$ 100,00 em 5x = R$ 27,00 por parcela, total R$ 135,00.</p>
+    <p>Empréstimos de <strong>R$ 10 a R$ 500, sob análise de crédito</strong>. Parcelas diárias, juros de 9,40% sobre o valor total em cada parcela. Exemplo: R$ 100,00 em 5x = R$ 29,40 por parcela, total R$ 147,00.</p>
   </div>`;
   $$('[data-task-tab]', body).forEach((b) => b.onclick = () => goAdminTab(b.dataset.taskTab, b.dataset.taskApps));
   $$('[data-kpi-tab]', body).forEach((b) => b.onclick = () => goAdminTab(b.dataset.kpiTab, b.dataset.kpiApps));
@@ -2427,7 +2429,7 @@ async function openApplicationDetail(id) {
   ${pending ? `
   <section class="review-section" data-review-section="3">
     <h3>Etapa 3 de 4 — Decidir valor e parcelas</h3>
-    <p class="small">Você pode aprovar o valor pedido ou um valor diferente, de R$ 10,00 a R$ 500,00, e escolher as parcelas: de 1 a 30. As parcelas são recalculadas com a mesma regra de 7% sobre o valor total. Se o valor aprovado for diferente do pedido, vira contraproposta: o cliente é avisado (e-mail e notificação) e precisa aceitar no site — recusar cancela o pedido e nenhum valor é enviado.</p>
+    <p class="small">Você pode aprovar o valor pedido ou um valor diferente, de R$ 10,00 a R$ 500,00, e escolher as parcelas: de 1 a 30. As parcelas são recalculadas com a mesma regra de 9,40% sobre o valor total. Se o valor aprovado for diferente do pedido, vira contraproposta: o cliente é avisado (e-mail e notificação) e precisa aceitar no site — recusar cancela o pedido e nenhum valor é enviado.</p>
     <label>Valor aprovado (R$)</label>
     <input id="approved-amount" type="number" min="10" max="500" step="0.01" value="${a.amount}">
     <label>Quantidade de parcelas</label>
@@ -2628,7 +2630,7 @@ async function renderAdminLoans(body) {
     $('#loan-extra').innerHTML = `
     <form id="f-op-loan" class="card">
       <h3>Novo empréstimo do operador</h3>
-      <p class="small">Modelo do operador: diária + 7% por parcela.</p>
+      <p class="small">Modelo do operador: diária + 9,40% por parcela.</p>
       <label>Cliente</label><select name="clientId">${clients.clients.filter((c) => c.id).map((c) => `<option value="${c.id}">${esc(c.name)} — ${esc(fmtCPF(c.cpf))}</option>`).join('')}</select>
       <div class="grid2">
         <div><label>Valor da diária (R$)</label><input name="dailyAmount" type="number" step="0.01" required></div>

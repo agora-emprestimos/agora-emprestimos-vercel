@@ -858,6 +858,57 @@ function renderAuth(app) {
   };
 }
 
+// ------------------------------------------------- Pix Parcelado (cliente)
+// Decodificação local do código Pix copia-e-cola (BR Code/EMV + CRC16),
+// igual à validação do servidor, para mostrar recebedor e valor antes de
+// confirmar. O servidor valida tudo de novo ao pagar.
+function pixCrc16(str) {
+  let crc = 0xffff;
+  for (let i = 0; i < str.length; i++) {
+    crc ^= str.charCodeAt(i) << 8;
+    for (let j = 0; j < 8; j++) crc = (crc & 0x8000) ? ((crc << 1) ^ 0x1021) & 0xffff : (crc << 1) & 0xffff;
+  }
+  return crc.toString(16).toUpperCase().padStart(4, '0');
+}
+function parseEmvLocal(text) {
+  const fields = [];
+  let i = 0;
+  while (i + 4 <= text.length) {
+    const id = text.slice(i, i + 2);
+    const lenText = text.slice(i + 2, i + 4);
+    if (!/^\d{2}$/.test(id) || !/^\d{2}$/.test(lenText)) return null;
+    const len = Number(lenText);
+    if (i + 4 + len > text.length) return null;
+    fields.push({ id, value: text.slice(i + 4, i + 4 + len) });
+    i += 4 + len;
+  }
+  return i === text.length && fields.length ? fields : null;
+}
+function decodePixPayloadLocal(raw) {
+  const payload = String(raw || '').trim().replace(/[\r\n]+/g, ''); // espaços do nome do recebedor fazem parte do código
+  const fail = (error) => ({ ok: false, error });
+  if (!payload) return fail('Cole o código Pix copia-e-cola da compra.');
+  if (/[^\x20-\x7E]/.test(payload)) return fail('Código Pix com caracteres inválidos. Copie o código inteiro da compra.');
+  const fields = parseEmvLocal(payload);
+  if (!fields) return fail('Código Pix inválido. Confira se copiou o código inteiro.');
+  const byId = new Map(fields.map((f) => [f.id, f.value]));
+  if (byId.get('00') !== '01' || byId.get('53') !== '986' || byId.get('58') !== 'BR') return fail('Este código não é um Pix válido.');
+  const merchant = parseEmvLocal(byId.get('26') || '');
+  if (!merchant) return fail('Código Pix inválido (recebedor não identificado).');
+  const m = new Map(merchant.map((f) => [f.id, f.value]));
+  if (String(m.get('00') || '').toLowerCase() !== 'br.gov.bcb.pix') return fail('Este código não é um Pix válido.');
+  if (!m.get('01') && !m.get('25')) return fail('Código Pix sem chave nem cobrança.');
+  const amountText = byId.get('54');
+  const amount = amountText === undefined ? null : Number(amountText);
+  if (amountText !== undefined && (!Number.isFinite(amount) || amount <= 0)) return fail('Valor do código Pix inválido.');
+  const name = byId.get('59') || '';
+  const city = byId.get('60') || '';
+  if (!name || !city) return fail('Código Pix sem recebedor/cidade.');
+  if (byId.get('63') !== pixCrc16(payload.slice(0, -4))) return fail('Código Pix inválido (código de verificação não confere). Copie de novo, inteiro.');
+  return { ok: true, payload, receiverName: name, receiverCity: city, amount, description: m.get('02') || null };
+}
+const pixParceladoInstallment = (amount, n) => Math.round((amount / n + 0.094 * amount + Number.EPSILON) * 100) / 100;
+
 // -------------------------------------------------------------- cliente
 let myData = null;
 async function renderClient(app) {
@@ -865,7 +916,10 @@ async function renderClient(app) {
   try { myData = await api('/api/my-account'); } catch (e) { saveToken(''); state.role = ''; render(); return; }
   try { state.pendingAcceptance = (await api('/api/client/notifications')).notifications || []; } catch { state.pendingAcceptance = []; }
   const pendingCount = (state.pendingAcceptance || []).length;
-  const tabs = [['solicitar', 'Solicitar'], ['acompanhar', '💳 Minhas parcelas'], ['meus-dados', 'Meus dados'], ['atendimento', 'Atendimento ao cliente'], ['minha-conta', 'Minha conta']];
+  const tabs = [['solicitar', 'Solicitar'], ['acompanhar', '💳 Minhas parcelas'],
+    ...(myData.pixParcelado && myData.pixParcelado.enabled ? [['pix-parcelado', '💳 Pix Parcelado']] : []),
+    ['meus-dados', 'Meus dados'], ['atendimento', 'Atendimento ao cliente'], ['minha-conta', 'Minha conta']];
+  if (state.clientTab === 'pix-parcelado' && !(myData.pixParcelado && myData.pixParcelado.enabled)) state.clientTab = 'solicitar';
   app.innerHTML = `
   <div id="msg"></div>
   <h1>Olá, ${esc(myData.account.name)}</h1>
@@ -877,6 +931,7 @@ async function renderClient(app) {
   const body = $('#client-body');
   if (state.clientTab === 'solicitar') renderClientRequest(body);
   else if (state.clientTab === 'acompanhar') renderClientTrack(body);
+  else if (state.clientTab === 'pix-parcelado') renderClientPixParcelado(body);
   else if (state.clientTab === 'meus-dados') renderClientProfile(body);
   else if (state.clientTab === 'atendimento') renderClientSupport(body);
   else renderClientAccount(body);
@@ -1467,6 +1522,148 @@ function installmentsHeroHTML(loans) {
     </div>
     ${paymentPix.key ? `<p class="small" style="margin-top:14px">🔑 Chave de recebimento (${pixKeyTypeLabel(paymentPix.keyType)}): <strong style="overflow-wrap:anywhere">${esc(paymentPix.key)}</strong></p>` : ''}
   </section>`;
+}
+// Página do Pix Parcelado: limite disponível, colar/ler o QR Code da
+// compra, prévia das parcelas (aqui o cliente vê parcela e total, pois é
+// compra parcelada) e confirmação com a senha da conta.
+function renderClientPixParcelado(body) {
+  const pp = myData.pixParcelado || { enabled: false, limit: 0, used: 0, available: 0, history: [] };
+  const historyHTML = (pp.history || []).length ? `
+    <div class="card"><h2>Suas compras no Pix Parcelado</h2>
+    ${pp.history.map((h) => `<p class="small">${new Date(h.createdAt).toLocaleDateString('pt-BR')} · <strong>${esc(h.receiverName || 'Compra Pix')}</strong> · ${BRL(h.amount)} em ${h.installments}x de ${BRL(h.installmentAmount)} (total ${BRL(h.totalToPay)})${h.status === 'awaiting_approval' ? ' · <span class="badge pending">⏳ aguardando aprovação</span>' : ''}${h.status === 'pending_authorization' ? ' · <span class="badge pending">aguardando autorização</span>' : ''}${h.status === 'rejected' ? ` · <span class="badge rejected">não aprovado</span>${h.rejectionReason ? ' · motivo: ' + esc(h.rejectionReason) : ''}` : ''}${h.status === 'paid' ? ' · <span class="badge approved">✓ pago</span>' : ''}${h.status !== 'rejected' ? (h.principalOpen > 0.005 ? ` · limite em uso: ${BRL(h.principalOpen)}` : ' · limite liberado ✓') : ''}</p>`).join('')}
+    <p class="small">As parcelas ficam em Minhas parcelas, para pagar por Pix ou boleto. O limite volta conforme você paga.</p></div>` : '';
+  body.innerHTML = `
+  <div class="card">
+    <h2>💳 Pix Parcelado</h2>
+    <p class="small">Você tem limite pré-aprovado para pagar compras no Pix e parcelar aqui no Agora Empréstimos. Cole o código Pix copia-e-cola da loja (ou leia o QR Code com a câmera), confira o recebedor e o valor, escolha as parcelas e confirme com sua senha. Seu pedido passa por uma aprovação rápida da nossa equipe: aprovado, a loja recebe na hora e você paga as parcelas diárias por Pix ou boleto.</p>
+    <div class="installments-summary">
+      <div><span>Limite total</span><strong>${BRL(pp.limit)}</strong></div>
+      <div><span>Em uso</span><strong>${BRL(pp.used)}</strong></div>
+      <div><span>Disponível</span><strong>${BRL(pp.available)}</strong></div>
+    </div>
+    <div id="pp-msg" style="margin-top:12px"></div>
+    <label>Código Pix copia-e-cola da compra</label>
+    <textarea id="pp-payload" rows="4" placeholder="Cole aqui o código Pix da loja (começa com 000201...)" style="width:100%"></textarea>
+    <div class="row" style="margin:8px 0">
+      <button class="btn ghost sm" type="button" id="pp-camera">📷 Ler QR Code com a câmera</button>
+    </div>
+    <div id="pp-camera-box" class="hidden">
+      <video id="pp-video" playsinline muted style="width:100%;max-width:420px;border-radius:12px"></video>
+      <p class="small">Aponte a câmera para o QR Code Pix da loja.</p>
+      <button class="btn ghost sm" type="button" id="pp-camera-stop">Fechar câmera</button>
+    </div>
+    <div id="pp-preview"></div>
+  </div>
+  ${historyHTML}`;
+  const msg = $('#pp-msg', body);
+  const preview = $('#pp-preview', body);
+  const payloadInput = $('#pp-payload', body);
+  let decoded = null;
+  let cameraStream = null;
+  let cameraTimer = null;
+  const stopCamera = () => {
+    if (cameraTimer) clearInterval(cameraTimer);
+    cameraTimer = null;
+    if (cameraStream) cameraStream.getTracks().forEach((t) => t.stop());
+    cameraStream = null;
+    const box = $('#pp-camera-box', body);
+    if (box) box.classList.add('hidden');
+  };
+  const drawPreview = () => {
+    decoded = decodePixPayloadLocal(payloadInput.value);
+    if (!payloadInput.value.trim()) { preview.innerHTML = ''; return; }
+    if (!decoded.ok) {
+      preview.innerHTML = `<div class="err">${esc(decoded.error)}</div>`;
+      return;
+    }
+    const needsAmount = decoded.amount === null;
+    preview.innerHTML = `
+    <div class="card" style="border:2px solid var(--green)">
+      <h3>Confira a compra</h3>
+      <p>Recebedor: <strong>${esc(decoded.receiverName)}</strong> · ${esc(decoded.receiverCity)}</p>
+      ${decoded.description ? `<p class="small">Descrição: ${esc(decoded.description)}</p>` : ''}
+      ${needsAmount
+        ? `<label>Valor da compra (este QR Code não traz o valor)</label>
+           <input type="number" id="pp-amount" min="10" step="0.01" placeholder="Ex.: 50,00" style="width:200px">`
+        : `<p>Valor da compra: <strong>${BRL(decoded.amount)}</strong></p>`}
+      <label>Parcelas diárias</label>
+      <select id="pp-installments" style="width:220px">
+        ${Array.from({ length: 30 }, (_, i) => i + 1).map((n) => `<option value="${n}" ${n === 5 ? 'selected' : ''}>${n}x</option>`).join('')}
+      </select>
+      <p id="pp-sim" style="font-weight:700"></p>
+      <label>Sua senha (para confirmar)</label>
+      <input type="password" id="pp-password" autocomplete="current-password" style="width:240px">
+      <div class="row" style="margin-top:12px">
+        <button class="btn" type="button" id="pp-pay">Solicitar aprovação</button>
+      </div>
+      <p class="small">Ao confirmar, seu pedido fica aguardando aprovação e o valor fica reservado no seu limite. Aprovado, pagamos a loja pelo Pix, as parcelas ficam em Minhas parcelas e o contrato vai para o seu e-mail para assinatura digital. Se não for aprovado, o limite reservado volta.</p>
+    </div>`;
+    const sim = () => {
+      const amount = needsAmount ? Number(($('#pp-amount', body) || {}).value) : decoded.amount;
+      const n = Number($('#pp-installments', body).value);
+      const box = $('#pp-sim', body);
+      if (!amount || amount <= 0) { box.textContent = 'Informe o valor da compra para ver as parcelas.'; return; }
+      const inst = pixParceladoInstallment(amount, n);
+      box.textContent = `${n}x de ${BRL(inst)} · total ${BRL(Math.round(inst * n * 100) / 100)}${amount > pp.available ? ` · acima do seu limite disponível (${BRL(pp.available)})` : ''}`;
+    };
+    const amountInput = $('#pp-amount', body);
+    if (amountInput) amountInput.addEventListener('input', sim);
+    $('#pp-installments', body).addEventListener('change', sim);
+    sim();
+    $('#pp-pay', body).onclick = async (ev) => {
+      const btn = ev.currentTarget;
+      const amount = needsAmount ? Number(($('#pp-amount', body) || {}).value) : decoded.amount;
+      const password = $('#pp-password', body).value;
+      if (!amount || amount < 10) { msg.innerHTML = '<div class="err">Informe o valor da compra (a partir de R$ 10,00).</div>'; return; }
+      if (!password) { msg.innerHTML = '<div class="err">Informe sua senha para confirmar.</div>'; return; }
+      btn.disabled = true; btn.textContent = 'Enviando pedido…';
+      try {
+        const r = await api('/api/client/pix-parcelado/pay', {
+          method: 'POST',
+          body: JSON.stringify({ payload: decoded.payload, amount, installments: Number($('#pp-installments', body).value), password }),
+        });
+        showOk(r.message || 'Pedido enviado e aguardando aprovação!');
+        state.clientTab = 'pix-parcelado';
+        renderClient($('#app'));
+      } catch (err) {
+        msg.innerHTML = `<div class="err">${esc(err.message)}</div>`;
+        btn.disabled = false; btn.textContent = 'Solicitar aprovação';
+      }
+    };
+  };
+  payloadInput.addEventListener('input', drawPreview);
+  const camBtn = $('#pp-camera', body);
+  camBtn.onclick = async () => {
+    // Leitura de QR Code com APIs nativas do navegador (BarcodeDetector),
+    // sem biblioteca externa. Sem suporte, orienta colar o código.
+    if (!('BarcodeDetector' in window) || !navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      msg.innerHTML = '<div class="err">A leitura pela câmera não está disponível neste navegador. Copie o código Pix da loja e cole no campo acima.</div>';
+      return;
+    }
+    try {
+      const detector = new window.BarcodeDetector({ formats: ['qr_code'] });
+      cameraStream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment' } });
+      const video = $('#pp-video', body);
+      video.srcObject = cameraStream;
+      await video.play();
+      $('#pp-camera-box', body).classList.remove('hidden');
+      cameraTimer = setInterval(async () => {
+        try {
+          const codes = await detector.detect(video);
+          if (codes && codes.length && codes[0].rawValue) {
+            payloadInput.value = codes[0].rawValue;
+            stopCamera();
+            drawPreview();
+          }
+        } catch {}
+      }, 400);
+    } catch {
+      msg.innerHTML = '<div class="err">Não foi possível abrir a câmera. Copie o código Pix da loja e cole no campo acima.</div>';
+      stopCamera();
+    }
+  };
+  const stopBtn = $('#pp-camera-stop', body);
+  if (stopBtn) stopBtn.onclick = stopCamera;
 }
 function renderClientTrack(body) {
   const apps = myData.applications || [];
@@ -2122,6 +2319,7 @@ function renderAdminHoje(body) {
   if (live.unseenPending || s.unseenPending) tasks.push({ icon: '📥', cls: 'urgent', tab: 'pedidos', appsTab: 'pendentes', count: live.unseenPending || s.unseenPending, label: 'pedido(s) novo(s) esperando análise', sub: 'Toque para analisar agora' });
   else if (live.pending || s.pending) tasks.push({ icon: '📥', cls: '', tab: 'pedidos', appsTab: 'pendentes', count: live.pending || s.pending, label: 'pedido(s) aguardando análise', sub: 'Toque para analisar' });
   if (live.overdueInstallments) tasks.push({ icon: '⏰', cls: 'urgent', tab: 'emprestimos', count: live.overdueInstallments, label: `parcela(s) vencida(s) · ${BRL(overdue)}`, sub: 'Toque para cobrar / gerar Pix ou boleto' });
+  if (live.pixParceladoPending) tasks.push({ icon: '💳', cls: 'urgent', tab: 'pedidos', count: live.pixParceladoPending, label: 'Pix Parcelado aguardando aprovação', sub: 'Aprove para pagar a loja ou recuse com motivo' });
   if (live.pendingRefunds || s.pendingRefunds) tasks.push({ icon: '↩️', cls: 'urgent', tab: 'atendimento', count: live.pendingRefunds || s.pendingRefunds, label: 'pedido(s) de devolução aguardando', sub: 'Nada é estornado sem a sua aprovação' });
   if (live.failedTransfers) tasks.push({ icon: '🏦', cls: 'urgent', tab: 'asaas', count: live.failedTransfers, label: 'envio(s) Pix que falharam', sub: 'Confira o motivo e tente enviar novamente' });
   if (dueToday > 0) tasks.push({ icon: '📅', cls: '', tab: 'emprestimos', count: BRL(dueToday), label: 'a receber hoje', sub: 'Parcelas vencendo hoje' });
@@ -2249,9 +2447,55 @@ function transferStatusText(a) {
   return 'Envio Pix ainda não feito pelo Asaas — use “Tentar enviar novamente” ou faça a transferência por fora.';
 }
 
+// Fila de aprovação do Pix Parcelado na aba Pedidos: a cliente solicitou
+// dentro do limite (valor reservado); aprovar paga o QR Code pelo Asaas
+// e cria as parcelas, recusar exige motivo e libera a reserva.
+async function loadPixParceladoRequests(body) {
+  const box = $('#pp-requests', body);
+  if (!box) return;
+  let requests = [];
+  try { requests = (await api('/api/admin/pix-parcelado-requests')).requests || []; }
+  catch { box.innerHTML = ''; return; }
+  if (!document.body.contains(box)) return;
+  if (!requests.length) { box.innerHTML = ''; return; }
+  box.innerHTML = `<div class="card" style="border:2px solid var(--gold, #c9a227)">
+    <h2>💳 Pix Parcelado aguardando aprovação (${requests.length})</h2>
+    <p class="small">A cliente solicitou dentro do limite dela e o valor está reservado. <strong>Aprovar</strong> paga a loja na hora pelo Asaas e cria as parcelas. <strong>Recusar</strong> pede o motivo e devolve o limite reservado.</p>
+    ${requests.map((r) => `
+    <div class="card" style="margin:10px 0">
+      <p><strong>${esc(r.clientName)}</strong> · compra de <strong>${BRL(r.amount)}</strong> em <strong>${esc(r.receiverName || 'loja')}</strong>${r.receiverCity ? ' · ' + esc(r.receiverCity) : ''} · ${r.installments}x de ${BRL(r.installmentAmount)} (total ${BRL(r.totalToPay)}) · ${waitingTimeText(r.createdAt)}</p>
+      <p class="small">Limite Pix Parcelado: ${BRL(r.limit)} · disponível agora: ${BRL(r.available)}${r.errorMessage ? ' · última tentativa: ' + esc(r.errorMessage) : ''}${r.status === 'pending_authorization' ? ' · <span class="badge pending">aguardando autorização no Asaas</span>' : ''}</p>
+      ${r.status === 'awaiting_approval' ? `
+      <div class="row">
+        <button class="btn sm" data-pp-approve="${r.id}">✓ Aprovar e pagar a loja</button>
+        <input type="text" placeholder="Motivo da recusa (obrigatório para recusar)" id="pp-reason-${r.id}" style="flex:1;min-width:220px">
+        <button class="btn danger sm" data-pp-reject="${r.id}">Recusar</button>
+      </div>` : ''}
+    </div>`).join('')}
+  </div>`;
+  $$('[data-pp-approve]', box).forEach((b) => b.onclick = () => withBusy(b, async () => {
+    try {
+      const r = await api(`/api/admin/pix-parcelado/${b.dataset.ppApprove}/review`, { method: 'POST', body: JSON.stringify({ approve: true }) });
+      showOk(r.message || 'Pix Parcelado aprovado e pago.');
+      renderAdmin($('#app'));
+    } catch (err) { showErr(err.message); loadPixParceladoRequests(body); }
+  }));
+  $$('[data-pp-reject]', box).forEach((b) => b.onclick = () => withBusy(b, async () => {
+    const reason = ($('#pp-reason-' + b.dataset.ppReject, box) || {}).value || '';
+    if (!reason.trim()) { showErr('Informe o motivo da recusa para avisar a cliente.'); return; }
+    try {
+      await api(`/api/admin/pix-parcelado/${b.dataset.ppReject}/review`, { method: 'POST', body: JSON.stringify({ approve: false, rejectionReason: reason.trim() }) });
+      showOk('Pix Parcelado recusado e limite reservado liberado.');
+      renderAdmin($('#app'));
+    } catch (err) { showErr(err.message); }
+  }));
+}
+
+
 async function renderAdminPedidos(body) {
   if (!APPS_SUBTABS.some(([k]) => k === state.appsTab)) state.appsTab = 'pendentes';
   body.innerHTML = `
+  <div id="pp-requests"></div>
   <div class="card">
     <div class="row" style="justify-content:space-between">
       <h2>Pedidos <span class="badge live">Ao vivo</span></h2>
@@ -2266,6 +2510,7 @@ async function renderAdminPedidos(body) {
     <div id="apps-alerts"></div>
     <div id="apps-list"><p class="small">Carregando pedidos…</p></div>
   </div>`;
+  loadPixParceladoRequests(body);
   const draw = () => {
     const meta = state.appsMeta || {};
     // Contadores a partir da lista carregada (o polling de selos também
@@ -3026,7 +3271,7 @@ function clientsListHTML(clients) {
       ${c.awaitingAcceptance ? `<p class="small">Pedido #${c.awaitingAcceptance.id} aguardando o aceite do cliente${c.awaitingAcceptance.approvedAmount ? ' (aprovado ' + BRL(c.awaitingAcceptance.approvedAmount) + ' em ' + c.awaitingAcceptance.installments + 'x)' : ''}.</p>` : ''}
       ${c.activeLoan ? `<p class="small">Empréstimo #${c.activeLoan.id} de ${BRL(c.activeLoan.amount)}: ${c.activeLoan.paidInstallments} parcela(s) paga(s), ${c.activeLoan.remainingInstallments} restante(s)${c.activeLoan.overdueInstallments ? ', ' + c.activeLoan.overdueInstallments + ' vencida(s)' : ''} · ainda deve ${BRL(c.activeLoan.remaining)}.</p>` : ''}
       ${c.contract ? `<p class="small">Contrato do empréstimo #${c.contract.loanId}: ${c.contract.status === 'signed' ? 'assinado em ' + new Date(c.contract.signedAt).toLocaleString('pt-BR') + ' por ' + esc(c.contract.signedName || '') : 'aguardando assinatura do cliente'}.</p>` : ''}
-      <p class="small">Empréstimos ativos: ${c.activeLoans} · ainda deve: ${BRL(c.remaining)} · limite: ${c.limit_amount ? BRL(c.limit_amount) : 'não definido'}</p>
+      <p class="small">Empréstimos ativos: ${c.activeLoans} · ainda deve: ${BRL(c.remaining)} · limite: ${c.limit_amount ? BRL(c.limit_amount) : 'não definido'}${c.pixParcelado && c.pixParcelado.enabled ? ` · 💳 Pix Parcelado: limite ${BRL(c.pixParcelado.limit)} · em uso ${BRL(c.pixParcelado.used)} · disponível ${BRL(c.pixParcelado.available)}` : ''}</p>
       <div class="row">
         ${c.id ? `<input type="number" min="10" max="500" step="0.01" placeholder="Limite R$ 10–500" id="lim-${c.id}" value="${c.limit_amount || ''}" style="width:170px">
         <button class="btn sm" data-limit="${c.id}">Definir limite</button>
@@ -3220,6 +3465,17 @@ async function openCustomerOverview(cpf) {
     </select>
     <button class="btn sm" id="btn-ov-limit">Salvar limite</button>
   </div>
+  <h3>💳 Limite Pix Parcelado</h3>
+  ${(() => { const pp = ov.pixParcelado || { enabled: false, limit: 0, used: 0, available: 0, history: [] }; return `
+  <p class="small">${pp.enabled
+    ? `Limite total: <strong>${BRL(pp.limit)}</strong> · em uso/reservado: <strong>${BRL(pp.used)}</strong> · disponível: <strong>${BRL(pp.available)}</strong>. A cliente solicita a compra dentro do limite e você aprova ou recusa em Pedidos — o pagamento à loja só acontece na sua aprovação.`
+    : 'Sem limite Pix Parcelado: a página 💳 Pix Parcelado não aparece para esta cliente. Defina um limite para liberar.'}</p>
+  <div class="row">
+    <input type="number" min="0" max="500" step="0.01" placeholder="Limite R$ 10–500 (0 desativa)" id="ov-pp-limit" value="${pp.enabled ? pp.limit : ''}" style="width:220px">
+    <input type="password" placeholder="Sua senha de administrador" id="ov-pp-pass" autocomplete="current-password" style="width:220px">
+    <button class="btn sm" id="btn-ov-pp-limit">Salvar limite Pix Parcelado</button>
+  </div>
+  ${(pp.history || []).length ? `<p class="small" style="margin-top:8px"><strong>Usos do Pix Parcelado:</strong></p>${pp.history.map((h) => `<p class="small">${new Date(h.createdAt).toLocaleDateString('pt-BR')} · ${esc(h.receiverName || 'Compra Pix')} · ${BRL(h.amount)} em ${h.installments}x de ${BRL(h.installmentAmount)} (total ${BRL(h.totalToPay)}) · ${h.status === 'awaiting_approval' ? '⏳ aguardando sua aprovação' : h.status === 'pending_authorization' ? 'aguardando autorização no Asaas' : h.status === 'rejected' ? 'recusado' + (h.rejectionReason ? ' · motivo: ' + esc(h.rejectionReason) : '') : h.status === 'paid' ? '✓ pago' : esc(h.status)}${h.status !== 'rejected' ? ' · limite em uso: ' + BRL(h.principalOpen) : ''}</p>`).join('')}` : ''}`; })()}
   <div class="row" style="margin-top:12px"><button class="btn danger sm" id="btn-ov-del-client">Excluir cliente</button><button class="btn ghost" onclick="document.querySelector('#modal').classList.remove('open')">Fechar</button></div>
   `, true);
   // Documentos carregados com o token (viewDocument): window.open() com a
@@ -3249,6 +3505,18 @@ async function openCustomerOverview(cpf) {
     try {
       await api('/api/set-client-limit', { method: 'POST', body: JSON.stringify({ cpf: ov.cpf, limit: st === 'approved' ? v : null, approved: st === 'not_approved' ? false : undefined }) });
       showOk('Limite atualizado.');
+      openCustomerOverview(ov.cpf);
+    } catch (err) { if (m) m.innerHTML = `<div class="err">${esc(err.message)}</div>`; }
+  };
+  const bpp = $('#btn-ov-pp-limit');
+  if (bpp) bpp.onclick = async () => {
+    const m = $('#ov-msg');
+    const v = Number($('#ov-pp-limit').value || 0);
+    const pass = $('#ov-pp-pass').value;
+    if (!pass) { if (m) m.innerHTML = '<div class="err">Informe sua senha de administrador para salvar o limite Pix Parcelado.</div>'; return; }
+    try {
+      await api('/api/admin/pix-parcelado-limit', { method: 'POST', body: JSON.stringify({ cpf: ov.cpf, limit: v, adminPassword: pass }) });
+      showOk(v > 0 ? 'Limite Pix Parcelado salvo.' : 'Pix Parcelado desativado para esta cliente.');
       openCustomerOverview(ov.cpf);
     } catch (err) { if (m) m.innerHTML = `<div class="err">${esc(err.message)}</div>`; }
   };

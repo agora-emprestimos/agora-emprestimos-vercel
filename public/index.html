@@ -89,6 +89,8 @@ code.pix{background:#f1f5f2;border:1px solid var(--border);border-radius:8px;pad
 #splash .bar i{display:block;height:100%;width:40%;background:var(--gold);border-radius:99px;animation:load 1.2s infinite ease-in-out}
 @keyframes load{0%{margin-left:0}50%{margin-left:60%}100%{margin-left:0}}
 .proof-viewer{width:100%;border:1px solid var(--border);border-radius:8px;min-height:300px}
+.receipt-thumb{width:84px;height:84px;object-fit:cover;border:1px solid var(--border);border-radius:10px;background:#fff;cursor:pointer;flex:none}
+.receipt-thumb-empty{width:84px;height:84px;border:1px dashed var(--border);border-radius:10px;display:flex;align-items:center;justify-content:center;font-size:30px;flex:none;background:var(--card)}
 /* ---------- tela pública (login / cadastro / simulador) ---------- */
 .auth{margin:-16px -16px 0;padding:36px 16px 56px;background:linear-gradient(180deg,#dcefe2 0%,#eef6f0 34%,var(--bg) 68%);min-height:calc(100vh - 32px)}
 .auth-hero{max-width:980px;margin:0 auto 26px;text-align:center}
@@ -268,7 +270,7 @@ code.pix{background:#f1f5f2;border:1px solid var(--border);border-radius:8px;pad
 <script>
 'use strict';
 // ------------------------------------------------------------------ estado
-const state = { token: localStorage.getItem('ae_token') || '', role: '', name: '', hasAdmin: null, adminTab: 'hoje', clientTab: 'solicitar', cashPeriod: 'all', apps: [], lastAppsAt: null, seenAppIds: new Set(), summary: null, loans: [], clients: [], asaas: null, asaasCustomerCpf: '', chatMessages: [], supportTopics: [], flashMsg: '', appsQuery: '', appsTab: 'pendentes', appsCounts: null, clientsQuery: '', adminBadges: null, adminQuery: '', adminLiveAt: 0, adminLivePending: false, adminBadgesUpdatedAt: '', emailTemplateId: '', emailTargetType: 'client', emailClientCpf: '', emailClientCpfs: [], emailClientQuery: '', emailGroup: 'pendencia', emailPreview: null, emailResult: '', emailCustomSubject: '', emailCustomBody: '', emailCustomName: '', businessWhatsapp: null };
+const state = { token: localStorage.getItem('ae_token') || '', role: '', name: '', hasAdmin: null, adminTab: 'hoje', clientTab: 'solicitar', cashPeriod: 'all', apps: [], lastAppsAt: null, seenAppIds: new Set(), summary: null, loans: [], clients: [], asaas: null, asaasCustomerCpf: '', chatMessages: [], supportTopics: [], flashMsg: '', appsQuery: '', appsTab: 'pendentes', appsCounts: null, clientsQuery: '', adminBadges: null, adminQuery: '', adminLiveAt: 0, adminLivePending: false, adminBadgesUpdatedAt: '', emailTemplateId: '', emailTargetType: 'client', emailClientCpf: '', emailClientCpfs: [], emailClientQuery: '', emailGroup: 'pendencia', emailPreview: null, emailResult: '', emailCustomSubject: '', emailCustomBody: '', emailCustomName: '', businessWhatsapp: null, sentQuery: '', sentStatus: 'all' };
 const $ = (s, el) => (el || document).querySelector(s);
 const $$ = (s, el) => Array.from((el || document).querySelectorAll(s));
 const BRL = (n) => Number(n || 0).toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' });
@@ -2028,6 +2030,7 @@ const ADMIN_TABS = [
   ['hoje', '🏠', 'Visão geral', 'Comece por aqui: tarefas do dia, o que entra hoje e atrasos.'],
   ['pedidos', '📥', 'Pedidos', 'Analise cada pedido em etapas: conferir, consultar, decidir e confirmar.'],
   ['emprestimos', '💸', 'Empréstimos', 'Parcelas, pagamentos, Pix/boleto e cancelamentos.'],
+  ['enviados', '📤', 'Enviados', 'Pagamentos Pix enviados aos clientes, com o comprovante de cada envio.'],
   ['clientes', '👥', 'Clientes', 'Ficha completa, limite de cada cliente e cadastro manual.'],
   ['caixa', '💰', 'Caixa', 'Entradas, saídas e a chave Pix que recebe os pagamentos.'],
   ['asaas', '🏦', 'Asaas', 'Conexão, cobranças, envios e consulta Serasa.'],
@@ -2076,6 +2079,7 @@ async function renderAdmin(app) {
   if (state.adminTab === 'hoje') renderAdminHoje(body);
   else if (state.adminTab === 'pedidos') renderAdminPedidos(body);
   else if (state.adminTab === 'emprestimos') renderAdminLoans(body);
+  else if (state.adminTab === 'enviados') renderAdminSent(body);
   else if (state.adminTab === 'caixa') renderAdminCash(body);
   else if (state.adminTab === 'clientes') renderAdminClients(body);
   else if (state.adminTab === 'asaas') renderAdminAsaas(body);
@@ -2116,6 +2120,8 @@ function updateAdminBadges(b) {
       ? `${pendingApps} pedido(s) pendente(s), ${merged.unseenPending} novo(s) não visto(s)`
       : `${pendingApps} pedido(s) pendente(s) de análise`);
   set('emprestimos', merged.overdueInstallments || 0);
+  set('enviados', (merged.pendingTransfers || 0) + (merged.failedTransfers || 0), !!(merged.failedTransfers || 0),
+    `${merged.pendingTransfers || 0} envio(s) pendente(s), ${merged.failedTransfers || 0} que falharam`);
   set('clientes', merged.pendingContracts || 0, true);
   set('asaas', (merged.failedTransfers || 0) + (merged.overdueCharges || 0));
   set('atendimento', (merged.pendingRefunds || 0) + (merged.waitingChats || 0), !!(merged.pendingRefunds || merged.waitingChats));
@@ -2250,6 +2256,7 @@ function refreshAdminBody() {
     hoje: () => renderAdminHoje(body),
     pedidos: () => renderAdminPedidos(body),
     emprestimos: () => renderAdminLoans(body),
+    enviados: () => renderAdminSent(body),
     clientes: () => renderAdminClients(body),
     caixa: () => renderAdminCash(body),
     asaas: () => renderAdminAsaas(body),
@@ -2321,7 +2328,7 @@ function renderAdminHoje(body) {
   if (live.overdueInstallments) tasks.push({ icon: '⏰', cls: 'urgent', tab: 'emprestimos', count: live.overdueInstallments, label: `parcela(s) vencida(s) · ${BRL(overdue)}`, sub: 'Toque para cobrar / gerar Pix ou boleto' });
   if (live.pixParceladoPending) tasks.push({ icon: '💳', cls: 'urgent', tab: 'pedidos', count: live.pixParceladoPending, label: 'Pix Parcelado aguardando aprovação', sub: 'Aprove para pagar a loja ou recuse com motivo' });
   if (live.pendingRefunds || s.pendingRefunds) tasks.push({ icon: '↩️', cls: 'urgent', tab: 'atendimento', count: live.pendingRefunds || s.pendingRefunds, label: 'pedido(s) de devolução aguardando', sub: 'Nada é estornado sem a sua aprovação' });
-  if (live.failedTransfers) tasks.push({ icon: '🏦', cls: 'urgent', tab: 'asaas', count: live.failedTransfers, label: 'envio(s) Pix que falharam', sub: 'Confira o motivo e tente enviar novamente' });
+  if (live.failedTransfers) tasks.push({ icon: '📤', cls: 'urgent', tab: 'enviados', count: live.failedTransfers, label: 'envio(s) Pix que falharam', sub: 'Confira o motivo e tente enviar novamente' });
   if (dueToday > 0) tasks.push({ icon: '📅', cls: '', tab: 'emprestimos', count: BRL(dueToday), label: 'a receber hoje', sub: 'Parcelas vencendo hoje' });
   if (live.pendingContracts) tasks.push({ icon: '✍️', cls: 'info', tab: 'clientes', count: live.pendingContracts, label: 'contrato(s) aguardando assinatura', sub: 'Reenvie o e-mail do contrato se precisar' });
   if (live.waitingChats) tasks.push({ icon: '💬', cls: 'info', tab: 'atendimento', count: live.waitingChats, label: 'conversa(s) com mensagem do cliente', sub: 'Toque para ler o atendimento' });
@@ -2838,6 +2845,175 @@ function openRejectApplicationModal(a) {
   });
 }
 
+
+// ------------------------------------------------ pagamentos enviados
+// Aba "📤 Enviados": todos os pagamentos Pix enviados aos clientes
+// (empréstimo comum e Pix Parcelado), com comprovante automático do
+// Asaas ou foto anexada pelo administrador. Só o administrador vê.
+function sentStatusBadge(t) {
+  if (t.status === 'done') return '<span class="badge synced">✓ Concluído</span>';
+  if (t.status === 'failed') return '<span class="badge failed">Falhou</span>';
+  return `<span class="badge pending">${t.rawStatus === 'pending_authorization' ? '⏳ Aguardando autorização no Asaas' : '⏳ Pendente'}</span>`;
+}
+function receiptIsImage(url) {
+  return /\.(png|jpe?g|webp|gif|bmp)(\?|#|$)/i.test(String(url || ''));
+}
+function sentReceiptThumbHTML(t) {
+  if (t.hasReceiptPhoto) {
+    return `<img class="receipt-thumb" data-receipt-thumb="${t.id}" alt="Foto do comprovante Pix" title="Toque para ampliar o comprovante">`;
+  }
+  if (t.receiptUrl && receiptIsImage(t.receiptUrl)) {
+    return `<img class="receipt-thumb" src="${esc(t.receiptUrl)}" alt="Comprovante Pix do Asaas" title="Toque para ampliar o comprovante" data-receipt-view="${t.id}" loading="lazy">`;
+  }
+  return `<div class="receipt-thumb-empty" title="${t.receiptUrl ? 'Comprovante do Asaas disponível' : 'Sem comprovante ainda'}">🧾</div>`;
+}
+function sentPaymentCardHTML(t) {
+  const when = new Date(t.completedAt || t.createdAt).toLocaleString('pt-BR');
+  return `<div class="card">
+    <div class="row" style="align-items:flex-start;gap:12px;flex-wrap:nowrap">
+      ${sentReceiptThumbHTML(t)}
+      <div style="flex:1;min-width:0">
+        <div class="row" style="justify-content:space-between">
+          <strong>${esc(t.clientName || 'Cliente')} — ${BRL(t.amount)}</strong>
+          ${sentStatusBadge(t)}
+        </div>
+        <p class="small">${t.kind === 'pix_parcelado' ? '💳 Pix Parcelado (compra paga à loja)' : 'Empréstimo'} #${t.loanId}${t.applicationId ? ' · pedido #' + t.applicationId : ''} · ${when}</p>
+        <p class="small">Destino: ${esc(t.destinationMasked || t.destination || '')}${t.provider === 'asaas' ? ' · via Asaas' + (t.providerStatus ? ' (' + esc(t.providerStatus) + ')' : '') : ' · fora do Asaas'}${t.transferFee !== null && t.transferFee !== undefined ? ' · taxa ' + BRL(t.transferFee) : ''}</p>
+        ${t.errorMessage ? `<p class="small" style="color:#b00020">${esc(t.errorMessage)}</p>` : ''}
+        <p class="small">${t.hasReceiptPhoto
+          ? '📎 Foto do comprovante anexada' + (t.receiptPhotoAt ? ' em ' + new Date(t.receiptPhotoAt).toLocaleString('pt-BR') : '') + '.'
+          : t.receiptUrl ? '🧾 Comprovante automático do Asaas guardado.' : 'Sem comprovante ainda — busque no Asaas ou anexe a foto.'}</p>
+        <div class="row">
+          ${(t.hasReceiptPhoto || t.receiptUrl) ? `<button class="btn sm" data-receipt-view="${t.id}">Ver comprovante</button>` : ''}
+          ${t.provider === 'asaas' && t.providerTransferId && !t.receiptUrl ? `<button class="btn ghost sm" data-receipt-fetch="${t.id}">Buscar comprovante no Asaas</button>` : ''}
+          <label class="btn ghost sm" style="cursor:pointer">📎 ${t.hasReceiptPhoto ? 'Trocar foto do comprovante' : 'Anexar foto do comprovante'}<input type="file" accept="image/*,application/pdf" data-receipt-file="${t.id}" style="display:none"></label>
+          ${t.hasReceiptPhoto ? `<button class="btn danger sm" data-receipt-remove="${t.id}">Remover foto</button>` : ''}
+          <button class="btn ghost sm" data-sent-loan="${t.loanId}">Ver empréstimo #${t.loanId}</button>
+        </div>
+      </div>
+    </div>
+  </div>`;
+}
+async function openReceiptModal(t) {
+  if (t.hasReceiptPhoto) {
+    openModal('<h2>Comprovante Pix</h2><p class="small">Carregando a foto anexada…</p>', true);
+    try {
+      const f = await authFileURL('/api/admin/sent-payments/' + t.id + '/receipt-photo');
+      const isPdf = (f.type || '').includes('pdf') || (f.name || '').toLowerCase().endsWith('.pdf');
+      openModal(`<h2>Comprovante Pix — ${esc(t.clientName || '')} · ${BRL(t.amount)}</h2>
+        ${isPdf ? `<iframe class="proof-viewer" src="${f.url}"></iframe>` : `<img class="proof-viewer" src="${f.url}" alt="Foto do comprovante Pix">`}
+        <div class="row" style="margin-top:10px"><button class="btn ghost" onclick="window.open('${f.url}','_blank')">Abrir em tela cheia</button>
+        <button class="btn ghost" onclick="document.querySelector('#modal').classList.remove('open')">Fechar</button></div>`, true);
+    } catch (err) { showErr(err.message); }
+    return;
+  }
+  if (t.receiptUrl) {
+    openModal(`<h2>Comprovante Pix do Asaas — ${esc(t.clientName || '')} · ${BRL(t.amount)}</h2>
+      ${receiptIsImage(t.receiptUrl)
+        ? `<img class="proof-viewer" src="${esc(t.receiptUrl)}" alt="Comprovante Pix do Asaas">`
+        : `<iframe class="proof-viewer" src="${esc(t.receiptUrl)}"></iframe>`}
+      <div class="row" style="margin-top:10px"><a class="btn ghost" href="${esc(t.receiptUrl)}" target="_blank" rel="noopener" style="text-decoration:none">Abrir comprovante em nova aba</a>
+      <button class="btn ghost" onclick="document.querySelector('#modal').classList.remove('open')">Fechar</button></div>`, true);
+  }
+}
+// Liga os botões/miniaturas dos cartões de pagamento enviado dentro de um
+// contêiner. reload() redesenha a tela atual depois de anexar/remover/
+// buscar comprovante.
+function bindSentPaymentCards(container, transfers, reload) {
+  const byId = new Map((transfers || []).map((t) => [String(t.id), t]));
+  $$('[data-receipt-thumb]', container).forEach(async (img) => {
+    try {
+      const f = await authFileURL('/api/admin/sent-payments/' + img.dataset.receiptThumb + '/receipt-photo');
+      if ((f.type || '').startsWith('image/')) img.src = f.url;
+      else img.replaceWith(Object.assign(document.createElement('div'), { className: 'receipt-thumb-empty', textContent: '🧾' }));
+    } catch { /* miniatura é só prévia; o botão Ver comprovante continua */ }
+    img.onclick = () => { const t = byId.get(img.dataset.receiptThumb); if (t) openReceiptModal(t); };
+  });
+  $$('[data-receipt-view]', container).forEach((b) => b.onclick = () => {
+    const t = byId.get(b.dataset.receiptView); if (t) openReceiptModal(t);
+  });
+  $$('[data-receipt-fetch]', container).forEach((b) => b.onclick = (e) => withBusy(e.currentTarget, async () => {
+    try {
+      const r = await api('/api/admin/sent-payments/' + b.dataset.receiptFetch + '/fetch-receipt', { method: 'POST', body: '{}' });
+      showOk(r.message || 'Comprovante conferido no Asaas.');
+      if (reload) reload();
+    } catch (err) { showErr(err.message); }
+  }));
+  $$('[data-receipt-file]', container).forEach((input) => input.addEventListener('change', async () => {
+    const file = input.files && input.files[0];
+    if (!file) return;
+    if (file.size > 3 * 1024 * 1024) { showErr('Foto do comprovante muito grande (máx. 3 MB). Escolha uma foto menor.'); input.value = ''; return; }
+    try {
+      const photo = await readProofFile(input);
+      await api('/api/admin/sent-payments/' + input.dataset.receiptFile + '/receipt-photo', { method: 'POST', body: JSON.stringify({ photo }) });
+      showOk('Foto do comprovante Pix anexada.');
+      if (reload) reload();
+    } catch (err) { showErr(err.message); }
+  }));
+  $$('[data-receipt-remove]', container).forEach((b) => b.onclick = async () => {
+    if (!confirm('Remover a foto do comprovante deste pagamento?')) return;
+    try {
+      await api('/api/admin/sent-payments/' + b.dataset.receiptRemove + '/receipt-photo', { method: 'DELETE' });
+      showOk('Foto do comprovante removida.');
+      if (reload) reload();
+    } catch (err) { showErr(err.message); }
+  });
+  $$('[data-sent-loan]', container).forEach((b) => b.onclick = () => openLoanDetail(Number(b.dataset.sentLoan)));
+}
+async function renderAdminSent(body) {
+  const params = new URLSearchParams();
+  if (state.sentQuery) params.set('q', state.sentQuery);
+  if (state.sentStatus && state.sentStatus !== 'all') params.set('status', state.sentStatus);
+  const r = await api('/api/admin/sent-payments' + (params.toString() ? '?' + params.toString() : ''));
+  const sum = r.summary || {};
+  body.innerHTML = `
+  <div class="card"><h2>📤 Pagamentos enviados ao cliente</h2>
+    <p class="small">Todo Pix enviado (empréstimo aprovado e compra do Pix Parcelado) fica aqui com o comprovante: o automático do Asaas quando existe, ou a foto que você anexar. Só você, administrador, vê esta área.</p>
+    <div class="kpi" style="margin:10px 0">
+      <div class="card"><div class="small">Enviado no mês (concluído)</div><div class="v">${BRL(sum.monthTotal || 0)}</div><div class="small">${sum.monthCount || 0} pagamento(s)</div></div>
+      <div class="card"><div class="small">⏳ Pendentes</div><div class="v">${sum.pendingCount || 0}</div><div class="small">${BRL(sum.pendingTotal || 0)} aguardando</div></div>
+      <div class="card"><div class="small">Falharam</div><div class="v">${sum.failedCount || 0}</div><div class="small">confira o motivo no cartão</div></div>
+      <div class="card"><div class="small">Concluídos sem comprovante</div><div class="v">${sum.withoutReceipt || 0}</div><div class="small">busque no Asaas ou anexe a foto</div></div>
+    </div>
+    <div class="row" style="flex-wrap:wrap;gap:8px">
+      <input id="sent-search" type="search" placeholder="Buscar por cliente, CPF ou nº do empréstimo…" value="${esc(state.sentQuery)}" style="flex:1;min-width:220px">
+      <select id="sent-status" style="width:190px">
+        <option value="all" ${state.sentStatus === 'all' ? 'selected' : ''}>Todos os status</option>
+        <option value="done" ${state.sentStatus === 'done' ? 'selected' : ''}>✓ Concluídos</option>
+        <option value="pending" ${state.sentStatus === 'pending' ? 'selected' : ''}>⏳ Pendentes</option>
+        <option value="failed" ${state.sentStatus === 'failed' ? 'selected' : ''}>Falharam</option>
+      </select>
+      <button class="btn sm" id="btn-sent-sync">Sincronizar envios e comprovantes</button>
+    </div>
+    <div id="sent-msg"></div>
+  </div>
+  <div id="sent-list">
+  ${(r.transfers || []).length === 0
+    ? '<div class="card"><div class="empty-state">Nenhum pagamento enviado encontrado com essa busca/filtro. Quando aprovar um pedido, o envio Pix aparece aqui com o comprovante. 📤</div></div>'
+    : r.transfers.map(sentPaymentCardHTML).join('')}
+  </div>`;
+  bindSentPaymentCards(body, r.transfers, () => renderAdminSent(body));
+  let sentTimer = null;
+  $('#sent-search').addEventListener('input', (e) => {
+    state.sentQuery = e.target.value;
+    clearTimeout(sentTimer);
+    sentTimer = setTimeout(async () => {
+      const pos = e.target.selectionStart;
+      await renderAdminSent(body);
+      const inp = $('#sent-search');
+      if (inp) { inp.focus(); try { inp.setSelectionRange(pos, pos); } catch {} }
+    }, 350);
+  });
+  $('#sent-status').addEventListener('change', (e) => { state.sentStatus = e.target.value; renderAdminSent(body); });
+  $('#btn-sent-sync').onclick = (e) => withBusy(e.currentTarget, async () => {
+    try {
+      const s2 = await api('/api/sync-asaas-transfers', { method: 'POST', body: '{}' });
+      showOk(`Envios conferidos: ${s2.checked}, concluídos agora: ${s2.done}, comprovantes guardados: ${s2.receipts || 0}.`);
+      renderAdminSent(body);
+    } catch (err) { showErr(err.message); }
+  });
+}
+
 async function renderAdminLoans(body) {
   const r = await api('/api/loans');
   state.loans = r.loans;
@@ -2908,8 +3084,8 @@ async function openLoanDetail(id) {
   </table>
   <h3>Pagamentos</h3>
   ${(r.payments || []).length === 0 ? '<p class="small">Nenhum pagamento registrado.</p>' : r.payments.map((p) => `<p class="small">Parcela ${p.installment} — ${BRL(p.amount)} · ${esc(p.method)} · ${new Date(p.paid_at).toLocaleString('pt-BR')} · <button class="btn ghost sm" data-receipt="${p.id}">Recibo</button></p>`).join('')}
-  ${(r.transfers || []).length ? `<h3>Envios</h3>${r.transfers.map((t) => `<p class="small">${BRL(t.amount)} · ${esc(t.destination)} · ${t.status === 'done' ? 'concluído' : t.status === 'failed' ? 'falhou' : 'pendente'}${t.provider_status ? ' · Asaas ' + esc(t.provider_status) : ''}${t.error_message ? ' · ' + esc(t.error_message) : ''}</p>`).join('')}
-  ${(() => { const last = (r.transfers || [])[0]; const done = (r.transfers || []).some((t) => t.status === 'done'); const processing = (r.transfers || []).some((t) => t.provider === 'asaas' && t.provider_transfer_id && ['PENDING','PROCESSING'].includes(String(t.provider_status || '').toUpperCase())); return last && !done && !processing && l.status !== 'cancelled' ? `<div class="row"><button class="btn sm" id="btn-retry-transfer">Tentar enviar novamente</button></div>` : ''; })()}` : ''}
+  ${(r.transfers || []).length ? `<h3>📤 Pagamento enviado ao cliente (com comprovante)</h3><div id="loan-sent">${r.transfers.map(sentPaymentCardHTML).join('')}</div>` : ''}
+  ${(() => { const last = (r.transfers || [])[0]; const done = (r.transfers || []).some((t) => t.status === 'done'); const processing = (r.transfers || []).some((t) => t.provider === 'asaas' && t.providerTransferId && ['PENDING','PROCESSING'].includes(String(t.providerStatus || '').toUpperCase())); return last && !done && !processing && l.status !== 'cancelled' ? `<div class="row"><button class="btn sm" id="btn-retry-transfer">Tentar enviar novamente</button></div>` : ''; })()}
   <div id="loan-msg"></div>
   <div class="row" style="margin-top:10px">
     ${l.status === 'active' ? '<button class="btn ghost" id="btn-cancel-loan">Cancelar empréstimo</button>' : ''}
@@ -2917,6 +3093,8 @@ async function openLoanDetail(id) {
     <button class="btn ghost" onclick="document.querySelector('#modal').classList.remove('open')">Fechar</button>
   </div>
   `, true);
+  const loanSent = $('#loan-sent');
+  if (loanSent) bindSentPaymentCards(loanSent, r.transfers, () => openLoanDetail(id));
   const btnCancelLoan = $('#btn-cancel-loan');
   if (btnCancelLoan) btnCancelLoan.onclick = async () => {
     if (!confirm('Cancelar este empréstimo? As cobranças futuras param, mas o registro fica no histórico.')) return;
@@ -3454,6 +3632,8 @@ async function openCustomerOverview(cpf) {
       ${ov.contract.status === 'pending' ? `<button class="btn ghost sm" data-contract-resend="${ov.contract.loanId}">Reenviar e-mail do contrato</button>` : ''}
     </div>`
     : '<p class="small">Nenhum contrato gerado ainda (o contrato é criado automaticamente quando um empréstimo é aprovado).</p>'}
+  <h3>📤 Pagamentos enviados a esta cliente</h3>
+  ${(ov.sentPayments || []).length === 0 ? '<p class="small">Nenhum pagamento Pix enviado ainda. Quando um empréstimo for aprovado, o envio e o comprovante aparecem aqui e na aba Enviados.</p>' : `<div id="ov-sent">${ov.sentPayments.map(sentPaymentCardHTML).join('')}</div>`}
   <h3>Limite de crédito</h3>
   <p class="small">Limite atual: ${lim && lim.amount ? BRL(lim.amount) : 'não definido'} · análise: ${lim ? (lim.approvedStatus === 'approved' ? 'Aprovado' : lim.approvedStatus === 'not_approved' ? 'Não aprovado' : 'Em análise') : 'Em análise'}</p>
   <div class="row">
@@ -3491,6 +3671,8 @@ async function openCustomerOverview(cpf) {
     try { await api('/api/sync-asaas-customer', { method: 'POST', body: JSON.stringify({ cpf: ov.cpf }) }); showOk('Cliente sincronizado.'); openCustomerOverview(ov.cpf); }
     catch (err) { const m = $('#ov-msg'); if (m) m.innerHTML = `<div class="err">${esc(err.message)}</div>`; }
   };
+  const ovSent = $('#ov-sent');
+  if (ovSent) bindSentPaymentCards(ovSent, ov.sentPayments, () => openCustomerOverview(ov.cpf));
   const oc = $('#ov-credit');
   if (oc) bindCreditCheck(oc, ov.cpf, () => openCustomerOverview(ov.cpf));
   bindContractButtons($('#modal-box'), () => openCustomerOverview(ov.cpf));
@@ -3575,9 +3757,10 @@ async function renderAdminAsaas(body) {
     </form>
     <div id="msg-serasa-direct"></div>
   </div>
-  <div class="card"><h3>Envios aos clientes (após aprovação)</h3>
-    <div class="row" style="margin-bottom:8px"><button class="btn sm" id="btn-sync-tr">Sincronizar envios</button></div>
-    ${transfers.transfers.length === 0 ? '<p class="small">Nenhum envio ainda.</p>' : transfers.transfers.slice(0, 20).map((t) => `<p class="small">${esc(t.clientName)} — ${BRL(t.amount)} · ${esc(t.destination)} · ${esc(t.status)}${t.provider_transfer_id ? ' · Asaas ' + esc(t.provider_transfer_id) : ''}${t.error_message ? ' · ' + esc(t.error_message) : ''} ${t.status !== 'done' && !(t.provider === 'asaas' && t.provider_transfer_id && ['PENDING','PROCESSING'].includes(String(t.provider_status || '').toUpperCase())) ? `<button class="btn ghost sm" data-retry-tr="${t.loan_id}">Tentar enviar novamente</button>` : ''}</p>`).join('')}
+  <div class="card"><h3>📤 Envios aos clientes (após aprovação)</h3>
+    <p class="small">Lista completa com comprovante Pix (automático do Asaas ou foto anexada) na aba <strong>Enviados</strong>.</p>
+    <div class="row" style="margin-bottom:8px"><button class="btn sm" id="btn-sync-tr">Sincronizar envios e comprovantes</button><button class="btn ghost sm" id="btn-go-sent">Abrir aba Enviados</button></div>
+    ${transfers.transfers.length === 0 ? '<p class="small">Nenhum envio ainda.</p>' : transfers.transfers.slice(0, 20).map((t) => `<p class="small">${esc(t.clientName)} — ${BRL(t.amount)} · ${esc(t.destinationMasked || t.destination)} · ${t.status === 'done' ? '✓ concluído' : t.status === 'failed' ? 'falhou' : '⏳ pendente'}${t.receiptUrl || t.hasReceiptPhoto ? ' · 🧾 comprovante guardado' : ''}${t.errorMessage ? ' · ' + esc(t.errorMessage) : ''} ${t.status !== 'done' && !(t.provider === 'asaas' && t.providerTransferId && ['PENDING','PROCESSING'].includes(String(t.providerStatus || '').toUpperCase())) ? `<button class="btn ghost sm" data-retry-tr="${t.loanId}">Tentar enviar novamente</button>` : ''}</p>`).join('')}
   </div>
   <div class="card"><h3>Cobranças Pix e boleto (parcelas)</h3>
     <div class="row" style="margin-bottom:8px"><button class="btn sm" id="btn-sync-pay">Sincronizar recebimentos</button></div>
@@ -3640,7 +3823,9 @@ async function renderAdminAsaas(body) {
     try { await api('/api/admin/serasa-direct-settings/test', { method: 'POST', body: '{}' }); if (m) m.innerHTML = '<p class="small">Login na Serasa funcionou — as credenciais estão válidas. Se o endpoint de consulta ainda não estiver configurado, peça a URL ao consultor da Serasa.</p>'; }
     catch (err) { if (m) m.innerHTML = `<div class="err">${esc(err.message)}</div>`; }
   };
-  $('#btn-sync-tr').onclick = async () => { const r = await api('/api/sync-asaas-transfers', { method: 'POST', body: '{}' }); showOk(`Envios conferidos: ${r.checked}, concluídos: ${r.done}.`); };
+  $('#btn-sync-tr').onclick = async () => { const r = await api('/api/sync-asaas-transfers', { method: 'POST', body: '{}' }); showOk(`Envios conferidos: ${r.checked}, concluídos: ${r.done}, comprovantes guardados: ${r.receipts || 0}.`); };
+  const bgs = $('#btn-go-sent');
+  if (bgs) bgs.onclick = () => goAdminTab('enviados');
   $('#btn-sync-pay').onclick = async () => { const r = await api('/api/sync-asaas-payments', { method: 'POST', body: '{}' }); showOk(`Cobranças conferidas, baixas feitas: ${r.done}.`); };
   $('#btn-sync-all').onclick = async () => { const r = await api('/api/sync-all-asaas-customers', { method: 'POST', body: '{}' }); showOk(`Clientes sincronizados: ${r.done}, falhas: ${r.failed}.`); renderAdmin($('#app')); };
   $$('[data-retry-tr]').forEach((b) => b.onclick = async () => {

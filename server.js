@@ -257,6 +257,7 @@ async function initDb() {
     email_admin TEXT,
     email_provider TEXT,
     yahoo_app_password TEXT,
+    business_whatsapp TEXT,
     updated_at TEXT NOT NULL
   );
   CREATE TABLE IF NOT EXISTS asaas_customer_syncs (
@@ -292,6 +293,9 @@ async function initDb() {
   // 'brevo') e senha de aplicativo do Yahoo (nunca exibida de volta).
   try { await db.exec('ALTER TABLE app_settings ADD COLUMN email_provider TEXT'); } catch {}
   try { await db.exec('ALTER TABLE app_settings ADD COLUMN yahoo_app_password TEXT'); } catch {}
+  // WhatsApp do negócio (botões wa.me gratuitos): número público que o
+  // cliente chama pelo site. Sem número salvo, o botão não aparece.
+  try { await db.exec('ALTER TABLE app_settings ADD COLUMN business_whatsapp TEXT'); } catch {}
   // Notificações diretas no navegador/aplicativo (Web Push): o par de
   // chaves VAPID do site é gerado na primeira utilização e guardado aqui
   // (a privada nunca sai do servidor). As assinaturas de cada aparelho
@@ -1768,7 +1772,14 @@ async function loanSummary(loan) {
     .reduce((s, x) => s + x.remaining, 0);
   const overdue = inst.filter((x) => x.status === 'overdue')
     .reduce((s, x) => s + x.remaining, 0);
-  return { ...loan, paid: round2(paid), remaining, dueToday: round2(dueToday), overdue: round2(overdue), installmentsDetail: inst };
+  // Telefone do cliente para os botões de WhatsApp do administrador
+  // (conta do site primeiro; cadastro do operador como reserva).
+  const acc = loan.client_cpf
+    ? await db.prepare('SELECT phone FROM client_accounts WHERE cpf = ?').get(loan.client_cpf) : null;
+  const cli = !acc && loan.client_cpf
+    ? await db.prepare('SELECT phone FROM clients WHERE cpf = ?').get(loan.client_cpf) : null;
+  const clientPhone = (acc && acc.phone) || (cli && cli.phone) || '';
+  return { ...loan, paid: round2(paid), remaining, dueToday: round2(dueToday), overdue: round2(overdue), installmentsDetail: inst, clientPhone };
 }
 async function getClientLimit(cpf) {
   const row = await db.prepare('SELECT limit_amount, approved_status FROM clients WHERE cpf = ?').get(digits(cpf));
@@ -4293,6 +4304,14 @@ async function clientSignals(cpf) {
   const first = openLoans[0] || null;
   const overdueInstallments = openLoans.reduce((s, l) => s + l.installmentsDetail.filter((x) => x.status === 'overdue').length, 0);
   const contract = await latestContractForCpf(cpf);
+  // Detalhes para os botões de WhatsApp da aba Clientes: primeira
+  // parcela vencida, parcela que vence hoje e empréstimo quitado
+  // (quando não há empréstimo aberto) montam a mensagem pronta.
+  const firstDetail = first ? first.installmentsDetail : [];
+  const firstOverdue = firstDetail.find((x) => x.status === 'overdue') || null;
+  const dueTodayInst = firstDetail.find((x) => x.dueDate === todayStr() && x.remaining > 0.005) || null;
+  const settledRow = first ? null
+    : await db.prepare("SELECT id FROM loans WHERE client_cpf = ? AND status = 'paid' ORDER BY id DESC LIMIT 1").get(cpf);
   return {
     pendingApplication: pending ? { id: pending.id, amount: pending.amount, installments: pending.installments, createdAt: pending.created_at } : null,
     awaitingAcceptance: awaiting ? {
@@ -4310,6 +4329,9 @@ async function clientSignals(cpf) {
     } : null,
     delinquent: overdueInstallments > 0,
     overdueInstallments,
+    overdueDetail: firstOverdue ? { installment: firstOverdue.installment, amount: firstOverdue.remaining, dueDate: firstOverdue.dueDate, count: firstDetail.filter((x) => x.status === 'overdue').length } : null,
+    dueTodayDetail: dueTodayInst ? { installment: dueTodayInst.installment, amount: dueTodayInst.remaining, dueDate: dueTodayInst.dueDate } : null,
+    settledLoan: settledRow ? { id: settledRow.id } : null,
     contract: contractPublic(contract),
     _activeSummaries: activeSummaries,
   };
@@ -4353,6 +4375,9 @@ route('GET', '/api/clients', async (req, res) => {
       awaitingAcceptance: signals.awaitingAcceptance,
       activeLoan: signals.activeLoan,
       delinquent: signals.delinquent,
+      overdueDetail: signals.overdueDetail,
+      dueTodayDetail: signals.dueTodayDetail,
+      settledLoan: signals.settledLoan,
       contract: signals.contract,
     };
   }));
@@ -4886,6 +4911,71 @@ route('POST', '/api/app-settings', async (req, res) => {
     updated_at = excluded.updated_at`)
     .run(key, name, city, nowISO());
   sendJSON(res, 200, { ok: true, settings: { configured: true, receivePixKey: key, receivePixName: name, receivePixCity: city } });
+});
+
+// ---- WhatsApp gratuito (links wa.me, sem API paga)
+// Os botões do painel abrem o WhatsApp do administrador com a mensagem
+// pronta (ele aperta enviar) e o botão do cliente abre conversa com o
+// número do negócio configurado aqui. Nada é enviado automaticamente.
+// O número do negócio é público por natureza: vai no link wa.me que o
+// cliente vê. Salvar exige a senha do administrador, como as demais
+// configurações; deixar o campo vazio remove o botão do site.
+// Normaliza um telefone brasileiro para o formato do wa.me (só
+// dígitos, com DDI 55): aceita "(81) 99220-7503", "81992207503" e
+// "+55 81 99220-7503". Devolve null se não for um número válido
+// (DDD 11–99 + celular de 9 dígitos começando com 9, ou fixo de 8).
+function normalizeWhatsappPhone(raw) {
+  let d = digits(raw);
+  if (d.startsWith('00')) d = d.slice(2);
+  if (d.length === 10 || d.length === 11) d = '55' + d;
+  if (d.length !== 12 && d.length !== 13) return null;
+  if (!d.startsWith('55')) return null;
+  const ddd = Number(d.slice(2, 4));
+  if (ddd < 11 || ddd > 99) return null;
+  const sub = d.slice(4);
+  if (/^(\d)\1+$/.test(sub)) return null;
+  if (sub.length === 9 && sub[0] !== '9') return null;
+  if (sub.length === 8 && !/^[2-9]/.test(sub)) return null;
+  return d;
+}
+const WHATSAPP_CLIENT_MESSAGE = 'Olá! Vim pelo site do Agora Empréstimos e preciso de ajuda.';
+function whatsappPublicConfig(s) {
+  const number = s && s.business_whatsapp ? normalizeWhatsappPhone(s.business_whatsapp) : null;
+  return {
+    configured: !!number,
+    number: number || '',
+    link: number ? `https://wa.me/${number}?text=${encodeURIComponent(WHATSAPP_CLIENT_MESSAGE)}` : '',
+  };
+}
+// Configuração pública do site (sem login): hoje só o WhatsApp do
+// negócio, para o botão "Falar no WhatsApp" do cliente. Sem número
+// configurado, configured=false e o botão não aparece.
+route('GET', '/api/public-config', async (req, res) => {
+  const s = await getAppSettings().catch(() => null);
+  sendJSON(res, 200, { ok: true, whatsapp: whatsappPublicConfig(s) });
+});
+route('GET', '/api/admin/whatsapp-settings', async (req, res) => {
+  const a = await adminFromSession(req, res); if (!a) return;
+  const s = await getAppSettings();
+  sendJSON(res, 200, { ok: true, settings: whatsappPublicConfig(s) });
+});
+route('POST', '/api/admin/whatsapp-settings', async (req, res) => {
+  const a = await adminFromSession(req, res); if (!a) return;
+  const b = await readBody(req);
+  if (hashPassword(b.adminPassword || '', a.admin.salt) !== a.admin.password_hash) {
+    return sendError(res, 401, 'Senha do administrador não confere.');
+  }
+  const raw = String(b.businessWhatsapp || '').trim();
+  const number = raw ? normalizeWhatsappPhone(raw) : null;
+  if (raw && !number) {
+    return sendError(res, 400, 'Informe um WhatsApp válido com DDD (ex.: (81) 99220-7503) ou deixe o campo vazio para remover o botão do site.');
+  }
+  await db.prepare(`INSERT INTO app_settings (id, business_whatsapp, updated_at)
+    VALUES (1, ?, ?)
+    ON CONFLICT(id) DO UPDATE SET business_whatsapp = excluded.business_whatsapp,
+    updated_at = excluded.updated_at`)
+    .run(number, nowISO());
+  sendJSON(res, 200, { ok: true, settings: whatsappPublicConfig({ business_whatsapp: number }) });
 });
 
 // ---- Notificações por e-mail (Yahoo SMTP direto ou Brevo)

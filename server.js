@@ -537,6 +537,10 @@ function ensureInit() {
 // aprova/contrapropõe também de 1 a 30 (pedido do Diego em 25/12/2026).
 // Pedidos antigos fora da faixa continuam exibindo normalmente; na
 // aprovação, a quantidade padrão é a pedida, limitada à faixa 1–30.
+// Taxa confirmada por Diego em 26/12/2026: 9,40% do valor total
+// somados em cada parcela (antes era 7%). Vale para cálculos novos;
+// empréstimos já liberados guardam parcela/total próprios e não mudam.
+const INTEREST_RATE = 0.094;
 const MIN_INSTALLMENTS = 1;
 const MAX_INSTALLMENTS = 30;
 const APPROVAL_INSTALLMENTS = Array.from({ length: MAX_INSTALLMENTS }, (_, i) => i + 1);
@@ -726,7 +730,7 @@ function fmtBRL(n) {
 // de R$ 5,40 foi recusado). Parcela abaixo do mínimo do
 // método escolhido é agrupada com as parcelas seguintes ainda não
 // pagas até o total atingir o mínimo (escolha do Diego em 25/12/2026,
-// depois de a parcela de R$ 2,70 não gerar boleto nem cobrança Pix).
+// depois de a parcela pequena de então não gerar boleto nem Pix).
 const ASAAS_MIN_BOLETO = 10;
 const ASAAS_MIN_PIX = 10;
 function asaasMinForMethod(method) {
@@ -1230,8 +1234,9 @@ function qrSvgDataUrl(text) {
 }
 
 function clientInstallment(amount, installments) {
-  // Regra confirmada: parcela = (total / nº parcelas) + 7% do valor total
-  return round2(amount / installments + 0.07 * amount);
+  // Regra confirmada: parcela = (total / nº parcelas) + 9,40% do valor total.
+  // Ex.: R$ 100,00 em 5x = R$ 29,40/parcela (total R$ 147,00).
+  return round2(amount / installments + INTEREST_RATE * amount);
 }
 function sendJSON(res, status, obj) {
   const body = JSON.stringify(obj);
@@ -4260,7 +4265,7 @@ route('GET', '/api/loan/:id', async (req, res, params) => {
 route('POST', '/api/create-loan', async (req, res) => {
   const a = await adminFromSession(req, res); if (!a) return;
   const b = await readBody(req);
-  // Modelo do operador: diária + 7% por parcela.
+  // Modelo do operador: diária + 9,40% por parcela.
   const daily = Number(b.dailyAmount);
   const count = parseInt(b.installments, 10);
   if (!b.clientId && !b.clientCpf) return sendError(res, 400, 'Escolha um cliente.');
@@ -4269,7 +4274,7 @@ route('POST', '/api/create-loan', async (req, res) => {
     ? await db.prepare('SELECT * FROM clients WHERE id = ?').get(b.clientId)
     : await db.prepare('SELECT * FROM clients WHERE cpf = ?').get(digits(b.clientCpf));
   if (!client) return sendError(res, 404, 'Cliente não encontrado.');
-  const installment = round2(daily * 1.07);
+  const installment = round2(daily * (1 + INTEREST_RATE));
   const total = round2(installment * count);
   const info = await db.prepare(`INSERT INTO loans
     (client_id, client_account_id, client_name, client_cpf, amount, installments, installment_amount,

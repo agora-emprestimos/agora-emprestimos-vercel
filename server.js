@@ -515,6 +515,46 @@ async function initDb() {
     updated_at TEXT NOT NULL
   );
   `);
+  // Limite de Crédito Pix Parcelado: limite pré-aprovado próprio (separado
+  // do limite de empréstimo em clients.limit_amount). O cliente cola/lê um
+  // QR Code Pix de compra e, dentro do limite, o site paga o QR pelo Asaas
+  // e parcela para o cliente. Cada uso fica em pix_parcelado_uses; o
+  // empréstimo/parcelas são um loan com model 'pix_parcelado'. O índice
+  // parcial único no hash do payload impede pagar o mesmo código duas
+  // vezes (uso recusado pelo administrador fica 'rejected' e libera o código;
+  // novo, pois o QR continua sem pagamento).
+  try { await db.exec('ALTER TABLE clients ADD COLUMN pix_parcelado_limit REAL'); } catch {}
+  await db.exec(`
+  CREATE TABLE IF NOT EXISTS pix_parcelado_uses (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    client_account_id INTEGER NOT NULL,
+    client_cpf TEXT NOT NULL,
+    loan_id INTEGER,
+    payload_hash TEXT NOT NULL,
+    payload TEXT NOT NULL,
+    txid TEXT,
+    receiver_name TEXT,
+    receiver_city TEXT,
+    pix_key TEXT,
+    pix_url TEXT,
+    amount REAL NOT NULL,
+    installments INTEGER NOT NULL,
+    status TEXT NOT NULL DEFAULT 'processing',
+    asaas_payment_id TEXT,
+    provider_status TEXT,
+    error_message TEXT,
+    rejection_reason TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  );
+  `);
+  try { await db.exec('ALTER TABLE pix_parcelado_uses ADD COLUMN rejection_reason TEXT'); } catch {}
+  // Recria o índice a cada início para incluir status novos em bancos
+  // antigos: aguardando aprovação também reserva o código (não duplica).
+  await db.exec('DROP INDEX IF EXISTS pix_parcelado_payload_once');
+  await db.exec(`CREATE UNIQUE INDEX pix_parcelado_payload_once
+    ON pix_parcelado_uses (payload_hash)
+    WHERE status IN ('awaiting_approval', 'processing', 'paid', 'pending_authorization')`);
   await seedSupportAnswers();
   await migrateSupportAnswers();
 }
@@ -843,7 +883,7 @@ function parsePixExpirationMs(value) {
 // Confere o BR Code inteiro antes de mostrar ao cliente: estrutura EMV,
 // GUI do Pix, chave (estático) ou URL (dinâmico do Asaas), moeda, valor,
 // recebedor/cidade, txid e CRC16. Payload fora do padrão não é exibido.
-function validatePixPayload(payload, expected = {}) {
+function validatePixPayload(payload, expected = {}, opts = {}) {
   const text = String(payload || '').trim();
   const fail = (error) => ({ ok: false, error });
   if (!text || /[^\x20-\x7E]/.test(text)) return fail('código Pix vazio ou com caracteres inválidos');
@@ -872,7 +912,9 @@ function validatePixPayload(payload, expected = {}) {
   // vier, confere). Estático local: valor obrigatório e conferido.
   const amountText = byId.get('54');
   const amount = amountText === undefined ? null : Number(amountText);
-  if (!url || amountText !== undefined) {
+  // No Pix Parcelado o cliente pode colar um QR sem valor (estático de
+  // loja): opts.allowMissingAmount aceita e o valor é informado na tela.
+  if (amountText !== undefined || (!url && !opts.allowMissingAmount)) {
     if (!Number.isFinite(amount) || amount <= 0 || !/^\d+\.\d{2}$/.test(amountText || '')) return fail('valor Pix inválido');
     if (expected.amount !== undefined && Math.abs(amount - Number(expected.amount)) > 0.005) return fail('valor do Pix diferente da cobrança');
   }
@@ -889,7 +931,7 @@ function validatePixPayload(payload, expected = {}) {
   if (!crc || fields[fields.length - 1].id !== '63' || crc !== crc16ccitt(text.slice(0, -4))) {
     return fail('CRC16 do Pix inválido');
   }
-  return { ok: true, fields, key, url, txid, amount, name, city };
+  return { ok: true, fields, key, url, txid, amount, name, city, description: merchantById.get('02') || null };
 }
 function buildPixPayload({ key, name, city, amount, description, txid }) {
   const normalizedKey = normalizePixKey(key);
@@ -1815,7 +1857,9 @@ async function requestBlockForCpf(cpfRaw) {
         : 'Você já tem um pedido em análise. Aguarde a resposta para pedir outro.',
     };
   }
-  const loans = await db.prepare("SELECT * FROM loans WHERE client_cpf = ? AND status = 'active' ORDER BY id DESC").all(cpf);
+  // Pix Parcelado é crédito pré-aprovado à parte: não bloqueia pedido de
+  // empréstimo nem é bloqueado por ele (só consome o limite próprio).
+  const loans = await db.prepare("SELECT * FROM loans WHERE client_cpf = ? AND status = 'active' AND model != 'pix_parcelado' ORDER BY id DESC").all(cpf);
   for (const loan of loans) {
     const paid = (await db.prepare('SELECT COALESCE(SUM(amount), 0) AS t FROM payments WHERE loan_id = ?').get(loan.id)).t;
     const remaining = round2(loan.total_to_pay - paid);
@@ -1839,6 +1883,84 @@ function requestStatePublic(block) {
     canRequestLoan: !block.blocked,
     requestBlockReason: block.blocked ? block.reason : null,
     requestBlock: block.blocked ? block : null,
+  };
+}
+
+// ------------------------------------------ Limite de Crédito Pix Parcelado
+// Crédito pré-aprovado: o administrador define o limite do cliente e ele
+// paga compras colando/lendo um QR Code Pix na área do cliente. Dentro do
+// limite (e sem parcela vencida), o site paga o QR pelo Asaas
+// (POST /v3/pix/qrCodes/pay) e parcela para o cliente com a mesma taxa
+// dos empréstimos (9,40% do valor em cada parcela). A regra "um
+// empréstimo por vez" não se aplica aqui; o uso consome limite.
+// Limite disponível = limite definido − principal em aberto dos usos.
+// O principal volta proporcionalmente: cada parcela paga devolve
+// (valor da compra ÷ total a pagar) × valor pago de principal.
+// Ex.: compra de R$ 50 em 5x de R$ 14,70 — pagar 1 parcela devolve
+// R$ 10,00 de limite.
+async function pixParceladoState(cpfRaw) {
+  const cpf = digits(cpfRaw);
+  const clientRow = await db.prepare('SELECT * FROM clients WHERE cpf = ?').get(cpf);
+  const limit = clientRow && clientRow.pix_parcelado_limit ? round2(clientRow.pix_parcelado_limit) : 0;
+  const uses = await db.prepare(
+    "SELECT * FROM pix_parcelado_uses WHERE client_cpf = ? AND status IN ('awaiting_approval', 'processing', 'paid', 'pending_authorization', 'rejected') ORDER BY id DESC"
+  ).all(cpf);
+  let used = 0;
+  const history = [];
+  for (const use of uses) {
+    // Recusado pelo administrador não consome limite (reserva liberada).
+    let principalOpen = use.status === 'rejected' ? 0 : use.amount;
+    let loan = null;
+    if (use.loan_id) {
+      loan = await db.prepare('SELECT * FROM loans WHERE id = ?').get(use.loan_id);
+      if (loan && loan.status === 'cancelled') principalOpen = 0;
+      else if (loan) {
+        const paid = (await db.prepare('SELECT COALESCE(SUM(amount), 0) AS t FROM payments WHERE loan_id = ?').get(loan.id)).t;
+        const principalReturned = loan.total_to_pay > 0
+          ? Math.min(loan.amount, round2(paid * loan.amount / loan.total_to_pay)) : 0;
+        principalOpen = Math.max(0, round2(loan.amount - principalReturned));
+      }
+    }
+    used = round2(used + principalOpen);
+    history.push({
+      id: use.id, loanId: use.loan_id, amount: use.amount, installments: use.installments,
+      installmentAmount: clientInstallment(use.amount, use.installments),
+      totalToPay: round2(clientInstallment(use.amount, use.installments) * use.installments),
+      receiverName: use.receiver_name, receiverCity: use.receiver_city,
+      status: use.status, providerStatus: use.provider_status,
+      rejectionReason: use.rejection_reason || null, errorMessage: use.error_message || null,
+      principalOpen, createdAt: use.created_at,
+    });
+  }
+  return {
+    enabled: limit > 0,
+    limit,
+    used,
+    available: Math.max(0, round2(limit - used)),
+    history,
+  };
+}
+async function clientHasOverdueInstallment(cpfRaw) {
+  const loans = await db.prepare("SELECT * FROM loans WHERE client_cpf = ? AND status = 'active'").all(digits(cpfRaw));
+  for (const loan of loans) {
+    const inst = await loanInstallments(loan);
+    if (inst.some((x) => x.status === 'overdue' && x.remaining > 0.005)) return true;
+  }
+  return false;
+}
+function decodePixParceladoPayload(payloadRaw) {
+  // Só apara as pontas e quebras de linha da colagem: o nome do
+  // recebedor pode ter espaços e removê-los quebraria os comprimentos EMV.
+  const payload = String(payloadRaw || '').trim().replace(/[\r\n]+/g, '');
+  if (!payload) return { ok: false, error: 'Cole o código Pix copia-e-cola da compra.' };
+  const v = validatePixPayload(payload, {}, { allowMissingAmount: true });
+  if (!v.ok) return { ok: false, error: `Código Pix inválido (${v.error}). Confira se copiou o código inteiro da compra.` };
+  return {
+    ok: true, payload,
+    receiverName: v.name, receiverCity: v.city,
+    amount: v.amount, txid: v.txid, key: v.key, url: v.url,
+    description: v.description || null,
+    payloadHash: crypto.createHash('sha256').update(payload, 'utf8').digest('hex'),
   };
 }
 
@@ -2149,7 +2271,7 @@ function contractPdfAttachment(contract, filename) {
 }
 // Texto completo do contrato (documento formal: mostra parcela e total).
 // Só usa os dados do pedido/empréstimo e "Agora Empréstimos, Surubim/PE".
-async function buildContractText(app, loan) {
+async function buildContractText(app, loan, pixUse) {
   const settings = await getAppSettings().catch(() => null);
   const receivePixKey = settings && settings.receive_pix_key ? settings.receive_pix_key : null;
   const address = [
@@ -2163,17 +2285,20 @@ async function buildContractText(app, loan) {
   for (let i = 1; i <= loan.installments; i++) {
     dueLines.push(`  Parcela ${i} de ${loan.installments} — vencimento em ${fmtDateBR(addDays(loan.start_date, i - 1))} — ${fmtBRL(loan.installment_amount)}`);
   }
+  const isPixParcelado = loan.model === 'pix_parcelado' || !!pixUse;
   const lines = [
-    'CONTRATO DE EMPRÉSTIMO — AGORA EMPRÉSTIMOS',
+    isPixParcelado ? 'CONTRATO DE CRÉDITO — PIX PARCELADO — AGORA EMPRÉSTIMOS' : 'CONTRATO DE EMPRÉSTIMO — AGORA EMPRÉSTIMOS',
     '',
-    `Contrato nº ${loan.id} (empréstimo nº ${loan.id}${app.id ? `, pedido nº ${app.id}` : ''})`,
+    `Contrato nº ${loan.id} (${isPixParcelado ? 'Pix Parcelado' : 'empréstimo'} nº ${loan.id}${app.id ? `, pedido nº ${app.id}` : ''})`,
     '',
     'CREDOR: Agora Empréstimos, Surubim/PE.',
     '',
     `DEVEDOR: ${app.full_name}, CPF ${fmtCPF(app.cpf)}, e-mail ${app.email}, telefone ${app.phone}${address ? `, endereço: ${address}` : ''}.`,
     '',
     '1. OBJETO E VALORES',
-    `1.1. O CREDOR concede ao DEVEDOR um empréstimo no valor liberado de ${fmtBRL(loan.amount)}, enviado para a chave Pix informada pelo DEVEDOR no pedido${app.pix_key ? ` (${app.pix_key})` : ''}.`,
+    ...(isPixParcelado
+      ? [`1.1. Dentro do limite de crédito pré-aprovado do DEVEDOR, o CREDOR pagou, via Pix (QR Code), a compra indicada pelo DEVEDOR no valor de ${fmtBRL(loan.amount)}${pixUse && pixUse.receiver_name ? `, ao recebedor ${pixUse.receiver_name}${pixUse.receiver_city ? ` (${pixUse.receiver_city})` : ''}` : ''}. O DEVEDOR reconhece a dívida e pagará ao CREDOR nas parcelas abaixo.`]
+      : [`1.1. O CREDOR concede ao DEVEDOR um empréstimo no valor liberado de ${fmtBRL(loan.amount)}, enviado para a chave Pix informada pelo DEVEDOR no pedido${app.pix_key ? ` (${app.pix_key})` : ''}.`]),
     `1.2. O DEVEDOR pagará o total de ${fmtBRL(loan.total_to_pay)}, em ${loan.installments} parcela(s) diária(s) de ${fmtBRL(loan.installment_amount)} cada.`,
     `1.3. Data de início: ${fmtDateBR(loan.start_date)}. Vencimentos das parcelas:`,
     ...dueLines,
@@ -2192,8 +2317,11 @@ async function buildContractText(app, loan) {
     '4.2. Com a quitação total, o empréstimo é encerrado e o DEVEDOR volta a poder solicitar um novo empréstimo, sempre sob análise de crédito.',
     '',
     '5. DISPOSIÇÕES GERAIS',
-    '5.1. Este contrato é gerado automaticamente a partir do pedido aprovado no site do Agora Empréstimos e vale a partir da aprovação do empréstimo.',
-    '5.2. Um novo empréstimo só pode ser solicitado depois da quitação total deste contrato ou do cancelamento/recusa do pedido, conforme as regras do site.',
+    ...(isPixParcelado
+      ? ['5.1. Este contrato é gerado automaticamente a partir do uso do limite de crédito Pix Parcelado no site do Agora Empréstimos e vale a partir do pagamento do QR Code Pix da compra.',
+        '5.2. O valor desta compra consome o limite pré-aprovado do DEVEDOR e o limite disponível volta conforme o principal das parcelas é pago. Com parcela vencida em aberto, novos usos do Pix Parcelado ficam bloqueados até a regularização.']
+      : ['5.1. Este contrato é gerado automaticamente a partir do pedido aprovado no site do Agora Empréstimos e vale a partir da aprovação do empréstimo.',
+        '5.2. Um novo empréstimo só pode ser solicitado depois da quitação total deste contrato ou do cancelamento/recusa do pedido, conforme as regras do site.']),
     '',
     '6. ASSINATURA ELETRÔNICA',
     '6.1. As partes aceitam a assinatura eletrônica deste contrato, feita pelo link enviado ao e-mail do DEVEDOR, com o registro do nome, do CPF, da data e hora, do endereço IP e do navegador utilizados, bem como do código de verificação (hash SHA-256) do texto deste documento, nos termos do art. 10, § 2º, da Medida Provisória nº 2.200-2/2001.',
@@ -2213,14 +2341,14 @@ async function buildContractText(app, loan) {
 }
 // Envia (ou reenvia) o e-mail com o link de assinatura. Falha de e-mail
 // nunca quebra a aprovação: só registra e devolve o resultado.
-async function sendContractEmail(contract, app, req) {
+async function sendContractEmail(contract, app, req, pixUse) {
   try {
     const to = (app && app.email) || null;
     if (!contract || !to) return { ok: false, skipped: true };
     const link = `${siteOrigin(req)}/contrato/${contract.token}`;
     const r = await notificationEmail(to, 'Seu contrato de empréstimo — assine digitalmente', [
       `Olá, ${app.full_name}!`,
-      `Seu empréstimo foi aprovado e o contrato nº ${contract.loan_id} foi gerado automaticamente. O contrato completo vai anexado a este e-mail em PDF. Para assinar digitalmente, abra o link de assinatura online abaixo, confira o contrato, informe seu nome completo e CPF e confirme o aceite:`,
+      `${pixUse ? 'Sua compra pelo Pix Parcelado foi paga e o contrato' : 'Seu empréstimo foi aprovado e o contrato'} nº ${contract.loan_id} foi gerado automaticamente. O contrato completo vai anexado a este e-mail em PDF. Para assinar digitalmente, abra o link de assinatura online abaixo, confira o contrato, informe seu nome completo e CPF e confirme o aceite:`,
       link,
       'Na página de assinatura você também pode baixar o contrato em PDF antes e depois de assinar. A assinatura é eletrônica e fica registrada com data, hora e o código de verificação do documento. Se você já assinou, desconsidere este e-mail.',
     ], contractPdfAttachment(contract));
@@ -2237,18 +2365,18 @@ async function sendContractEmail(contract, app, req) {
 // Gera o contrato do empréstimo aprovado (uma única vez por empréstimo) e
 // envia o link de assinatura ao cliente. Qualquer falha aqui é registrada
 // e não desfaz a aprovação nem o envio do valor.
-async function ensureContractForLoan(app, loan, req) {
+async function ensureContractForLoan(app, loan, req, pixUse) {
   try {
     let contract = await db.prepare('SELECT * FROM loan_contracts WHERE loan_id = ?').get(loan.id);
     if (!contract) {
-      const text = await buildContractText(app, loan);
+      const text = await buildContractText(app, loan, pixUse);
       const hash = crypto.createHash('sha256').update(text, 'utf8').digest('hex');
       const info = await db.prepare(`INSERT INTO loan_contracts
         (loan_id, application_id, client_cpf, token, contract_text, contract_hash, status, created_at)
         VALUES (?, ?, ?, ?, ?, ?, 'pending', ?)`)
         .run(loan.id, app.id || null, digits(app.cpf), newToken(), text, hash, nowISO());
       contract = await db.prepare('SELECT * FROM loan_contracts WHERE id = ?').get(Number(info.lastInsertRowid));
-      await sendContractEmail(contract, app, req);
+      await sendContractEmail(contract, app, req, pixUse);
     }
     return contract;
   } catch (e) {
@@ -2384,6 +2512,7 @@ async function buildCustomerOverview(cpfRaw) {
       applicationsCount: applications.length,
     },
     limit: clientRow ? { clientId: clientRow.id, amount: clientRow.limit_amount, approvedStatus: clientRow.approved_status } : null,
+    pixParcelado: await pixParceladoState(cpf),
   };
 }
 
@@ -2671,6 +2800,7 @@ route('GET', '/api/my-account', async (req, res) => {
     }),
     loans,
     limit: limit ? { amount: limit.limit_amount, approved: limit.approved_status } : null,
+    pixParcelado: await pixParceladoState(c.cpf),
     asaasSync: sync ? { status: sync.status, errorMessage: sync.error_message, syncedAt: sync.synced_at } : null,
     // Um pedido/empréstimo por vez + contrato do empréstimo atual.
     ...requestStatePublic(await requestBlockForCpf(c.cpf)),
@@ -4368,8 +4498,10 @@ route('GET', '/api/clients', async (req, res) => {
     delete signals._activeSummaries;
     const remaining = round2(loans.reduce((s, l) => s + l.remaining, 0));
     const sync = await db.prepare('SELECT * FROM asaas_customer_syncs WHERE cpf = ?').get(c.cpf);
+    const pixParcelado = await pixParceladoState(c.cpf);
     return {
       ...c,
+      pixParcelado,
       registered: c.id !== null && c.id !== undefined,
       activeLoans: loans.filter((l) => l.remaining > 0.005).length,
       remaining,
@@ -4536,6 +4668,338 @@ route('POST', '/api/set-client-limit', async (req, res) => {
   const approved = b.approved === false ? 'not_approved' : (limit !== null ? 'approved' : 'pending');
   await db.prepare('UPDATE clients SET limit_amount = ?, approved_status = ? WHERE id = ?').run(limit, approved, c.id);
   sendJSON(res, 200, { ok: true });
+});
+
+// Limite pré-aprovado do Pix Parcelado (separado do limite de empréstimo):
+// salvar exige a senha do administrador. 0 ou vazio desativa a função
+// para o cliente (a aba some da área dele).
+route('POST', '/api/admin/pix-parcelado-limit', async (req, res) => {
+  const a = await adminFromSession(req, res); if (!a) return;
+  const b = await readBody(req);
+  if (hashPassword(b.adminPassword || '', a.admin.salt) !== a.admin.password_hash) {
+    return sendError(res, 401, 'Senha do administrador não confere.');
+  }
+  const cpf = digits(b.cpf || '');
+  let c = b.clientId ? await db.prepare('SELECT * FROM clients WHERE id = ?').get(b.clientId) : null;
+  if (!c && cpf) {
+    c = await db.prepare('SELECT * FROM clients WHERE cpf = ?').get(cpf);
+    if (!c) {
+      const acc = await db.prepare('SELECT * FROM client_accounts WHERE cpf = ?').get(cpf);
+      const lastApp = await db.prepare('SELECT * FROM loan_applications WHERE cpf = ? ORDER BY id DESC LIMIT 1').get(cpf);
+      const name = (acc && acc.name) || (lastApp && lastApp.full_name) || '';
+      if (!name) return sendError(res, 404, 'Cliente não encontrado.');
+      const info = await db.prepare('INSERT INTO clients (name, cpf, email, phone, created_at) VALUES (?, ?, ?, ?, ?)')
+        .run(name, cpf, (acc && acc.email) || (lastApp && lastApp.email) || null,
+          (acc && acc.phone) || (lastApp && lastApp.phone) || null, nowISO());
+      c = await db.prepare('SELECT * FROM clients WHERE id = ?').get(Number(info.lastInsertRowid));
+    }
+  }
+  if (!c) return sendError(res, 404, 'Cliente não encontrado.');
+  const limit = b.limit === null || b.limit === undefined || b.limit === '' ? 0 : round2(Number(b.limit));
+  if (!Number.isFinite(limit) || limit < 0 || limit > 500 || (limit > 0 && limit < 10)) {
+    return sendError(res, 400, 'O limite do Pix Parcelado vai de R$ 10,00 a R$ 500,00 (0 desativa).');
+  }
+  await db.prepare('UPDATE clients SET pix_parcelado_limit = ? WHERE id = ?').run(limit || null, c.id);
+  await db.prepare('INSERT INTO admin_audit (action, admin_id, target_loan_id, amount, details, created_at) VALUES (?, ?, NULL, ?, ?, ?)')
+    .run('pix_parcelado_limit', a.admin.id, limit,
+      `Limite Pix Parcelado de ${c.name} (CPF ${fmtCPF(c.cpf)}) definido em ${fmtBRL(limit)}${limit ? '' : ' (função desativada)'}.`, nowISO());
+  sendJSON(res, 200, { ok: true, pixParcelado: await pixParceladoState(c.cpf) });
+});
+
+// Estado do Pix Parcelado do cliente logado (limite, disponível,
+// histórico, bloqueios). Sem limite, enabled=false e a aba não aparece.
+route('GET', '/api/client/pix-parcelado', async (req, res) => {
+  const c = await clientFromSession(req, res); if (!c) return;
+  const state = await pixParceladoState(c.cpf);
+  const profile = await profileRow(c.id);
+  sendJSON(res, 200, {
+    ok: true, ...state,
+    overdueBlocked: await clientHasOverdueInstallment(c.cpf),
+    missingDocs: profileMissingItems(profile),
+  });
+});
+
+// Decodifica o código Pix colado/lido para a prévia (recebedor e valor).
+route('POST', '/api/client/pix-parcelado/decode', async (req, res) => {
+  const c = await clientFromSession(req, res); if (!c) return;
+  const state = await pixParceladoState(c.cpf);
+  if (!state.enabled) return sendError(res, 403, 'Pix Parcelado não está disponível para a sua conta.');
+  const b = await readBody(req);
+  const decoded = decodePixParceladoPayload(b.payload);
+  if (!decoded.ok) return sendError(res, 400, decoded.error);
+  sendJSON(res, 200, {
+    ok: true,
+    receiverName: decoded.receiverName, receiverCity: decoded.receiverCity,
+    amount: decoded.amount, description: decoded.description,
+    available: state.available,
+  });
+});
+
+// Solicitação do cliente: valida tudo e RESERVA o limite + o código Pix,
+// mas NÃO paga nada. O pedido fica "aguardando aprovação" até o
+// administrador aprovar (só então o Asaas paga o QR Code) ou recusar
+// com motivo (libera a reserva e o código).
+route('POST', '/api/client/pix-parcelado/pay', async (req, res) => {
+  const c = await clientFromSession(req, res); if (!c) return;
+  const b = await readBody(req);
+  if (hashPassword(b.password || '', c.salt) !== c.password_hash) {
+    return sendError(res, 401, 'Senha não confere. Confira sua senha para confirmar o Pix Parcelado.');
+  }
+  const state = await pixParceladoState(c.cpf);
+  if (!state.enabled) return sendError(res, 403, 'Pix Parcelado não está disponível para a sua conta.');
+  const profile = await profileRow(c.id);
+  const missing = profileMissingItems(profile);
+  if (missing.length) {
+    return sendError(res, 400, `Complete seus dados antes de usar o Pix Parcelado: falta ${missing.join(', ')}. Vá em Meus dados.`);
+  }
+  if (await clientHasOverdueInstallment(c.cpf)) {
+    return sendError(res, 400, 'Você tem parcela vencida em aberto. Regularize em Minhas parcelas para voltar a usar o Pix Parcelado.');
+  }
+  const decoded = decodePixParceladoPayload(b.payload);
+  if (!decoded.ok) return sendError(res, 400, decoded.error);
+  const installments = Number(b.installments);
+  if (!validInstallments(installments)) return sendError(res, 400, 'Escolha de 1 a 30 parcelas.');
+  let amount = decoded.amount;
+  if (amount === null || amount === undefined) {
+    amount = round2(Number(b.amount));
+    if (!Number.isFinite(amount) || amount <= 0) {
+      return sendError(res, 400, 'Este QR Code não traz o valor da compra. Informe o valor para continuar.');
+    }
+  } else {
+    amount = round2(amount);
+    if (b.amount !== undefined && b.amount !== null && b.amount !== '' && Math.abs(round2(Number(b.amount)) - amount) > 0.005) {
+      return sendError(res, 400, `O valor deste QR Code é ${fmtBRL(amount)}. Confira a compra e tente de novo.`);
+    }
+  }
+  if (amount < 10) return sendError(res, 400, 'O Pix Parcelado é para compras a partir de R$ 10,00.');
+  if (amount > state.available + 0.005) {
+    return sendError(res, 400, `Valor acima do seu limite disponível (${fmtBRL(state.available)}). Pague parcelas para liberar limite ou escolha uma compra menor.`);
+  }
+  const installment = clientInstallment(amount, installments);
+  const total = round2(installment * installments);
+  let useId;
+  try {
+    const info = await db.prepare(`INSERT INTO pix_parcelado_uses
+      (client_account_id, client_cpf, payload_hash, payload, txid, receiver_name, receiver_city,
+       pix_key, pix_url, amount, installments, status, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'awaiting_approval', ?, ?)`)
+      .run(c.id, c.cpf, decoded.payloadHash, decoded.payload, decoded.txid || null,
+        decoded.receiverName, decoded.receiverCity, decoded.key || null, decoded.url || null,
+        amount, installments, nowISO(), nowISO());
+    useId = Number(info.lastInsertRowid);
+  } catch {
+    return sendError(res, 400, 'Este código Pix já foi solicitado ou pago pelo Pix Parcelado e não pode ser usado de novo. Gere um novo código na loja.');
+  }
+  await db.prepare('INSERT INTO admin_audit (action, admin_id, target_loan_id, amount, details, created_at) VALUES (?, NULL, NULL, ?, ?, ?)')
+    .run('pix_parcelado_requested', amount,
+      `Pix Parcelado solicitado por ${c.name}: ${fmtBRL(amount)} para ${decoded.receiverName} em ${installments}x de ${fmtBRL(installment)} (total ${fmtBRL(total)}). Aguardando aprovação do administrador; limite reservado.`, nowISO());
+  try {
+    await appendChatMessage(c.id, 'bot',
+      `Pedido de Pix Parcelado recebido: ${fmtBRL(amount)} para ${decoded.receiverName}, em ${installments}x de ${fmtBRL(installment)} (total ${fmtBRL(total)}). Ele está aguardando a aprovação da nossa equipe — o pagamento à loja só acontece depois da aprovação. Você acompanha o andamento na página Pix Parcelado.`);
+  } catch {}
+  await Promise.all([
+    notificationEmail(c.email, 'Pedido de Pix Parcelado recebido — Agora Empréstimos', [
+      `Olá, ${c.name}!`,
+      `Recebemos seu pedido de Pix Parcelado: compra de ${fmtBRL(amount)} em ${decoded.receiverName}, em ${installments} parcela(s) de ${fmtBRL(installment)} (total ${fmtBRL(total)}).`,
+      'O pedido está aguardando aprovação. Assim que for analisado, avisamos por aqui, no chat e no aplicativo. O pagamento à loja só é feito após a aprovação.',
+    ]),
+    notifyClientPush(c.id, 'Pix Parcelado aguardando aprovação', `Pedido de ${fmtBRL(amount)} em ${decoded.receiverName} recebido e em análise.`),
+    notifyAdminPush('Pix Parcelado aguardando aprovação', `${c.name} solicitou ${fmtBRL(amount)} em ${decoded.receiverName} (${installments}x de ${fmtBRL(installment)}). Aprove ou recuse em Pedidos.`),
+    notifyAdminByEmail(`Pix Parcelado aguardando aprovação — ${c.name}`, [
+      'Olá!',
+      `${c.name} solicitou uma compra pelo Pix Parcelado: ${fmtBRL(amount)} para ${decoded.receiverName}, em ${installments}x de ${fmtBRL(installment)} (total ${fmtBRL(total)}).`,
+      'O limite dela ficou reservado. Aprove ou recuse na aba Pedidos do painel — o pagamento pelo Asaas só acontece na aprovação.',
+    ]),
+  ]);
+  sendJSON(res, 200, {
+    ok: true, status: 'awaiting_approval', useId, amount, installments,
+    installmentAmount: installment, totalToPay: total,
+    receiverName: decoded.receiverName,
+    pixParcelado: await pixParceladoState(c.cpf),
+    message: `Pedido enviado! Compra de ${fmtBRL(amount)} em ${decoded.receiverName}, em ${installments}x de ${fmtBRL(installment)}, aguardando aprovação. Avisamos assim que for analisado.`,
+  });
+});
+
+// Fila do administrador: solicitações de Pix Parcelado aguardando
+// aprovação (com recebedor, valor e parcelas) + recentes decididas.
+route('GET', '/api/admin/pix-parcelado-requests', async (req, res) => {
+  const a = await adminFromSession(req, res); if (!a) return;
+  const rows = await db.prepare(`SELECT u.*, ca.name AS client_name, ca.email AS client_email, ca.phone AS client_phone
+    FROM pix_parcelado_uses u LEFT JOIN client_accounts ca ON ca.id = u.client_account_id
+    WHERE u.status IN ('awaiting_approval', 'pending_authorization')
+    ORDER BY u.id ASC`).all();
+  const requests = [];
+  for (const u of rows) {
+    const installment = clientInstallment(u.amount, u.installments);
+    const st = await pixParceladoState(u.client_cpf);
+    requests.push({
+      id: u.id, clientName: u.client_name || '', clientCpf: u.client_cpf,
+      clientEmail: u.client_email || '', clientPhone: u.client_phone || '',
+      receiverName: u.receiver_name, receiverCity: u.receiver_city,
+      amount: round2(u.amount), installments: u.installments,
+      installmentAmount: installment, totalToPay: round2(installment * u.installments),
+      status: u.status, errorMessage: u.error_message || null,
+      limit: st.limit, available: st.available, createdAt: u.created_at,
+    });
+  }
+  sendJSON(res, 200, { ok: true, requests });
+});
+
+// Decisão do administrador sobre uma solicitação de Pix Parcelado.
+// Recusa exige motivo, libera a reserva e avisa a cliente. Aprovação
+// revalida tudo (atraso, documentos, limite, saldo conhecido) e só
+// então paga o QR Code pelo Asaas; recusa do Asaas não cria parcelas
+// e o pedido volta para a fila (o administrador pode tentar de novo
+// ou recusar). Status PENDING do Asaas = aguardando autorização de
+// evento crítico: uso registrado sem duplicar e administrador avisado.
+route('POST', '/api/admin/pix-parcelado/:id/review', async (req, res, params) => {
+  const a = await adminFromSession(req, res); if (!a) return;
+  const b = await readBody(req);
+  const use = await db.prepare('SELECT * FROM pix_parcelado_uses WHERE id = ?').get(params.id);
+  if (!use) return sendError(res, 404, 'Solicitação de Pix Parcelado não encontrada.');
+  if (use.status !== 'awaiting_approval') {
+    return sendError(res, 400, 'Esta solicitação já foi decidida e não está mais aguardando aprovação.');
+  }
+  const c = await db.prepare('SELECT * FROM client_accounts WHERE id = ?').get(use.client_account_id);
+  if (!c) return sendError(res, 404, 'Cliente da solicitação não encontrada.');
+  const amount = round2(use.amount);
+  const installments = use.installments;
+  const installment = clientInstallment(amount, installments);
+  const total = round2(installment * installments);
+  if (!b.approve) {
+    const reason = String(b.rejectionReason || '').trim();
+    if (!reason) return sendError(res, 400, 'Informe o motivo da recusa para avisar a cliente.');
+    await db.prepare("UPDATE pix_parcelado_uses SET status = 'rejected', rejection_reason = ?, updated_at = ? WHERE id = ?")
+      .run(reason.slice(0, 500), nowISO(), use.id);
+    await db.prepare('INSERT INTO admin_audit (action, admin_id, target_loan_id, amount, details, created_at) VALUES (?, ?, NULL, ?, ?, ?)')
+      .run('pix_parcelado_rejected', a.admin.id, amount,
+        `Pix Parcelado de ${c.name} (${fmtBRL(amount)} para ${use.receiver_name}) recusado pelo administrador. Motivo: ${reason}. Reserva de limite liberada.`, nowISO());
+    try {
+      await appendChatMessage(c.id, 'bot',
+        `Seu pedido de Pix Parcelado de ${fmtBRL(amount)} para ${use.receiver_name} não foi aprovado desta vez. Motivo: ${reason}. O valor reservado voltou para o seu limite disponível.`);
+    } catch {}
+    await Promise.all([
+      notificationEmail(c.email, 'Pedido de Pix Parcelado não aprovado — Agora Empréstimos', [
+        `Olá, ${c.name}!`,
+        `Seu pedido de Pix Parcelado de ${fmtBRL(amount)} em ${use.receiver_name} (${installments}x de ${fmtBRL(installment)}) não foi aprovado desta vez.`,
+        `Motivo: ${reason}`,
+        'O valor reservado voltou para o seu limite disponível. Você pode fazer um novo pedido quando quiser.',
+      ]),
+      notifyClientPush(c.id, 'Pix Parcelado não aprovado', `Pedido de ${fmtBRL(amount)} em ${use.receiver_name} recusado. Motivo no site.`),
+    ]);
+    return sendJSON(res, 200, { ok: true, status: 'rejected' });
+  }
+  // Aprovação: revalida as condições no momento do pagamento.
+  const state = await pixParceladoState(c.cpf);
+  if (!state.enabled) return sendError(res, 400, 'A cliente não tem mais limite de Pix Parcelado ativo. Recuse a solicitação ou defina um limite.');
+  if (amount > state.available + amount + 0.005) {
+    return sendError(res, 400, 'Valor acima do limite da cliente. Recuse a solicitação ou aumente o limite.');
+  }
+  const profile = await profileRow(c.id);
+  const missing = profileMissingItems(profile);
+  if (missing.length) {
+    return sendError(res, 400, `Documentos incompletos da cliente: falta ${missing.join(', ')}. Não aprove até completar.`);
+  }
+  if (await clientHasOverdueInstallment(c.cpf)) {
+    return sendError(res, 400, 'A cliente tem parcela vencida em aberto. Não aprove até regularizar.');
+  }
+  const decoded = decodePixParceladoPayload(use.payload);
+  if (!decoded.ok) return sendError(res, 400, `Código Pix da solicitação inválido: ${decoded.error}`);
+  const settings = await getAsaasSettings();
+  if (!settings || !settings.api_key) {
+    return sendError(res, 400, 'Asaas não configurado. Conecte a chave na aba Asaas antes de aprovar.');
+  }
+  try {
+    const bal = await asaasRequest(settings, 'GET', '/finance/balance');
+    const balance = bal && bal.balance !== undefined ? Number(bal.balance) : null;
+    if (balance !== null && Number.isFinite(balance) && balance + 0.005 < amount) {
+      await db.prepare('INSERT INTO admin_audit (action, admin_id, target_loan_id, amount, details, created_at) VALUES (?, ?, NULL, ?, ?, ?)')
+        .run('pix_parcelado_no_balance', a.admin.id, amount,
+          `Pix Parcelado de ${c.name} (${fmtBRL(amount)}) aprovado mas não pago: saldo conhecido no Asaas (${fmtBRL(balance)}) insuficiente. Pedido segue aguardando.`, nowISO());
+      return sendError(res, 400, `Saldo insuficiente no Asaas (${fmtBRL(balance)}) para pagar ${fmtBRL(amount)}. Deposite e aprove de novo — o pedido continua na fila.`);
+    }
+  } catch { /* saldo desconhecido: segue e o Asaas decide */ }
+  await db.prepare("UPDATE pix_parcelado_uses SET status = 'processing', updated_at = ? WHERE id = ? AND status = 'awaiting_approval'")
+    .run(nowISO(), use.id);
+  let asaasResult;
+  try {
+    asaasResult = await asaasRequest(settings, 'POST', '/pix/qrCodes/pay', {
+      qrCode: { payload: decoded.payload },
+      value: amount,
+      description: `Pix Parcelado Agora Empréstimos — ${c.name}`.slice(0, 100),
+    }, 45000);
+  } catch (e) {
+    await db.prepare("UPDATE pix_parcelado_uses SET status = 'awaiting_approval', error_message = ?, updated_at = ? WHERE id = ?")
+      .run(String(e.message || 'Erro no Asaas').slice(0, 500), nowISO(), use.id);
+    await db.prepare('INSERT INTO admin_audit (action, admin_id, target_loan_id, amount, details, created_at) VALUES (?, ?, NULL, ?, ?, ?)')
+      .run('pix_parcelado_failed', a.admin.id, amount,
+        `Pix Parcelado de ${c.name} (${fmtBRL(amount)} para ${use.receiver_name}) aprovado, mas o Asaas recusou o pagamento: ${e.message}. Nenhuma parcela foi criada; pedido voltou para a fila.`, nowISO());
+    return sendError(res, 400, `O Asaas recusou o pagamento: ${e.message}. Nenhuma parcela foi criada e o pedido continua aguardando — confira se o código ainda está válido, tente aprovar de novo ou recuse com motivo.`);
+  }
+  const providerStatus = String((asaasResult && asaasResult.status) || 'PENDING').toUpperCase();
+  const done = ['DONE', 'CONFIRMED', 'COMPLETED', 'PAID', 'RECEIVED'].includes(providerStatus);
+  const useStatus = done ? 'paid' : 'pending_authorization';
+  let clientRow = await db.prepare('SELECT * FROM clients WHERE cpf = ?').get(c.cpf);
+  if (!clientRow) {
+    const info = await db.prepare('INSERT INTO clients (name, cpf, email, phone, created_at) VALUES (?, ?, ?, ?, ?)')
+      .run(c.name, c.cpf, c.email, c.phone, nowISO());
+    clientRow = { id: Number(info.lastInsertRowid) };
+  }
+  const loanInfo = await db.prepare(`INSERT INTO loans
+    (client_id, client_account_id, client_name, client_cpf, amount, installments, installment_amount,
+     total_to_pay, model, start_date, status, created_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pix_parcelado', ?, 'active', ?)`)
+    .run(clientRow.id, c.id, c.name, c.cpf, amount, installments, installment, total, todayStr(), nowISO());
+  const loanId = Number(loanInfo.lastInsertRowid);
+  const loan = await db.prepare('SELECT * FROM loans WHERE id = ?').get(loanId);
+  await db.prepare('UPDATE pix_parcelado_uses SET status = ?, loan_id = ?, asaas_payment_id = ?, provider_status = ?, error_message = NULL, updated_at = ? WHERE id = ?')
+    .run(useStatus, loanId, (asaasResult && asaasResult.id) || null, providerStatus, nowISO(), use.id);
+  await db.prepare("INSERT INTO cash_entries (type, amount, method, description, date, loan_id, created_at) VALUES ('out', ?, 'Pix QR Code', ?, ?, ?, ?)")
+    .run(amount, `Pix Parcelado — compra de ${c.name} em ${use.receiver_name}`, todayStr(), loanId, nowISO());
+  await db.prepare(`INSERT INTO loan_transfers
+    (loan_id, application_id, amount, destination, method, provider, provider_transfer_id, provider_status, status, error_message, created_at)
+    VALUES (?, NULL, ?, ?, 'pix_qrcode', 'asaas', ?, ?, ?, ?, ?)`)
+    .run(loanId, amount, `Pix QR Code ${use.receiver_name}`, (asaasResult && asaasResult.id) || null,
+      providerStatus, done ? 'done' : 'pending_authorization',
+      done ? null : 'Aguardando autorização de evento crítico no aplicativo do Asaas.', nowISO());
+  await db.prepare('INSERT INTO admin_audit (action, admin_id, target_loan_id, amount, details, created_at) VALUES (?, ?, ?, ?, ?, ?)')
+    .run(done ? 'pix_parcelado_paid' : 'pix_parcelado_pending_authorization', a.admin.id, loanId, amount,
+      `Pix Parcelado de ${c.name} aprovado pelo administrador: ${fmtBRL(amount)} para ${use.receiver_name} em ${installments}x de ${fmtBRL(installment)} (total ${fmtBRL(total)}). Asaas: ${providerStatus}.`, nowISO());
+  const useRow = await db.prepare('SELECT * FROM pix_parcelado_uses WHERE id = ?').get(use.id);
+  const appLike = {
+    full_name: c.name, cpf: c.cpf, email: c.email, phone: c.phone,
+    address_cep: profile.address_cep, address_street: profile.address_street,
+    address_number: profile.address_number, address_complement: profile.address_complement,
+    address_neighborhood: profile.address_neighborhood, address_city: profile.address_city,
+    address_state: profile.address_state, pix_key: profile.pix_key,
+  };
+  const contract = await ensureContractForLoan(appLike, loan, req, useRow);
+  const pendingNote = done ? '' : ' O pagamento está aguardando a autorização de segurança no Asaas e será concluído em seguida.';
+  try {
+    await appendChatMessage(c.id, 'bot',
+      `Seu Pix Parcelado foi aprovado e a compra foi paga: ${fmtBRL(amount)} para ${use.receiver_name}, em ${installments}x de ${fmtBRL(installment)} (total ${fmtBRL(total)}).${pendingNote} As parcelas estão em Minhas parcelas e o contrato foi enviado para o seu e-mail para assinatura.`);
+  } catch {}
+  await Promise.all([
+    notificationEmail(c.email, 'Pix Parcelado aprovado — compra paga — Agora Empréstimos', [
+      `Olá, ${c.name}!`,
+      `Seu pedido de Pix Parcelado foi aprovado e sua compra de ${fmtBRL(amount)} em ${use.receiver_name} foi paga, em ${installments} parcela(s) de ${fmtBRL(installment)} (total ${fmtBRL(total)}).${pendingNote}`,
+      'Acompanhe e pague as parcelas por Pix ou boleto em Minhas parcelas, no site. O contrato desta compra foi enviado em outro e-mail para assinatura digital.',
+    ]),
+    notifyClientPush(c.id, 'Pix Parcelado aprovado', `Compra de ${fmtBRL(amount)} em ${use.receiver_name} paga e parcelada em ${installments}x.`),
+    notifyAdminPush(done ? 'Pix Parcelado pago' : 'Pix Parcelado aguardando autorização',
+      done
+        ? `Compra de ${c.name} paga: ${fmtBRL(amount)} em ${use.receiver_name} (${installments}x de ${fmtBRL(installment)}).`
+        : `Compra de ${c.name} (${fmtBRL(amount)} em ${use.receiver_name}) aguarda autorização de evento crítico. Autorize no aplicativo do Asaas.`),
+  ]);
+  sendJSON(res, 200, {
+    ok: true, status: useStatus, loanId, amount, installments,
+    installmentAmount: installment, totalToPay: total,
+    receiverName: use.receiver_name,
+    contract: contractPublic(contract),
+    message: done
+      ? `Aprovado e pago: ${fmtBRL(amount)} para ${use.receiver_name}, em ${installments}x de ${fmtBRL(installment)}.`
+      : `Aprovado: ${fmtBRL(amount)} para ${use.receiver_name}, em ${installments}x de ${fmtBRL(installment)}. O Asaas aguarda autorização de evento crítico — autorize no aplicativo do Asaas.`,
+  });
 });
 
 route('DELETE', '/api/loan/:id', async (req, res, params) => {
@@ -4740,6 +5204,7 @@ async function deleteClientFully(cpf, adminId) {
       await tx.prepare("DELETE FROM auth_sessions WHERE role = 'client' AND account_id = ?").run(accountId);
       await tx.prepare("DELETE FROM push_subscriptions WHERE role = 'client' AND account_id = ?").run(accountId);
     }
+    await tx.prepare('DELETE FROM pix_parcelado_uses WHERE client_cpf = ?').run(d);
     await tx.prepare('DELETE FROM loan_contracts WHERE client_cpf = ?').run(d);
     await tx.prepare('DELETE FROM clients WHERE cpf = ?').run(d);
     await tx.prepare('DELETE FROM client_accounts WHERE cpf = ?').run(d);
@@ -6210,6 +6675,7 @@ async function adminLiveSummary() {
   const unseenPending = appCounts.unseenPending;
   const unseenChatOrders = appCounts.unseenChatOrders;
   const pendingRefunds = await count("SELECT COUNT(*) AS n FROM refund_requests WHERE status = 'pending'");
+  const pixParceladoPending = await count("SELECT COUNT(*) AS n FROM pix_parcelado_uses WHERE status = 'awaiting_approval'");
   const latest = { id: appCounts.latestApplicationId };
   // Empréstimos/parcelas: vencidas, a receber hoje e total em aberto.
   const activeLoans = await db.prepare("SELECT * FROM loans WHERE status = 'active'").all();
@@ -6251,7 +6717,7 @@ async function adminLiveSummary() {
   const latestRefund = await db.prepare('SELECT MAX(id) AS id FROM refund_requests').get();
   const summary = {
     ok: true,
-    pending, unseenPending, unseenChatOrders, pendingRefunds, counts,
+    pending, unseenPending, unseenChatOrders, pendingRefunds, pixParceladoPending, counts,
     awaitingAcceptance: counts.awaitingAcceptance,
     latestApplicationId: latest && latest.id ? latest.id : 0,
     activeLoans: activeLoans.length,
@@ -6271,7 +6737,7 @@ async function adminLiveSummary() {
   };
   summary.version = [
     summary.pending, summary.unseenPending, summary.awaitingAcceptance, summary.counts.total,
-    summary.latestApplicationId, summary.pendingRefunds, summary.latestRefundId,
+    summary.latestApplicationId, summary.pendingRefunds, summary.latestRefundId, summary.pixParceladoPending,
     summary.activeLoans, summary.overdueInstallments, summary.overdueAmount,
     summary.dueTodayAmount, summary.openAmount, summary.receivedToday,
     summary.cashBalance, summary.latestCashEntryId, summary.latestPaymentId,

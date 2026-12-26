@@ -12,6 +12,8 @@ const http = require('node:http');
 const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
+const net = require('node:net');
+const tls = require('node:tls');
 const { createClient } = require('@libsql/client');
 
 const PORT = parseInt(process.env.PORT || '3000', 10);
@@ -253,6 +255,8 @@ async function initDb() {
     brevo_api_key TEXT,
     email_sender TEXT,
     email_admin TEXT,
+    email_provider TEXT,
+    yahoo_app_password TEXT,
     updated_at TEXT NOT NULL
   );
   CREATE TABLE IF NOT EXISTS asaas_customer_syncs (
@@ -284,6 +288,10 @@ async function initDb() {
   try { await db.exec('ALTER TABLE app_settings ADD COLUMN brevo_api_key TEXT'); } catch {}
   try { await db.exec('ALTER TABLE app_settings ADD COLUMN email_sender TEXT'); } catch {}
   try { await db.exec('ALTER TABLE app_settings ADD COLUMN email_admin TEXT'); } catch {}
+  // Envio direto pelo Yahoo (SMTP): provedor escolhido ('yahoo' ou
+  // 'brevo') e senha de aplicativo do Yahoo (nunca exibida de volta).
+  try { await db.exec('ALTER TABLE app_settings ADD COLUMN email_provider TEXT'); } catch {}
+  try { await db.exec('ALTER TABLE app_settings ADD COLUMN yahoo_app_password TEXT'); } catch {}
   // Notificações diretas no navegador/aplicativo (Web Push): o par de
   // chaves VAPID do site é gerado na primeira utilização e guardado aqui
   // (a privada nunca sai do servidor). As assinaturas de cada aparelho
@@ -4390,7 +4398,7 @@ route('POST', '/api/admin/contract/:loanId/resend-email', async (req, res, param
   const r = await sendContractEmail(contract, target, req);
   if (!r || !r.ok) {
     return sendError(res, 400, r && r.skipped
-      ? 'E-mail não enviado: configure as notificações por e-mail (Brevo) na aba Minha conta ou confira o e-mail do cliente.'
+      ? 'E-mail não enviado: configure as notificações por e-mail (Yahoo SMTP ou Brevo) na aba Minha conta ou confira o e-mail do cliente.'
       : 'Não foi possível enviar o e-mail do contrato agora. Tente de novo em instantes.');
   }
   sendJSON(res, 200, { ok: true, contract: contractPublic(contract), message: `E-mail do contrato reenviado para ${target.email}.` });
@@ -4880,15 +4888,26 @@ route('POST', '/api/app-settings', async (req, res) => {
   sendJSON(res, 200, { ok: true, settings: { configured: true, receivePixKey: key, receivePixName: name, receivePixCity: city } });
 });
 
-// ---- Notificações por e-mail (Brevo)
+// ---- Notificações por e-mail (Yahoo SMTP direto ou Brevo)
 // Avisos automáticos para o administrador e para o cliente nos eventos
 // principais (novo pedido, aprovação/contraproposta, recusa, devolução,
-// pagamento confirmado). O envio usa a API do Brevo (plano grátis) com a
-// chave salva pelo administrador em app_settings. Sem chave configurada,
-// nada é enviado e nada quebra. Falha no envio nunca trava o fluxo
-// principal: a função captura qualquer erro e só registra no log, sem
-// expor a chave. Não há lembrete de vencimento agendado (o site não tem
-// rotina/cron); os avisos são só dos eventos, no momento em que acontecem.
+// pagamento confirmado) e os envios manuais da aba E-mails. Dois
+// provedores, à escolha do administrador em Minha conta:
+//  - 'yahoo' (recomendado): envio direto pela conta Yahoo do negócio
+//    via SMTP (smtp.mail.yahoo.com:465, SSL implícito), com senha de
+//    aplicativo gerada no Yahoo. Cliente SMTP mínimo só com módulos
+//    nativos do Node (net/tls), sem dependência nova. Se a senha de
+//    aplicativo estiver salva, este é o provedor padrão.
+//  - 'brevo': API do Brevo (plano grátis) com a chave salva. Fica como
+//    alternativa; em 25/12/2026 o Brevo desativou a plataforma de
+//    envio da conta e passou a aceitar sem entregar, por isso o
+//    padrão passou a ser o Yahoo direto.
+// Sem o provedor escolhido configurado, nada é enviado e nada quebra.
+// Falha no envio nunca trava o fluxo principal: a função captura o erro
+// e devolve { ok:false, error } com o motivo em pt-BR (sem expor senha
+// nem chave), para a tela/registro mostrarem a falha real. Não há
+// lembrete de vencimento agendado (o site não tem rotina/cron); os
+// avisos são só dos eventos, no momento em que acontecem.
 const SITE_URL = 'https://agora-emprestimos-vercel.vercel.app/';
 const DEFAULT_BUSINESS_EMAIL = 'agoraemprestimos@yahoo.com';
 function brevoBaseUrl() {
@@ -4900,41 +4919,340 @@ function brevoBaseUrl() {
 function escapeHtml(s) {
   return String(s || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
 }
+// Provedor efetivo a partir das configurações salvas. Escolha explícita
+// do administrador manda; sem escolha, Yahoo configurado é o padrão e
+// o Brevo só entra se for o único configurado.
+function emailProviderState(s) {
+  const explicit = s && (s.email_provider === 'yahoo' || s.email_provider === 'brevo') ? s.email_provider : null;
+  const provider = explicit || (s && s.yahoo_app_password ? 'yahoo' : (s && s.brevo_api_key ? 'brevo' : 'yahoo'));
+  const configured = provider === 'yahoo' ? !!(s && s.yahoo_app_password) : !!(s && s.brevo_api_key);
+  return {
+    provider,
+    configured,
+    label: provider === 'yahoo' ? 'Yahoo (SMTP direto)' : 'Brevo',
+    brevoConfigured: !!(s && s.brevo_api_key),
+    yahooConfigured: !!(s && s.yahoo_app_password),
+  };
+}
+function emailNotConfiguredMessage(s, action) {
+  const st = emailProviderState(s);
+  if (!st.brevoConfigured && !st.yahooConfigured) {
+    return `Nenhum envio de e-mail configurado: salve a senha de aplicativo do Yahoo (recomendado) ou a chave do Brevo em Minha conta (Notificações por e-mail) ${action || 'antes de enviar'}. Nenhum e-mail foi enviado.`;
+  }
+  if (st.provider === 'yahoo') {
+    return `E-mail não configurado: o provedor escolhido é o Yahoo (SMTP direto), mas falta salvar a senha de aplicativo do Yahoo em Minha conta (Notificações por e-mail) ${action || 'antes de enviar'}. Nenhum e-mail foi enviado.`;
+  }
+  return `E-mail não configurado: o provedor escolhido é o Brevo, mas falta salvar a chave do Brevo em Minha conta (Notificações por e-mail) ${action || 'antes de enviar'}. Nenhum e-mail foi enviado.`;
+}
+
+// ---- Cliente SMTP mínimo (Yahoo) só com net/tls nativos
+// YAHOO_SMTP_HOST/PORT/SECURE existem só para testes locais com um
+// servidor SMTP simulado (SECURE: '1' SSL implícito, 'starttls' ou
+// '0' sem TLS); em produção vale smtp.mail.yahoo.com:465 com SSL.
+function yahooSmtpConfig() {
+  const secure = String(process.env.YAHOO_SMTP_SECURE || '1').toLowerCase();
+  return {
+    host: process.env.YAHOO_SMTP_HOST || 'smtp.mail.yahoo.com',
+    port: parseInt(process.env.YAHOO_SMTP_PORT || '465', 10),
+    mode: secure === 'starttls' ? 'starttls' : (secure === '0' || secure === 'false' ? 'plain' : 'implicit'),
+  };
+}
+function encodeHeaderWord(value) {
+  const str = String(value || '');
+  if (/^[\x20-\x7e]*$/.test(str)) return str;
+  // Encoded-word UTF-8/Base64 em pedaços que respeitam o limite de
+  // 75 caracteres por palavra (RFC 2047), sem partir caractere.
+  const words = [];
+  let chunk = '';
+  for (const ch of str) {
+    if (Buffer.byteLength(chunk + ch, 'utf8') > 42 && chunk) { words.push(chunk); chunk = ch; }
+    else chunk += ch;
+  }
+  if (chunk) words.push(chunk);
+  return words.map((w) => `=?UTF-8?B?${Buffer.from(w, 'utf8').toString('base64')}?=`).join('\r\n ');
+}
+function base64Lines(buf) {
+  return Buffer.from(buf).toString('base64').replace(/.{1,76}/g, '$&\r\n').trimEnd();
+}
+function mimePart(contentType, content, extraHeaders) {
+  return [
+    `Content-Type: ${contentType}; charset=UTF-8`,
+    'Content-Transfer-Encoding: base64',
+    ...(extraHeaders || []),
+    '',
+    base64Lines(Buffer.from(String(content || ''), 'utf8')),
+  ].join('\r\n');
+}
+// Monta a mensagem MIME completa: multipart/alternative (texto + HTML)
+// e, havendo anexo (PDF do contrato), multipart/mixed por fora.
+function buildMimeMessage({ from, to, subject, text, html, attachments }) {
+  const domain = String(from).split('@')[1] || 'agoraemprestimos.yahoo.com';
+  const headers = [
+    `From: ${encodeHeaderWord('Agora Empréstimos')} <${from}>`,
+    `To: <${to}>`,
+    `Reply-To: <${from}>`,
+    `Subject: ${encodeHeaderWord(subject)}`,
+    `Date: ${new Date().toUTCString()}`,
+    `Message-ID: <${crypto.randomBytes(16).toString('hex')}@${domain}>`,
+    'MIME-Version: 1.0',
+  ];
+  let body;
+  if (html) {
+    const alt = 'alt_' + crypto.randomBytes(12).toString('hex');
+    body = {
+      contentType: `multipart/alternative; boundary="${alt}"`,
+      text: [
+        `--${alt}`,
+        mimePart('text/plain', text),
+        `--${alt}`,
+        mimePart('text/html', html),
+        `--${alt}--`,
+      ].join('\r\n'),
+    };
+  } else {
+    body = { contentType: 'text/plain; charset=UTF-8', text: null, single: mimePart('text/plain', text) };
+  }
+  const files = (Array.isArray(attachments) ? attachments : []).filter((a) => a && a.content);
+  if (!files.length) {
+    if (body.single) return [...headers, body.single].join('\r\n') + '\r\n';
+    return [...headers, `Content-Type: ${body.contentType}`, '', body.text].join('\r\n') + '\r\n';
+  }
+  const mixed = 'mix_' + crypto.randomBytes(12).toString('hex');
+  const parts = [];
+  if (body.single) parts.push(body.single);
+  else parts.push([`Content-Type: ${body.contentType}`, '', body.text].join('\r\n'));
+  for (const file of files) {
+    const name = String(file.name || 'anexo.pdf');
+    const asciiName = name.replace(/[^\x20-\x7e]/g, '_').replace(/"/g, '');
+    const type = /\.pdf$/i.test(name) ? 'application/pdf' : 'application/octet-stream';
+    parts.push([
+      `Content-Type: ${type}; name="${asciiName}"`,
+      'Content-Transfer-Encoding: base64',
+      `Content-Disposition: attachment; filename="${asciiName}"; filename*=UTF-8''${encodeURIComponent(name)}`,
+      '',
+      base64Lines(Buffer.from(String(file.content), 'base64')),
+    ].join('\r\n'));
+  }
+  return [
+    ...headers,
+    `Content-Type: multipart/mixed; boundary="${mixed}"`,
+    '',
+    ...parts.map((part) => `--${mixed}\r\n${part}`),
+    `--${mixed}--`,
+  ].join('\r\n') + '\r\n';
+}
+// Uma sessão SMTP autenticada reutilizável (envios em lote da aba
+// E-mails reaproveitam a mesma conexão; o Yahoo limita conexões
+// seguidas). Envios são serializados por uma fila simples.
+let yahooSmtpSession = null;
+let yahooSmtpQueue = Promise.resolve();
+function smtpFriendlyError(stage, code, serverText, password) {
+  let detail = String(serverText || '').replace(/\s+/g, ' ').trim().slice(0, 160);
+  if (password) detail = detail.split(password).join('***');
+  if (stage === 'auth' || code === 535) {
+    return 'O Yahoo recusou o login do e-mail (senha de aplicativo inválida ou revogada). Gere uma nova senha de aplicativo no Yahoo (Segurança da conta → Gerar senha do aplicativo) e salve em Minha conta.';
+  }
+  const where = {
+    connect: 'conectar no servidor do Yahoo',
+    greeting: 'iniciar a conversa com o servidor do Yahoo',
+    ehlo: 'se apresentar ao servidor do Yahoo',
+    starttls: 'ativar a criptografia com o servidor do Yahoo',
+    mail: 'informar o remetente ao Yahoo',
+    rcpt: 'informar o destinatário ao Yahoo',
+    data: 'iniciar o envio da mensagem ao Yahoo',
+    send: 'entregar a mensagem ao Yahoo',
+  }[stage] || 'enviar pelo Yahoo';
+  return `Não foi possível ${where}${code ? ` (resposta ${code} do servidor` : ''}${detail ? `: ${detail}` : ''}${code ? ')' : ''}.`;
+}
+function openYahooSmtpSession(user, password) {
+  const cfg = yahooSmtpConfig();
+  return new Promise((resolve, reject) => {
+    let socket = null;
+    let buffer = '';
+    let waiter = null;
+    let settled = false;
+    const fail = (err) => {
+      if (settled) return;
+      settled = true;
+      try { if (socket) socket.destroy(); } catch {}
+      reject(err);
+    };
+    const onData = (chunk) => {
+      buffer += chunk.toString('utf8');
+      let idx;
+      while ((idx = buffer.indexOf('\n')) >= 0) {
+        const line = buffer.slice(0, idx).replace(/\r$/, '');
+        buffer = buffer.slice(idx + 1);
+        if (!waiter) continue;
+        waiter.lines.push(line);
+        // Resposta completa: "250 texto" (espaço); "250-texto" continua.
+        if (/^\d{3} /.test(line) || /^\d{3}$/.test(line)) {
+          const w = waiter; waiter = null;
+          w.resolve({ code: parseInt(line.slice(0, 3), 10), text: w.lines.join(' ') });
+        }
+      }
+    };
+    const attach = (sock) => {
+      socket = sock;
+      sock.setEncoding('utf8');
+      sock.setTimeout(15000);
+      sock.on('data', onData);
+      sock.on('timeout', () => {
+        const err = new Error('O servidor do Yahoo demorou demais para responder (tempo esgotado). Tente de novo em instantes.');
+        if (waiter) { const w = waiter; waiter = null; w.reject(err); }
+        try { sock.destroy(); } catch {}
+        fail(err);
+      });
+      sock.on('error', (e) => {
+        const err = new Error(`Falha de conexão com o servidor do Yahoo (${(e && e.code) || 'erro de rede'}). Confira a internet do servidor e tente de novo.`);
+        if (waiter) { const w = waiter; waiter = null; w.reject(err); }
+        fail(err);
+      });
+    };
+    const readResponse = () => new Promise((res, rej) => { waiter = { lines: [], resolve: res, reject: rej }; });
+    const command = async (line, stage, expected) => {
+      socket.write(line + '\r\n');
+      const r = await readResponse();
+      if (!expected.includes(r.code)) throw new Error(smtpFriendlyError(stage, r.code, r.text, password));
+      return r;
+    };
+    const session = {
+      user,
+      dead: false,
+      idleTimer: null,
+      isDead() { return session.dead || !socket || socket.destroyed; },
+      async send({ from, to, subject, text, html, attachments }) {
+        if (session.idleTimer) { clearTimeout(session.idleTimer); session.idleTimer = null; }
+        await command(`MAIL FROM:<${from}>`, 'mail', [250]);
+        try {
+          await command(`RCPT TO:<${to}>`, 'rcpt', [250, 251]);
+          await command('DATA', 'data', [354]);
+        } catch (e) {
+          try { await command('RSET', 'mail', [250]); } catch { session.dead = true; }
+          throw e;
+        }
+        const mime = buildMimeMessage({ from, to, subject, text, html, attachments });
+        // Dot-stuffing: linha começando com ponto ganha um ponto extra.
+        socket.write(mime.replace(/\r\n\./g, '\r\n..') + '.\r\n');
+        const r = await readResponse();
+        if (r.code !== 250) throw new Error(smtpFriendlyError('send', r.code, r.text, password));
+        // Fecha a conexão ociosa depois de 60s (lote reaproveita antes).
+        session.idleTimer = setTimeout(() => session.close(), 60000);
+        if (session.idleTimer.unref) session.idleTimer.unref();
+        return { ok: true, provider: 'yahoo' };
+      },
+      close() {
+        session.dead = true;
+        try { socket.write('QUIT\r\n'); } catch {}
+        try { socket.end(); } catch {}
+      },
+    };
+    (async () => {
+      try {
+        if (cfg.mode === 'implicit') {
+          attach(tls.connect({ host: cfg.host, port: cfg.port, servername: cfg.host }));
+          await new Promise((res, rej) => {
+            socket.once('secureConnect', res);
+            socket.once('error', rej);
+          }).catch((e) => { throw new Error(`Não foi possível conectar com segurança no servidor do Yahoo (${(e && e.code) || 'erro de rede'}).`); });
+        } else {
+          attach(net.connect({ host: cfg.host, port: cfg.port }));
+          await new Promise((res, rej) => {
+            socket.once('connect', res);
+            socket.once('error', rej);
+          }).catch((e) => { throw new Error(`Não foi possível conectar no servidor do Yahoo (${(e && e.code) || 'erro de rede'}).`); });
+        }
+        const greeting = await readResponse();
+        if (greeting.code !== 220) throw new Error(smtpFriendlyError('greeting', greeting.code, greeting.text, password));
+        await command('EHLO agora-emprestimos-vercel.vercel.app', 'ehlo', [250]);
+        if (cfg.mode === 'starttls') {
+          await command('STARTTLS', 'starttls', [220]);
+          const plain = socket;
+          plain.removeAllListeners('data');
+          attach(tls.connect({ socket: plain, servername: cfg.host }));
+          await new Promise((res, rej) => {
+            socket.once('secureConnect', res);
+            socket.once('error', rej);
+          }).catch((e) => { throw new Error(`Não foi possível ativar a criptografia com o servidor do Yahoo (${(e && e.code) || 'erro de rede'}).`); });
+          await command('EHLO agora-emprestimos-vercel.vercel.app', 'ehlo', [250]);
+        }
+        await command('AUTH LOGIN', 'auth', [334]);
+        await command(Buffer.from(user, 'utf8').toString('base64'), 'auth', [334]);
+        await command(Buffer.from(password, 'utf8').toString('base64'), 'auth', [235]);
+        if (!settled) { settled = true; resolve(session); }
+      } catch (e) {
+        fail(e);
+      }
+    })();
+  });
+}
+async function sendViaYahooSmtp(s, message) {
+  const sender = (s.email_sender || DEFAULT_BUSINESS_EMAIL).trim().toLowerCase();
+  const run = async () => {
+    if (yahooSmtpSession && (yahooSmtpSession.isDead() || yahooSmtpSession.user !== sender)) {
+      try { yahooSmtpSession.close(); } catch {}
+      yahooSmtpSession = null;
+    }
+    if (!yahooSmtpSession) yahooSmtpSession = await openYahooSmtpSession(sender, s.yahoo_app_password);
+    try {
+      return await yahooSmtpSession.send({ ...message, from: sender });
+    } catch (e) {
+      // Sessão quebrada não é reaproveitada; sem repetir o envio (a
+      // mensagem pode ter sido aceita antes da falha).
+      try { yahooSmtpSession.close(); } catch {}
+      yahooSmtpSession = null;
+      throw e;
+    }
+  };
+  const result = yahooSmtpQueue.then(run, run);
+  yahooSmtpQueue = result.catch(() => {});
+  return result;
+}
+async function sendViaBrevo(s, { to, subject, text, html, attachments }) {
+  const sender = (s.email_sender || DEFAULT_BUSINESS_EMAIL).trim();
+  const body = {
+    sender: { name: 'Agora Empréstimos', email: sender },
+    to: [{ email: String(to).trim() }],
+    subject,
+    textContent: text,
+  };
+  if (html) body.htmlContent = html;
+  // Anexo(s) em base64 (ex.: PDF do contrato), no formato do Brevo.
+  if (Array.isArray(attachments) && attachments.length) body.attachment = attachments;
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 8000);
+  try {
+    const res = await fetch(brevoBaseUrl() + '/smtp/email', {
+      method: 'POST',
+      headers: { 'api-key': s.brevo_api_key, 'Content-Type': 'application/json', Accept: 'application/json' },
+      body: JSON.stringify(body),
+      signal: ctrl.signal,
+    });
+    if (!res.ok) {
+      throw new Error(`O Brevo recusou o envio (respondeu ${res.status}). Confira a chave do Brevo e se o remetente está verificado.`);
+    }
+    return { ok: true, provider: 'brevo' };
+  } catch (e) {
+    if (e && e.name === 'AbortError') throw new Error('O Brevo demorou demais para responder (tempo esgotado). Tente de novo em instantes.');
+    throw e;
+  } finally {
+    clearTimeout(timer);
+  }
+}
 async function sendNotificationEmail({ to, subject, text, html, attachments }) {
+  let provider = null;
   try {
     if (!to || !validEmail(String(to).trim())) return { ok: false, skipped: true };
     const s = await getAppSettings();
-    if (!s || !s.brevo_api_key) return { ok: false, skipped: true };
-    const sender = (s.email_sender || DEFAULT_BUSINESS_EMAIL).trim();
-    const body = {
-      sender: { name: 'Agora Empréstimos', email: sender },
-      to: [{ email: String(to).trim() }],
-      subject,
-      textContent: text,
-    };
-    if (html) body.htmlContent = html;
-    // Anexo(s) em base64 (ex.: PDF do contrato), no formato do Brevo.
-    if (Array.isArray(attachments) && attachments.length) body.attachment = attachments;
-    const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), 8000);
-    try {
-      const res = await fetch(brevoBaseUrl() + '/smtp/email', {
-        method: 'POST',
-        headers: { 'api-key': s.brevo_api_key, 'Content-Type': 'application/json', Accept: 'application/json' },
-        body: JSON.stringify(body),
-        signal: ctrl.signal,
-      });
-      if (!res.ok) {
-        console.error(`Notificação por e-mail não enviada (Brevo respondeu ${res.status}).`);
-        return { ok: false };
-      }
-      return { ok: true };
-    } finally {
-      clearTimeout(timer);
-    }
+    const st = emailProviderState(s);
+    provider = st.provider;
+    if (!st.configured) return { ok: false, skipped: true, provider, error: emailNotConfiguredMessage(s) };
+    const message = { to: String(to).trim(), subject, text, html, attachments };
+    return provider === 'yahoo' ? await sendViaYahooSmtp(s, message) : await sendViaBrevo(s, message);
   } catch (e) {
-    console.error('Notificação por e-mail falhou:', (e && e.message) || 'erro desconhecido');
-    return { ok: false };
+    const error = (e && e.message) || 'erro desconhecido ao enviar o e-mail';
+    console.error(`Notificação por e-mail não enviada (${provider || 'sem provedor'}):`, error);
+    return { ok: false, provider, error };
   }
 }
 // Monta o e-mail a partir de parágrafos simples (texto + HTML com a
@@ -4975,9 +5293,9 @@ async function clientEmailForLoan(loan) {
   }
 }
 // E-mail de aprovação ao cliente (valor liberado + nº de parcelas, sem
-// juros/parcela/total). Marca approval_email_sent_at só quando o Brevo
-// confirma o envio; sem Brevo configurado, fica sem marca para o
-// administrador poder notificar depois pela ação retroativa.
+// juros/parcela/total). Marca approval_email_sent_at só quando o
+// provedor confirma o envio; sem e-mail configurado, fica sem marca
+// para o administrador poder notificar depois pela ação retroativa.
 async function sendApprovalEmail(app, approvedAmount, approvedInstallments) {
   if (!app || app.approval_email_sent_at) return { ok: false, alreadyNotified: true };
   const r = await notificationEmail(app.email, 'Pedido aprovado — Agora Empréstimos', [
@@ -4992,9 +5310,19 @@ async function sendApprovalEmail(app, approvedAmount, approvedInstallments) {
   return r;
 }
 function emailSettingsPublic(s) {
+  const st = emailProviderState(s);
   return {
-    configured: !!(s && s.brevo_api_key),
-    maskedKey: s && s.brevo_api_key ? maskKey(s.brevo_api_key) : null,
+    // configured/maskedKey: provedor ativo (compatibilidade com a tela).
+    configured: st.configured,
+    maskedKey: st.provider === 'yahoo'
+      ? (s && s.yahoo_app_password ? maskKey(s.yahoo_app_password) : null)
+      : (s && s.brevo_api_key ? maskKey(s.brevo_api_key) : null),
+    provider: st.provider,
+    providerLabel: st.label,
+    brevoConfigured: st.brevoConfigured,
+    maskedBrevoKey: s && s.brevo_api_key ? maskKey(s.brevo_api_key) : null,
+    yahooConfigured: st.yahooConfigured,
+    maskedYahooPassword: s && s.yahoo_app_password ? maskKey(s.yahoo_app_password) : null,
     senderEmail: (s && s.email_sender) || DEFAULT_BUSINESS_EMAIL,
     adminEmail: (s && s.email_admin) || DEFAULT_BUSINESS_EMAIL,
   };
@@ -5014,29 +5342,52 @@ route('POST', '/api/admin/email-settings', async (req, res) => {
   if (!validEmail(senderEmail)) return sendError(res, 400, 'Informe um e-mail remetente válido.');
   if (!validEmail(adminEmail)) return sendError(res, 400, 'Informe um e-mail válido para os avisos do administrador.');
   const current = await getAppSettings();
-  // Campo da chave vazio mantém a chave já salva (ela nunca é exibida
-  // de volta por completo, então não volta no formulário).
+  // Campos de credencial vazios mantêm o que já está salvo (nunca são
+  // exibidos de volta por completo, então não voltam no formulário).
   const apiKey = String(b.brevoApiKey || '').trim() || (current && current.brevo_api_key) || null;
-  if (!apiKey) return sendError(res, 400, 'Informe a chave de API do Brevo.');
-  await db.prepare(`INSERT INTO app_settings (id, brevo_api_key, email_sender, email_admin, updated_at)
-    VALUES (1, ?, ?, ?, ?)
+  // Senha de aplicativo do Yahoo: 16 letras, às vezes exibida com
+  // espaços em grupos de 4 — os espaços não fazem parte da senha.
+  const yahooPassword = String(b.yahooAppPassword || '').replace(/\s+/g, '') || (current && current.yahoo_app_password) || null;
+  let provider = String(b.provider || '').trim().toLowerCase();
+  if (provider && provider !== 'yahoo' && provider !== 'brevo') {
+    return sendError(res, 400, 'Escolha o provedor de envio: Yahoo (SMTP direto) ou Brevo.');
+  }
+  if (!provider) {
+    // Sem escolha explícita: salvou senha do Yahoo agora -> Yahoo é o
+    // padrão; senão mantém a escolha anterior (ou Brevo, se só ele).
+    provider = String(b.yahooAppPassword || '').trim() ? 'yahoo'
+      : ((current && current.email_provider) || (yahooPassword ? 'yahoo' : 'brevo'));
+  }
+  if (provider === 'yahoo' && !yahooPassword) {
+    return sendError(res, 400, 'Para enviar direto pelo Yahoo, informe a senha de aplicativo do Yahoo (gere em Segurança da conta do Yahoo → Gerar senha do aplicativo).');
+  }
+  if (provider === 'brevo' && !apiKey) {
+    return sendError(res, 400, 'Informe a chave de API do Brevo ou escolha o envio direto pelo Yahoo.');
+  }
+  await db.prepare(`INSERT INTO app_settings (id, brevo_api_key, email_sender, email_admin, email_provider, yahoo_app_password, updated_at)
+    VALUES (1, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(id) DO UPDATE SET brevo_api_key = excluded.brevo_api_key,
     email_sender = excluded.email_sender, email_admin = excluded.email_admin,
+    email_provider = excluded.email_provider, yahoo_app_password = excluded.yahoo_app_password,
     updated_at = excluded.updated_at`)
-    .run(apiKey, senderEmail, adminEmail, nowISO());
+    .run(apiKey, senderEmail, adminEmail, provider, yahooPassword, nowISO());
+  // Credencial/provedor podem ter mudado: encerra a sessão SMTP em
+  // cache para o próximo envio autenticar com os dados novos.
+  if (yahooSmtpSession) { try { yahooSmtpSession.close(); } catch {} yahooSmtpSession = null; }
   sendJSON(res, 200, { ok: true, settings: emailSettingsPublic(await getAppSettings()) });
 });
 route('POST', '/api/admin/email-settings/test', async (req, res) => {
   const a = await adminFromSession(req, res); if (!a) return;
   const s = await getAppSettings();
-  if (!s || !s.brevo_api_key) return sendError(res, 400, 'Nenhuma chave do Brevo salva. Salve a configuração antes de testar.');
+  const st = emailProviderState(s);
+  if (!st.configured) return sendError(res, 400, emailNotConfiguredMessage(s, 'antes de testar'));
   const to = s.email_admin || DEFAULT_BUSINESS_EMAIL;
   const r = await notificationEmail(to, 'E-mail de teste — Agora Empréstimos', [
     'Olá!',
-    'Este é um e-mail de teste das notificações automáticas do Agora Empréstimos. Se você recebeu esta mensagem, os avisos por e-mail estão funcionando.',
+    `Este é um e-mail de teste das notificações automáticas do Agora Empréstimos, enviado pelo provedor ${st.label}. Se você recebeu esta mensagem, os avisos por e-mail estão funcionando.`,
   ]);
-  if (!r.ok) return sendError(res, 400, 'Não foi possível enviar o e-mail de teste. Confira a chave do Brevo e se o e-mail remetente está verificado no Brevo.');
-  sendJSON(res, 200, { ok: true, sentTo: to });
+  if (!r.ok) return sendError(res, 400, `Não foi possível enviar o e-mail de teste pelo ${st.label}. ${r.error || 'Confira a configuração em Minha conta.'}`);
+  sendJSON(res, 200, { ok: true, sentTo: to, provider: st.provider, providerLabel: st.label });
 });
 // Contrato de TESTE por e-mail: envia um contrato de exemplo completo
 // (dados fictícios marcados como TESTE) para o endereço informado pelo
@@ -5049,7 +5400,8 @@ route('POST', '/api/admin/email-settings/contract-test', async (req, res) => {
   const to = String(b.email || '').trim().toLowerCase();
   if (!validEmail(to)) return sendError(res, 400, 'Informe um e-mail válido para receber o contrato de teste.');
   const s = await getAppSettings();
-  if (!s || !s.brevo_api_key) return sendError(res, 400, 'Nenhuma chave do Brevo salva. Salve a configuração das notificações por e-mail antes de enviar o contrato de teste.');
+  const st = emailProviderState(s);
+  if (!st.configured) return sendError(res, 400, emailNotConfiguredMessage(s, 'antes de enviar o contrato de teste'));
   const exampleApp = {
     id: 'TESTE',
     full_name: 'Cliente de Teste (dados fictícios)',
@@ -5080,8 +5432,8 @@ route('POST', '/api/admin/email-settings/contract-test', async (req, res) => {
     contractText,
     '----- FIM DO CONTRATO DE TESTE -----',
   ], contractPdfAttachment(exampleContract, 'contrato-teste-agora-emprestimos.pdf'));
-  if (!r.ok) return sendError(res, 400, 'Não foi possível enviar o contrato de teste. Confira a chave do Brevo e se o e-mail remetente está verificado no Brevo.');
-  sendJSON(res, 200, { ok: true, sentTo: to });
+  if (!r.ok) return sendError(res, 400, `Não foi possível enviar o contrato de teste pelo ${st.label}. ${r.error || 'Confira a configuração em Minha conta.'}`);
+  sendJSON(res, 200, { ok: true, sentTo: to, provider: st.provider, providerLabel: st.label });
 });
 
 // Notificação retroativa aos clientes já aprovados: prévia de quantos
@@ -5098,8 +5450,13 @@ async function approvedEmailNotificationPreview() {
     else if (validEmail(String(row.email || '').trim())) eligible++;
     else invalidEmail++;
   }
+  const st = emailProviderState(settings);
   return {
-    brevoConfigured: !!(settings && settings.brevo_api_key),
+    configured: st.configured,
+    provider: st.provider,
+    providerLabel: st.label,
+    // Nome antigo mantido: significa "provedor ativo configurado".
+    brevoConfigured: st.configured,
     totalApproved: rows.length,
     alreadyNotified,
     eligible,
@@ -5113,8 +5470,8 @@ route('GET', '/api/admin/approved-email-notifications', async (req, res) => {
 route('POST', '/api/admin/approved-email-notifications/send', async (req, res) => {
   const a = await adminFromSession(req, res); if (!a) return;
   const settings = await getAppSettings();
-  if (!settings || !settings.brevo_api_key) {
-    return sendError(res, 400, 'Notificações por e-mail não configuradas: salve a chave do Brevo em Minha conta antes de notificar os clientes aprovados. Nenhum e-mail foi enviado.');
+  if (!emailProviderState(settings).configured) {
+    return sendError(res, 400, emailNotConfiguredMessage(settings, 'antes de notificar os clientes aprovados'));
   }
   const rows = await db.prepare("SELECT * FROM loan_applications WHERE status = 'approved' ORDER BY id ASC").all();
   const report = { totalApproved: rows.length, sent: 0, alreadyNotified: 0, invalidEmail: 0, failed: 0 };
@@ -5151,13 +5508,13 @@ route('POST', '/api/admin/approved-email-notifications/send', async (req, res) =
 // ---- Central de e-mails do administrador (aba "9 ✉️ E-mails")
 // Envio manual, à escolha do administrador, de mensagens prontas para
 // os clientes (pendências, atrasos, pagamentos e avisos gerais), pelo
-// mesmo Brevo já configurado em Minha conta — o remetente é o e-mail
-// oficial do negócio (agoraemprestimos@yahoo.com, verificado no Brevo).
+// provedor configurado em Minha conta (Yahoo SMTP direto ou Brevo) —
+// o remetente é o e-mail oficial do negócio (agoraemprestimos@yahoo.com).
 // Nada é enviado sem o administrador escolher modelo + destinatários,
 // ver a prévia e confirmar. Os modelos NUNCA mostram juros, valor de
 // parcela ou total ao cliente (regra atual); só valor liberado,
 // vencimento e contagens quando são dados reais do cliente.
-const EMAIL_DAILY_LIMIT = 300; // plano grátis do Brevo: 300 e-mails/dia
+const EMAIL_DAILY_LIMIT = 300; // teto diário de segurança da aba E-mails (Brevo grátis: 300/dia; Yahoo também limita o envio diário)
 const EMAIL_TEMPLATES = [
   { id: 'boas-vindas', category: 'Cadastro', title: 'Boas-vindas', description: 'Receber um cliente novo no Agora Empréstimos.',
     subject: 'Bem-vindo(a) ao Agora Empréstimos, {{primeiro_nome}}!',
@@ -5422,10 +5779,13 @@ route('GET', '/api/admin/email-center', async (req, res) => {
   const settings = await getAppSettings();
   const recipients = await emailRecipients();
   const sentToday = await emailSentToday();
-  const recent = await db.prepare('SELECT batch_id, template_title, target_type, target_group, recipient_name, recipient_email, subject, status, created_at FROM email_send_log ORDER BY id DESC LIMIT 20').all();
+  const recent = await db.prepare('SELECT batch_id, template_title, target_type, target_group, recipient_name, recipient_email, subject, status, error_message, created_at FROM email_send_log ORDER BY id DESC LIMIT 20').all();
+  const st = emailProviderState(settings);
   sendJSON(res, 200, {
     ok: true,
-    configured: !!(settings && settings.brevo_api_key),
+    configured: st.configured,
+    provider: st.provider,
+    providerLabel: st.label,
     senderEmail: (settings && settings.email_sender) || DEFAULT_BUSINESS_EMAIL,
     templates: [
       ...EMAIL_TEMPLATES.map(({ id, category, title, description, subject, body }) => ({ id, category, title, description, subject, body, custom: false })),
@@ -5442,7 +5802,8 @@ route('GET', '/api/admin/email-center', async (req, res) => {
     recentSends: recent.map((x) => ({
       batchId: x.batch_id, templateTitle: x.template_title, targetType: x.target_type,
       targetGroup: x.target_group, recipientName: x.recipient_name,
-      recipientEmail: x.recipient_email, subject: x.subject, status: x.status, createdAt: x.created_at,
+      recipientEmail: x.recipient_email, subject: x.subject, status: x.status,
+      errorMessage: x.error_message || null, createdAt: x.created_at,
     })),
   });
 });
@@ -5477,15 +5838,16 @@ route('POST', '/api/admin/email-center/send', async (req, res) => {
   const b = await readBody(req);
   if (b.confirm !== true) return sendError(res, 400, 'Confirme o envio para continuar. Nenhum e-mail foi enviado.');
   const settings = await getAppSettings();
-  if (!settings || !settings.brevo_api_key) {
-    return sendError(res, 400, 'E-mail não configurado: salve a chave do Brevo em Minha conta (Notificações por e-mail) antes de enviar. Nenhum e-mail foi enviado.');
+  const st = emailProviderState(settings);
+  if (!st.configured) {
+    return sendError(res, 400, emailNotConfiguredMessage(settings, 'antes de enviar'));
   }
   const resolved = await resolveEmailTarget(b);
   if (resolved.error) return sendError(res, 400, resolved.error);
   if (!resolved.recipients.length) return sendError(res, 400, 'Nenhum destinatário com e-mail válido nessa escolha. Nenhum e-mail foi enviado.');
   const sentToday = await emailSentToday();
   if (resolved.recipients.length > Math.max(0, EMAIL_DAILY_LIMIT - sentToday)) {
-    return sendError(res, 400, `Este envio passaria do limite do Brevo grátis (${EMAIL_DAILY_LIMIT} e-mails/dia; já foram ${sentToday} hoje). Reduza os destinatários ou tente amanhã. Nenhum e-mail foi enviado.`);
+    return sendError(res, 400, `Este envio passaria do limite diário de segurança (${EMAIL_DAILY_LIMIT} e-mails/dia pelo ${st.label}; já foram ${sentToday} hoje). Reduza os destinatários ou tente amanhã. Nenhum e-mail foi enviado.`);
   }
   const batchId = newToken().slice(0, 16);
   const report = { sent: 0, failed: 0, skippedNoEmail: resolved.skippedNoEmail, recipientCount: resolved.recipients.length };
@@ -5499,7 +5861,7 @@ route('POST', '/api/admin/email-center/send', async (req, res) => {
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
       .run(batchId, resolved.template.id, resolved.template.title, resolved.targetType, resolved.targetGroup,
         r.name, r.email, r.cpf, rendered.subject, status,
-        status === 'sent' ? null : 'Brevo não confirmou o envio', todayStr(), a.admin.id, nowISO());
+        status === 'sent' ? null : ((result && result.error) || 'O provedor não confirmou o envio'), todayStr(), a.admin.id, nowISO());
   }
   await db.prepare('INSERT INTO admin_audit (action, admin_id, target_loan_id, amount, details, created_at) VALUES (?, ?, ?, ?, ?, ?)')
     .run('email_center_send', a.admin.id, null, null,

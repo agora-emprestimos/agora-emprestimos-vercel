@@ -555,6 +555,18 @@ async function initDb() {
   await db.exec(`CREATE UNIQUE INDEX pix_parcelado_payload_once
     ON pix_parcelado_uses (payload_hash)
     WHERE status IN ('awaiting_approval', 'processing', 'paid', 'pending_authorization')`);
+  // Pagamentos enviados ao cliente com comprovante Pix (pedido de Diego
+  // em 26/12/2026): URL do comprovante automático do Asaas
+  // (transactionReceiptUrl), taxa do envio, foto do comprovante anexada
+  // manualmente pelo administrador (base64 no banco, como os documentos)
+  // e data/hora da conclusão. Bancos antigos ganham as colunas aqui.
+  try { await db.exec('ALTER TABLE loan_transfers ADD COLUMN receipt_url TEXT'); } catch {}
+  try { await db.exec('ALTER TABLE loan_transfers ADD COLUMN transfer_fee REAL'); } catch {}
+  try { await db.exec('ALTER TABLE loan_transfers ADD COLUMN receipt_photo_data TEXT'); } catch {}
+  try { await db.exec('ALTER TABLE loan_transfers ADD COLUMN receipt_photo_filename TEXT'); } catch {}
+  try { await db.exec('ALTER TABLE loan_transfers ADD COLUMN receipt_photo_mimetype TEXT'); } catch {}
+  try { await db.exec('ALTER TABLE loan_transfers ADD COLUMN receipt_photo_at TEXT'); } catch {}
+  try { await db.exec('ALTER TABLE loan_transfers ADD COLUMN completed_at TEXT'); } catch {}
   await seedSupportAnswers();
   await migrateSupportAnswers();
 }
@@ -1543,28 +1555,120 @@ async function syncAsaasCustomer(data) {
     return { ok: false, error: e.message };
   }
 }
+// ------------------------------------------------ pagamentos enviados
+// Área do administrador "Pagamentos enviados ao cliente": cada envio Pix
+// (empréstimo comum ou Pix Parcelado) com status, chave mascarada, taxa e
+// comprovante — automático do Asaas (transactionReceiptUrl) ou foto
+// anexada manualmente pelo administrador. Só o administrador acessa.
+function maskDestination(destination) {
+  const raw = String(destination || '').trim();
+  const key = raw.replace(/^Pix\s+/i, '').trim();
+  if (!key) return raw;
+  if (/^QR Code\s+/i.test(key)) return raw; // Pix Parcelado: nome da loja
+  if (key.includes('@')) {
+    const [user, domain] = key.split('@');
+    return `Pix ${user.slice(0, 1)}***@${domain}`;
+  }
+  const d = digits(key);
+  if (d.length >= 10 && /^[+\d\s().-]+$/.test(key)) return `Pix •••${d.slice(-4)}`;
+  if (key.length > 8) return `Pix ${key.slice(0, 4)}•••${key.slice(-4)}`;
+  return `Pix ${key.slice(0, 1)}•••`;
+}
+function transferStatusLabel(row) {
+  const ps = String(row.provider_status || '').toUpperCase();
+  if (row.status === 'done' || ['DONE', 'CONFIRMED', 'COMPLETED'].includes(ps)) return 'done';
+  if (row.status === 'failed' || ['FAILED', 'CANCELLED', 'CANCELED'].includes(ps)) return 'failed';
+  return 'pending';
+}
+function transferPublic(row) {
+  const status = transferStatusLabel(row);
+  return {
+    id: row.id,
+    loanId: row.loan_id, loan_id: row.loan_id,
+    applicationId: row.application_id || null, application_id: row.application_id || null,
+    clientName: row.clientName || row.client_name || null,
+    clientCpf: row.clientCpf || row.client_cpf || null,
+    kind: row.method === 'pix_qrcode' ? 'pix_parcelado' : 'emprestimo',
+    amount: row.amount,
+    destination: row.destination,
+    destinationMasked: maskDestination(row.destination),
+    method: row.method,
+    provider: row.provider,
+    providerTransferId: row.provider_transfer_id || null, provider_transfer_id: row.provider_transfer_id || null,
+    providerStatus: row.provider_status || null, provider_status: row.provider_status || null,
+    status,
+    rawStatus: row.status,
+    errorMessage: row.error_message || null, error_message: row.error_message || null,
+    receiptUrl: row.receipt_url || null,
+    transferFee: row.transfer_fee === null || row.transfer_fee === undefined ? null : Number(row.transfer_fee),
+    hasReceiptPhoto: !!row.receipt_photo_data,
+    receiptPhotoFilename: row.receipt_photo_filename || null,
+    receiptPhotoAt: row.receipt_photo_at || null,
+    createdAt: row.created_at, created_at: row.created_at,
+    completedAt: row.completed_at || null,
+  };
+}
+async function sentPaymentsRows() {
+  return await db.prepare(`SELECT lt.*, l.client_name AS clientName, l.client_cpf AS clientCpf
+    FROM loan_transfers lt JOIN loans l ON l.id = lt.loan_id ORDER BY lt.id DESC`).all();
+}
+// Aplica a resposta do Asaas (GET /transfers/:id ou a criação) num envio:
+// status, comprovante automático e taxa. Nunca apaga comprovante já salvo.
+async function applyAsaasTransferData(transferId, t) {
+  if (!t) return null;
+  const status = String(t.status || '').toUpperCase();
+  const done = ['DONE', 'CONFIRMED', 'COMPLETED'].includes(status);
+  const failed = ['FAILED', 'CANCELLED', 'CANCELED'].includes(status);
+  const feeRaw = t.transferFee !== undefined ? t.transferFee : t.fee;
+  const fee = feeRaw === undefined || feeRaw === null || !Number.isFinite(Number(feeRaw)) ? null : round2(Number(feeRaw));
+  await db.prepare(`UPDATE loan_transfers SET
+      provider_status = COALESCE(NULLIF(?, ''), provider_status),
+      receipt_url = COALESCE(?, receipt_url),
+      transfer_fee = COALESCE(?, transfer_fee),
+      status = CASE WHEN ? THEN 'done' WHEN ? THEN 'failed' ELSE status END,
+      completed_at = CASE WHEN ? THEN COALESCE(completed_at, ?) ELSE completed_at END
+    WHERE id = ?`)
+    .run(status, t.transactionReceiptUrl || null, fee, done ? 1 : 0, failed ? 1 : 0, done ? 1 : 0, nowISO(), transferId);
+  // Pix Parcelado aguardando autorização: se o Asaas concluiu, o uso
+  // também passa a pago (sem duplicar nada).
+  if (done) {
+    const row = await db.prepare('SELECT loan_id FROM loan_transfers WHERE id = ?').get(transferId);
+    if (row && row.loan_id) {
+      await db.prepare("UPDATE pix_parcelado_uses SET status = 'paid', provider_status = ?, updated_at = ? WHERE loan_id = ? AND status = 'pending_authorization'")
+        .run(status, nowISO(), row.loan_id);
+    }
+  }
+  return await db.prepare(`SELECT lt.*, l.client_name AS clientName, l.client_cpf AS clientCpf
+    FROM loan_transfers lt JOIN loans l ON l.id = lt.loan_id WHERE lt.id = ?`).get(transferId);
+}
 async function attemptDisbursement(loan, app) {
   const settings = await getAsaasSettings();
   // O depósito é só via chave Pix: sem chave Pix não há envio.
   const dest = app.pix_key ? `Pix ${app.pix_key}` : 'Chave Pix não informada';
   const insert = db.prepare(`INSERT INTO loan_transfers
-    (loan_id, application_id, amount, destination, method, provider, provider_transfer_id, provider_status, status, error_message, created_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
+    (loan_id, application_id, amount, destination, method, provider, provider_transfer_id, provider_status, status, error_message, created_at, receipt_url, transfer_fee, completed_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
   if (!settings || !settings.api_key) {
     await insert.run(loan.id, app.id, loan.amount, dest, 'pix',
-      'local', null, null, 'pending', 'Asaas não conectado: envio ainda não feito pelo Asaas. Conecte o Asaas na aba Asaas e use “Enviar pelo Asaas” neste envio, ou faça a transferência por fora e acompanhe por aqui.', nowISO());
+      'local', null, null, 'pending', 'Asaas não conectado: envio ainda não feito pelo Asaas. Conecte o Asaas na aba Asaas e use “Enviar pelo Asaas” neste envio, ou faça a transferência por fora e acompanhe por aqui.', nowISO(), null, null, null);
     return { ok: false, pending: true };
   }
   try {
     if (!app.pix_key) throw new Error('Informe a chave Pix do cliente para o envio.');
     const body = { value: loan.amount, pixAddressKey: app.pix_key, pixKeyType: pixKeyType(app.pix_key) };
     const tr = await asaasRequest(settings, 'POST', '/transfers', body);
+    const trStatus = String(tr.status || 'PENDING').toUpperCase();
+    const trDone = ['DONE', 'CONFIRMED', 'COMPLETED'].includes(trStatus);
+    const feeRaw = tr.transferFee !== undefined ? tr.transferFee : tr.fee;
     await insert.run(loan.id, app.id, loan.amount, dest, 'pix', 'asaas',
-      tr.id || null, tr.status || 'PENDING', 'pending', null, nowISO());
-    return { ok: true, providerTransferId: tr.id, status: tr.status };
+      tr.id || null, trStatus, trDone ? 'done' : 'pending', null, nowISO(),
+      tr.transactionReceiptUrl || null,
+      feeRaw === undefined || feeRaw === null || !Number.isFinite(Number(feeRaw)) ? null : round2(Number(feeRaw)),
+      trDone ? nowISO() : null);
+    return { ok: true, providerTransferId: tr.id, status: tr.status, receiptUrl: tr.transactionReceiptUrl || null };
   } catch (e) {
     await insert.run(loan.id, app.id, loan.amount, dest, 'pix',
-      'asaas', null, null, 'failed', `O Asaas recusou a operação: ${e.message}`, nowISO());
+      'asaas', null, null, 'failed', `O Asaas recusou a operação: ${e.message}`, nowISO(), null, null, null);
     return { ok: false, error: e.message };
   }
 }
@@ -2513,6 +2617,11 @@ async function buildCustomerOverview(cpfRaw) {
     },
     limit: clientRow ? { clientId: clientRow.id, amount: clientRow.limit_amount, approvedStatus: clientRow.approved_status } : null,
     pixParcelado: await pixParceladoState(cpf),
+    // Pagamentos Pix enviados a este cliente (com comprovante), para a
+    // ficha do administrador. Só administrador vê (overview é admin).
+    sentPayments: (await db.prepare(`SELECT lt.*, l.client_name AS clientName, l.client_cpf AS clientCpf
+      FROM loan_transfers lt JOIN loans l ON l.id = lt.loan_id
+      WHERE l.client_cpf = ? ORDER BY lt.id DESC`).all(cpf)).map(transferPublic),
   };
 }
 
@@ -4151,8 +4260,9 @@ route('GET', '/api/applications', async (req, res) => {
       approvalEmailSentAt: x.approval_email_sent_at || null,
       rejectionReason: x.rejection_reason || null,
       transfer: t ? {
-        status: t.status, provider: t.provider, providerStatus: t.provider_status,
+        id: t.id, status: transferStatusLabel(t), rawStatus: t.status, provider: t.provider, providerStatus: t.provider_status,
         errorMessage: t.error_message, amount: t.amount, createdAt: t.created_at,
+        receiptUrl: t.receipt_url || null, hasReceiptPhoto: !!t.receipt_photo_data,
       } : null,
     };
   });
@@ -4169,7 +4279,8 @@ route('GET', '/api/application/:id', async (req, res, params) => {
   const a = await adminFromSession(req, res); if (!a) return;
   const app = await db.prepare('SELECT * FROM loan_applications WHERE id = ?').get(params.id);
   if (!app) return sendError(res, 404, 'Pedido não encontrado.');
-  const transfers = await db.prepare('SELECT * FROM loan_transfers WHERE application_id = ? ORDER BY id DESC').all(app.id);
+  const transfers = (await db.prepare(`SELECT lt.*, l.client_name AS clientName, l.client_cpf AS clientCpf
+    FROM loan_transfers lt JOIN loans l ON l.id = lt.loan_id WHERE lt.application_id = ? ORDER BY lt.id DESC`).all(app.id)).map(transferPublic);
   sendJSON(res, 200, {
     ok: true,
     application: {
@@ -4388,7 +4499,8 @@ route('GET', '/api/loan/:id', async (req, res, params) => {
   const loan = await db.prepare('SELECT * FROM loans WHERE id = ?').get(params.id);
   if (!loan) return sendError(res, 404, 'Empréstimo não encontrado.');
   const payments = await db.prepare('SELECT * FROM payments WHERE loan_id = ? ORDER BY paid_at DESC').all(loan.id);
-  const transfers = await db.prepare('SELECT * FROM loan_transfers WHERE loan_id = ? ORDER BY id DESC').all(loan.id);
+  const transfers = (await db.prepare(`SELECT lt.*, l.client_name AS clientName, l.client_cpf AS clientCpf
+    FROM loan_transfers lt JOIN loans l ON l.id = lt.loan_id WHERE lt.loan_id = ? ORDER BY lt.id DESC`).all(loan.id)).map(transferPublic);
   sendJSON(res, 200, { ok: true, loan: await loanSummary(loan), payments, transfers });
 });
 
@@ -4956,12 +5068,16 @@ route('POST', '/api/admin/pix-parcelado/:id/review', async (req, res, params) =>
     .run(useStatus, loanId, (asaasResult && asaasResult.id) || null, providerStatus, nowISO(), use.id);
   await db.prepare("INSERT INTO cash_entries (type, amount, method, description, date, loan_id, created_at) VALUES ('out', ?, 'Pix QR Code', ?, ?, ?, ?)")
     .run(amount, `Pix Parcelado — compra de ${c.name} em ${use.receiver_name}`, todayStr(), loanId, nowISO());
+  const ppFeeRaw = asaasResult && (asaasResult.transferFee !== undefined ? asaasResult.transferFee : asaasResult.fee);
   await db.prepare(`INSERT INTO loan_transfers
-    (loan_id, application_id, amount, destination, method, provider, provider_transfer_id, provider_status, status, error_message, created_at)
-    VALUES (?, NULL, ?, ?, 'pix_qrcode', 'asaas', ?, ?, ?, ?, ?)`)
+    (loan_id, application_id, amount, destination, method, provider, provider_transfer_id, provider_status, status, error_message, created_at, receipt_url, transfer_fee, completed_at)
+    VALUES (?, NULL, ?, ?, 'pix_qrcode', 'asaas', ?, ?, ?, ?, ?, ?, ?, ?)`)
     .run(loanId, amount, `Pix QR Code ${use.receiver_name}`, (asaasResult && asaasResult.id) || null,
       providerStatus, done ? 'done' : 'pending_authorization',
-      done ? null : 'Aguardando autorização de evento crítico no aplicativo do Asaas.', nowISO());
+      done ? null : 'Aguardando autorização de evento crítico no aplicativo do Asaas.', nowISO(),
+      (asaasResult && asaasResult.transactionReceiptUrl) || null,
+      ppFeeRaw === undefined || ppFeeRaw === null || !Number.isFinite(Number(ppFeeRaw)) ? null : round2(Number(ppFeeRaw)),
+      done ? nowISO() : null);
   await db.prepare('INSERT INTO admin_audit (action, admin_id, target_loan_id, amount, details, created_at) VALUES (?, ?, ?, ?, ?, ?)')
     .run(done ? 'pix_parcelado_paid' : 'pix_parcelado_pending_authorization', a.admin.id, loanId, amount,
       `Pix Parcelado de ${c.name} aprovado pelo administrador: ${fmtBRL(amount)} para ${use.receiver_name} em ${installments}x de ${fmtBRL(installment)} (total ${fmtBRL(total)}). Asaas: ${providerStatus}.`, nowISO());
@@ -6710,7 +6826,7 @@ async function adminLiveSummary() {
   const pendingCharges = await count("SELECT COUNT(*) AS n FROM installment_charges WHERE provider = 'asaas' AND UPPER(COALESCE(provider_status,'PENDING')) IN ('PENDING','OVERDUE')");
   const overdueCharges = await count("SELECT COUNT(*) AS n FROM installment_charges WHERE provider = 'asaas' AND UPPER(COALESCE(provider_status,'')) = 'OVERDUE'");
   const failedTransfers = await count("SELECT COUNT(*) AS n FROM loan_transfers WHERE status = 'failed'");
-  const pendingTransfers = await count("SELECT COUNT(*) AS n FROM loan_transfers WHERE status = 'pending'");
+  const pendingTransfers = await count("SELECT COUNT(*) AS n FROM loan_transfers WHERE status IN ('pending', 'pending_authorization')");
   const clients = await count('SELECT COUNT(*) AS n FROM clients');
   const latestPayment = await db.prepare('SELECT MAX(id) AS id FROM payments').get();
   const latestCash = await db.prepare('SELECT MAX(id) AS id FROM cash_entries').get();
@@ -6856,9 +6972,106 @@ route('GET', '/api/asaas-charges', async (req, res) => {
 
 route('GET', '/api/asaas-transfers', async (req, res) => {
   const a = await adminFromSession(req, res); if (!a) return;
-  const transfers = await db.prepare(`SELECT lt.*, l.client_name AS clientName FROM loan_transfers lt
-    JOIN loans l ON l.id = lt.loan_id ORDER BY lt.id DESC`).all();
-  sendJSON(res, 200, { ok: true, transfers });
+  sendJSON(res, 200, { ok: true, transfers: (await sentPaymentsRows()).map(transferPublic) });
+});
+
+// ---- Pagamentos enviados ao cliente (aba Enviados, só administrador)
+route('GET', '/api/admin/sent-payments', async (req, res) => {
+  const a = await adminFromSession(req, res); if (!a) return;
+  const url = new URL(req.url, 'http://localhost');
+  const q = String(url.searchParams.get('q') || '').trim().toLowerCase();
+  const qDigits = digits(q);
+  const statusFilter = String(url.searchParams.get('status') || '').trim();
+  const all = (await sentPaymentsRows()).map(transferPublic);
+  const monthStart = todayStr().slice(0, 8) + '01';
+  const summary = {
+    monthTotal: round2(all.filter((t) => t.status === 'done' && String(t.completedAt || t.createdAt).slice(0, 10) >= monthStart)
+      .reduce((sum, t) => sum + Number(t.amount || 0), 0)),
+    monthCount: all.filter((t) => t.status === 'done' && String(t.completedAt || t.createdAt).slice(0, 10) >= monthStart).length,
+    pendingCount: all.filter((t) => t.status === 'pending').length,
+    pendingTotal: round2(all.filter((t) => t.status === 'pending').reduce((sum, t) => sum + Number(t.amount || 0), 0)),
+    failedCount: all.filter((t) => t.status === 'failed').length,
+    doneCount: all.filter((t) => t.status === 'done').length,
+    withoutReceipt: all.filter((t) => t.status === 'done' && !t.receiptUrl && !t.hasReceiptPhoto).length,
+  };
+  const transfers = all.filter((t) => {
+    if (statusFilter && statusFilter !== 'all' && t.status !== statusFilter) return false;
+    if (!q) return true;
+    return String(t.clientName || '').toLowerCase().includes(q)
+      || (qDigits && digits(t.clientCpf).includes(qDigits))
+      || String(t.destination || '').toLowerCase().includes(q)
+      || String(t.loanId) === q || String(t.id) === q
+      || (t.applicationId && String(t.applicationId) === q);
+  });
+  sendJSON(res, 200, { ok: true, transfers, summary });
+});
+
+// Busca o comprovante automático de um envio antigo direto no Asaas
+// (GET /transfers/:id) e guarda a transactionReceiptUrl + taxa.
+route('POST', '/api/admin/sent-payments/:id/fetch-receipt', async (req, res, params) => {
+  const a = await adminFromSession(req, res); if (!a) return;
+  const row = await db.prepare('SELECT * FROM loan_transfers WHERE id = ?').get(params.id);
+  if (!row) return sendError(res, 404, 'Pagamento enviado não encontrado.');
+  if (row.provider !== 'asaas' || !row.provider_transfer_id) {
+    return sendError(res, 400, 'Este envio não foi feito pelo Asaas, então não há comprovante automático. Anexe a foto do comprovante Pix.');
+  }
+  const s = await getAsaasSettings();
+  if (!s || !s.api_key) return sendError(res, 400, 'Asaas não conectado. Conecte a chave na aba Asaas para buscar o comprovante.');
+  let t;
+  try { t = await asaasRequest(s, 'GET', `/transfers/${row.provider_transfer_id}`); }
+  catch (e) { return sendError(res, 400, `Não consegui consultar o envio no Asaas: ${e.message}`); }
+  const updated = await applyAsaasTransferData(row.id, t);
+  const pub = transferPublic(updated);
+  sendJSON(res, 200, {
+    ok: true, transfer: pub,
+    message: pub.receiptUrl
+      ? 'Comprovante do Asaas encontrado e guardado.'
+      : 'O Asaas ainda não disponibilizou o comprovante deste envio. Anexe a foto do comprovante Pix ou tente de novo depois que o envio concluir.',
+  });
+});
+
+// Foto do comprovante anexada manualmente (até 3 MB, imagem ou PDF).
+route('POST', '/api/admin/sent-payments/:id/receipt-photo', async (req, res, params) => {
+  const a = await adminFromSession(req, res); if (!a) return;
+  const b = await readBody(req);
+  const row = await db.prepare(`SELECT lt.*, l.client_name AS clientName FROM loan_transfers lt
+    JOIN loans l ON l.id = lt.loan_id WHERE lt.id = ?`).get(params.id);
+  if (!row) return sendError(res, 404, 'Pagamento enviado não encontrado.');
+  let photo;
+  try { photo = saveUpload(b.photo, 'Foto do comprovante Pix', { allowPdf: true }); }
+  catch (e) { return sendError(res, 400, e.message); }
+  if (!photo) return sendError(res, 400, 'Escolha a foto do comprovante Pix (imagem ou PDF de até 3 MB).');
+  await db.prepare(`UPDATE loan_transfers SET receipt_photo_data = ?, receipt_photo_filename = ?,
+      receipt_photo_mimetype = ?, receipt_photo_at = ? WHERE id = ?`)
+    .run(photo.data, photo.filename, photo.mimetype, nowISO(), row.id);
+  await db.prepare('INSERT INTO admin_audit (action, admin_id, target_loan_id, amount, details, created_at) VALUES (?, ?, ?, ?, ?, ?)')
+    .run(row.receipt_photo_data ? 'sent_payment_receipt_photo_replaced' : 'sent_payment_receipt_photo_attached',
+      a.admin.id, row.loan_id, row.amount,
+      `Foto do comprovante Pix ${row.receipt_photo_data ? 'trocada' : 'anexada'} no pagamento enviado #${row.id} (${fmtBRL(row.amount)} para ${row.clientName}, empréstimo #${row.loan_id}). Arquivo: ${photo.filename}.`, nowISO());
+  const updated = await db.prepare(`SELECT lt.*, l.client_name AS clientName, l.client_cpf AS clientCpf
+    FROM loan_transfers lt JOIN loans l ON l.id = lt.loan_id WHERE lt.id = ?`).get(row.id);
+  sendJSON(res, 200, { ok: true, transfer: transferPublic(updated) });
+});
+route('DELETE', '/api/admin/sent-payments/:id/receipt-photo', async (req, res, params) => {
+  const a = await adminFromSession(req, res); if (!a) return;
+  const row = await db.prepare(`SELECT lt.*, l.client_name AS clientName FROM loan_transfers lt
+    JOIN loans l ON l.id = lt.loan_id WHERE lt.id = ?`).get(params.id);
+  if (!row) return sendError(res, 404, 'Pagamento enviado não encontrado.');
+  if (!row.receipt_photo_data) return sendError(res, 400, 'Este pagamento não tem foto de comprovante anexada.');
+  await db.prepare(`UPDATE loan_transfers SET receipt_photo_data = NULL, receipt_photo_filename = NULL,
+      receipt_photo_mimetype = NULL, receipt_photo_at = NULL WHERE id = ?`).run(row.id);
+  await db.prepare('INSERT INTO admin_audit (action, admin_id, target_loan_id, amount, details, created_at) VALUES (?, ?, ?, ?, ?, ?)')
+    .run('sent_payment_receipt_photo_removed', a.admin.id, row.loan_id, row.amount,
+      `Foto do comprovante Pix removida do pagamento enviado #${row.id} (${fmtBRL(row.amount)} para ${row.clientName}, empréstimo #${row.loan_id}).`, nowISO());
+  const updated = await db.prepare(`SELECT lt.*, l.client_name AS clientName, l.client_cpf AS clientCpf
+    FROM loan_transfers lt JOIN loans l ON l.id = lt.loan_id WHERE lt.id = ?`).get(row.id);
+  sendJSON(res, 200, { ok: true, transfer: transferPublic(updated) });
+});
+route('GET', '/api/admin/sent-payments/:id/receipt-photo', async (req, res, params) => {
+  const a = await adminFromSession(req, res); if (!a) return;
+  const row = await db.prepare('SELECT * FROM loan_transfers WHERE id = ?').get(params.id);
+  if (!row || !row.receipt_photo_data) return sendError(res, 404, 'Nenhuma foto de comprovante anexada neste pagamento.');
+  sendFile(res, row.receipt_photo_data, row.receipt_photo_mimetype, row.receipt_photo_filename || 'comprovante-pix');
 });
 
 route('POST', '/api/send-transfer', async (req, res) => {
@@ -6965,20 +7178,23 @@ route('POST', '/api/sync-asaas-transfers', async (req, res) => {
   const a = await adminFromSession(req, res); if (!a) return;
   const s = await getAsaasSettings();
   if (!s || !s.api_key) return sendError(res, 400, 'Asaas não conectado.');
-  const pending = await db.prepare("SELECT * FROM loan_transfers WHERE provider = 'asaas' AND status = 'pending' AND provider_transfer_id IS NOT NULL").all();
-  let done = 0;
+  // Pendentes (inclui aguardando autorização) + concluídos ainda sem
+  // comprovante automático: a sincronização guarda a
+  // transactionReceiptUrl e a taxa de cada envio.
+  const pending = await db.prepare(`SELECT * FROM loan_transfers WHERE provider = 'asaas'
+    AND provider_transfer_id IS NOT NULL
+    AND (status IN ('pending', 'pending_authorization') OR (status = 'done' AND receipt_url IS NULL))`).all();
+  let done = 0, receipts = 0;
   for (const tr of pending) {
     try {
       const t = await asaasRequest(s, 'GET', `/transfers/${tr.provider_transfer_id}`);
-      const status = (t.status || '').toUpperCase();
-      await db.prepare('UPDATE loan_transfers SET provider_status = ? WHERE id = ?').run(status, tr.id);
-      if (status === 'DONE' || status === 'CONFIRMED' || status === 'COMPLETED') {
-        await db.prepare("UPDATE loan_transfers SET status = 'done' WHERE id = ?").run(tr.id);
-        done++;
-      }
+      const wasDone = tr.status === 'done';
+      const updated = await applyAsaasTransferData(tr.id, t);
+      if (!wasDone && updated && updated.status === 'done') done++;
+      if (!tr.receipt_url && updated && updated.receipt_url) receipts++;
     } catch { /* mantém pendente */ }
   }
-  sendJSON(res, 200, { ok: true, checked: pending.length, done });
+  sendJSON(res, 200, { ok: true, checked: pending.length, done, receipts });
 });
 
 async function syncAllCustomers() {

@@ -6920,7 +6920,7 @@ async function buildChargeEmail(recipient, { loanId = null } = {}) {
       ? `Sua parcela vence hoje — pague via Pix, ${firstName}`
       : `Cobrança Pix — ${installmentsText} vence em ${fmtDateBR(c.originalDueDate)}, ${firstName}`;
   const keyLine = c.receivePixKey
-    ? `Chave Pix para pagamento (copiar e colar): ${c.receivePixKey} — no app do seu banco, toque em Pix → Pagar com chave, cole a chave, confira o recebedor e pague o valor exato de ${fmtBRL(c.amount)}.`
+    ? `🔑 Chave Pix aleatória para pagamento: ${c.receivePixKey} — no app do seu banco, toque em Pix → Pagar com chave, cole a chave, confira o recebedor e pague o valor exato de ${fmtBRL(c.amount)}. Você também pode ler o QR Code desta cobrança.`
     : null;
   const paragraphs = [
     `Olá, ${firstName}!`,
@@ -6935,31 +6935,28 @@ async function buildChargeEmail(recipient, { loanId = null } = {}) {
     ...(c.lateInterestAmount > 0.005
       ? ['Esse é o valor atualizado para pagamento hoje. Pagando hoje, você regulariza pelo valor acima; a partir de amanhã o valor pode mudar.']
       : []),
-    'Pix copia-e-cola (copie o código inteiro e cole no app do seu banco, em Pix → Pix copia e cola):',
-    c.code,
     ...(keyLine ? [keyLine] : []),
-    'O QR Code para pagamento vai anexado a este e-mail (qr-code-pix) e também aparece na aba "Minhas parcelas" do site.',
+    'O QR Code para pagamento vai neste e-mail e anexado (qr-code-pix). Confira o recebedor e o valor exato antes de confirmar.',
     'Se já pagou, desconsidere este aviso e guarde o comprovante. Se estiver com dificuldade para pagar, fale com a gente pelo atendimento no site — queremos ajudar você a ficar em dia.',
   ];
   const text = [...paragraphs, `Acesse o site: ${SITE_URL}`, 'Agora Empréstimos'].join('\n\n');
-  const qrImg = c.pixQrCodeImage
-    ? `<p style="text-align:center"><img src="${c.pixQrCodeImage}" alt="QR Code Pix para pagamento" width="240" height="240" style="background:#fff;border:1px solid #ddd;border-radius:12px;padding:10px"></p>`
-    : '';
+  const qrImg = `<p style="text-align:center"><img src="${SITE_URL}/qr-pix-chave-aleatoria.png" alt="QR Code Pix para pagamento" width="240" height="240" style="background:#fff;border:1px solid #ddd;border-radius:12px;padding:10px"></p>`;
+  const highlight = `<div style="background:#eaf6ec;border:2px solid #1d7a3a;border-radius:12px;padding:14px;text-align:center;margin:14px 0">
+    <div style="font-size:14px;color:#14532d">Valor exato a pagar</div>
+    <div style="font-size:32px;font-weight:bold;color:#14532d">${fmtBRL(c.amount)}</div>
+    ${c.receivePixKey ? `<div style="font-size:14px;margin-top:8px">🔑 Chave Pix aleatória<br><strong style="word-break:break-all">${escapeHtml(c.receivePixKey)}</strong></div>` : ''}
+  </div>`;
   const html = '<div style="font-family:Arial,Helvetica,sans-serif;font-size:15px;line-height:1.5;color:#1a1a1a">'
-    + paragraphs.map((p) => (p === c.code
-      ? `<p style="word-break:break-all;background:#f2f7f2;border:1px solid #cfe3d2;border-radius:10px;padding:12px;font-family:monospace;font-size:13px">${escapeHtml(p)}</p>`
-      : `<p>${escapeHtml(p)}</p>`)).join('')
+    + paragraphs.map((p) => `<p>${escapeHtml(p)}</p>`).join('')
+    + highlight
     + qrImg
-    + `<p><a href="${SITE_URL}">Acessar o site do Agora Empréstimos</a></p>`
+    + `<p>Site atualizado: <a href="${SITE_URL}">${SITE_URL}</a></p>`
     + '<p>Agora Empréstimos</p></div>';
-  // QR Code anexado: imagem do Asaas (PNG) ou SVG gerado pelo app.
+  // QR Code da chave aleatória anexado (imagem enviada pelo Diego).
   let attachments;
-  if (c.pixQrImage) {
-    attachments = [{ name: 'qr-code-pix.png', content: String(c.pixQrImage).replace(/^data:image\/png;base64,/, '') }];
-  } else if (c.pixQrCodeImage && c.pixQrCodeImage.startsWith('data:image/svg+xml')) {
-    const svg = decodeURIComponent(c.pixQrCodeImage.split(',').slice(1).join(','));
-    attachments = [{ name: 'qr-code-pix.svg', content: Buffer.from(svg, 'utf8').toString('base64') }];
-  }
+  try {
+    attachments = [{ name: 'qr-code-pix.png', content: fs.readFileSync(path.join(PUBLIC_DIR, 'qr-pix-chave-aleatoria.png')).toString('base64') }];
+  } catch { attachments = undefined; }
   return {
     subject, text, html, attachments, paragraphs,
     charge: {

@@ -4294,8 +4294,6 @@ async function renderAdminAccount(body) {
       <input name="senderEmail" type="email" value="${esc(es.senderEmail || 'agoraemprestimos@yahoo.com')}" required>
       <label>E-mail do administrador para receber os avisos</label>
       <input name="adminEmail" type="email" value="${esc(es.adminEmail || 'agoraemprestimos@yahoo.com')}" required>
-      <label>Sua senha de administrador (para salvar)</label>
-      <input name="adminPassword" type="password" required>
       <div class="row" style="margin-top:14px">
         <button class="btn" type="submit">Salvar notificações</button>
         <button class="btn ghost" type="button" id="btn-email-test">Enviar e-mail de teste</button>

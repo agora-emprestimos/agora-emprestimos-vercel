@@ -3100,6 +3100,7 @@ async function renderAdminLoans(body) {
       </div>
       <p class="small">Pago ${BRL(l.paid)} · restante ${BRL(l.remaining)} · total ${BRL(l.total_to_pay)}</p>
       <div class="row"><button class="btn sm" data-loan="${l.id}">Detalhes e pagamentos</button>
+        ${l.status === 'active' && l.remaining > 0.005 ? `<button class="btn sm" data-charge-loan="${l.id}" data-charge-cpf="${esc(l.client_cpf || '')}" data-charge-name="${esc(l.client_name)}">✉️ Enviar cobrança por e-mail</button>` : ''}
         ${whatsappButtonHTML(l.clientPhone, { name: l.client_name, settled: l.status === 'paid', ...installmentWhatsappCtx(l.installmentsDetail) })}
         ${l.status === 'active' ? `<button class="btn ghost sm" data-cancel-loan="${l.id}">Cancelar empréstimo</button>` : ''}
         <button class="btn danger sm" data-delete-loan="${l.id}">Excluir empréstimo</button></div>
@@ -3109,6 +3110,7 @@ async function renderAdminLoans(body) {
   ${(audit.audit || []).length === 0 ? '<p class="small">Nenhum cancelamento ou exclusão registrado.</p>' : audit.audit.map((x) => `<p class="small">${new Date(x.created_at).toLocaleString('pt-BR')} · ${esc(x.adminName || 'Cliente')} · ${{ cancel_loan: 'Cancelou', delete_loan: 'Excluiu', delete_client: 'Excluiu cliente', approval_awaiting_acceptance: 'Aprovou aguardando aceite do cliente', client_acceptance: 'Cliente aceitou o valor', client_declined_counteroffer: 'Cliente recusou a contraproposta', refund_requested: 'Cliente pediu devolução', refund_approved: 'Aprovou e estornou', refund_failed: 'Estorno falhou', refund_rejected: 'Recusou devolução', application_rejected: 'Recusou o pedido', credit_check: 'Consultou Serasa', credit_check_result: 'Registrou resultado da consulta Serasa', contract_signed: 'Assinou o contrato', client_email_changed: 'Trocou o e-mail', client_email_recovered: 'Recuperou o e-mail' }[x.action] || x.action} ${x.target_loan_id ? 'o empréstimo #' + x.target_loan_id : ''} (${BRL(x.amount || 0)})${x.details ? ' · ' + esc(x.details) : ''}</p>`).join('')}
   </div>`;
   $$('[data-loan]', body).forEach((b) => b.onclick = () => openLoanDetail(Number(b.dataset.loan)));
+  $$('[data-charge-loan]', body).forEach((b) => b.onclick = () => openChargeEmailModal({ cpf: b.dataset.chargeCpf, loanId: Number(b.dataset.chargeLoan), name: b.dataset.chargeName }));
   $$('[data-cancel-loan]', body).forEach((b) => b.onclick = async () => {
     if (!confirm('Cancelar este empréstimo? As cobranças futuras param, mas o registro fica no histórico.')) return;
     try { await api('/api/cancel-loan', { method: 'POST', body: JSON.stringify({ loanId: Number(b.dataset.cancelLoan) }) }); showOk('Empréstimo cancelado.'); renderAdmin($('#app')); }
@@ -3999,6 +4001,19 @@ async function renderAdminEmails(body) {
     </div>` : '<p class="small">Escolha o modelo e quem recebe, depois toque em "Ver prévia" para conferir a mensagem antes de enviar.</p>';
   const recent = data.recentSends || [];
   body.innerHTML = `
+  <div class="card"><h2>👥 Opções de clientes</h2>
+    <p class="small">Escolha um cliente para enviar a cobrança com Pix direto, ou marque o cliente para usar nos modelos de mensagem abaixo.</p>
+    <input id="email-client-options-search" type="search" placeholder="🔎 Buscar cliente por nome, CPF ou e-mail…" autocomplete="off">
+    <div id="email-client-options" style="max-height:300px;overflow:auto;margin-top:8px">
+      ${clients.map((c) => `<div data-client-option="${esc((c.name + ' ' + c.cpf + ' ' + (c.email || '')).toLowerCase())}" style="display:flex;justify-content:space-between;gap:8px;align-items:center;padding:8px 4px;border-bottom:1px solid var(--border)">
+        <span><strong>${esc(c.name)}</strong><br><span class="small">CPF ${esc(fmtCPF(c.cpf))} · ${c.email ? esc(c.email) : 'sem e-mail cadastrado'}</span></span>
+        <span class="row">
+          <button class="btn sm" type="button" data-client-charge="${esc(c.cpf)}" data-client-name="${esc(c.name)}" ${c.email ? '' : 'disabled'}>✉️ Enviar cobrança por e-mail</button>
+          <button class="btn ghost sm" type="button" data-client-select="${esc(c.cpf)}">Usar nos modelos</button>
+        </span>
+      </div>`).join('') || '<p class="small">Nenhum cliente cadastrado ainda.</p>'}
+    </div>
+  </div>
   <div class="card"><h2>✉️ E-mails para clientes</h2><div id="msg2"></div>
     <p class="small">Mensagens prontas para você enviar quando quiser: pendências, atrasos, pagamentos e avisos. São 25 modelos prontos (mais os seus, se salvar) ou crie uma mensagem personalizada — escolha, escolha quem recebe, confira a prévia e confirme. Nada é enviado sem a sua confirmação. O envio sai do e-mail oficial do negócio (${esc(data.senderEmail || '')}) pelo ${esc(data.providerLabel || 'provedor configurado em Minha conta')}. Hoje: ${data.sentToday}/${data.dailyLimit} e-mails enviados (limite diário de segurança).</p>
     ${data.configured ? '' : `<div class="err">E-mail ainda não configurado: salve a senha de aplicativo do Gmail (recomendado), as chaves do Mailjet, a senha do Yahoo ou a chave do Brevo em <strong>Minha conta → Notificações por e-mail</strong> para poder enviar. <button class="btn ghost sm" type="button" id="btn-go-email-settings">Ir para Minha conta</button></div>`}
@@ -4083,6 +4098,18 @@ async function renderAdminEmails(body) {
     ${recent.length ? recent.map((x) => `<p class="small">${new Date(x.createdAt).toLocaleString('pt-BR')} · <strong>${esc(x.templateTitle)}</strong> → ${esc(x.recipientName || '')} (${esc(x.recipientEmail || '')}) · ${x.status === 'sent' ? '<span class="badge synced">enviado</span>' : `<span class="badge failed">falhou</span>${x.errorMessage ? `<br><span class="err" style="display:inline-block;margin-top:4px">${esc(x.errorMessage)}</span>` : ''}`}</p>`).join('') : '<p class="small">Nenhum e-mail enviado por esta aba ainda.</p>'}
   </div>`;
   const msg = (html) => { const m = $('#email-center-msg'); if (m) m.innerHTML = html; };
+  const optSearch = $('#email-client-options-search');
+  if (optSearch) optSearch.oninput = (e) => {
+    const q = e.target.value.trim().toLowerCase();
+    $$('[data-client-option]', body).forEach((row) => { row.style.display = !q || row.dataset.clientOption.includes(q) || onlyDigits(row.dataset.clientOption).includes(onlyDigits(q)) ? 'flex' : 'none'; });
+  };
+  $$('[data-client-charge]', body).forEach((b) => b.onclick = () => openChargeEmailModal({ cpf: b.dataset.clientCharge, name: b.dataset.clientName }));
+  $$('[data-client-select]', body).forEach((b) => b.onclick = () => {
+    state.emailTargetType = 'client';
+    if (!state.emailClientCpfs.includes(b.dataset.clientSelect)) state.emailClientCpfs = [...state.emailClientCpfs, b.dataset.clientSelect];
+    clearPreview(); renderAdminEmails(body);
+    showOk('Cliente marcado nos modelos abaixo. Escolha o modelo e veja a prévia.');
+  });
   const goSettings = $('#btn-go-email-settings');
   if (goSettings) goSettings.onclick = () => goAdminTab('minha-conta');
   const payload = () => ({

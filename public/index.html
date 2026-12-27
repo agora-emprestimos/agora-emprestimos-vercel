@@ -140,9 +140,6 @@ code.pix{background:#f1f5f2;border:1px solid var(--border);border-radius:8px;pad
 .doc-chosen{background:#fff8e1;border:1px solid #f2d98c;color:#6b5200;border-radius:8px;padding:10px;margin:10px 0 0;font-size:14px;word-break:break-all}
 .review-box{background:#f2faf5;border:1px solid #cfe3d6;border-radius:12px;padding:14px;margin:12px 0;line-height:1.7}
 /* ---------- painel do administrador fluido e por etapas ---------- */
-.tabs.admin-tabs{position:sticky;top:0;z-index:20;background:var(--bg);padding:10px 0 8px;margin:8px 0 4px}
-.tabs button .step-num{display:inline-flex;align-items:center;justify-content:center;width:20px;height:20px;border-radius:50%;background:#e7f6ec;color:var(--green-d);font-size:12px;font-weight:800;margin-right:6px;vertical-align:-4px}
-.tabs button.active .step-num{background:#fff;color:var(--green-d)}
 .admin-hint{margin:2px 0 10px}
 .news-banner{border:2px solid var(--gold);background:#fff8e1;border-radius:12px;padding:12px 14px;margin:12px 0;display:flex;gap:10px;flex-wrap:wrap;align-items:center;justify-content:space-between}
 .search-row{display:flex;gap:10px;flex-wrap:wrap;margin:10px 0}
@@ -167,13 +164,9 @@ code.pix{background:#f1f5f2;border:1px solid var(--border);border-radius:8px;pad
 .app-card.st-approved{border-left-color:var(--green)}
 .app-card.st-rejected{border-left-color:var(--red)}
 /* ---------- painel intuitivo e ao vivo ---------- */
-.tabs.admin-tabs{flex-wrap:nowrap;overflow-x:auto;-webkit-overflow-scrolling:touch;scrollbar-width:thin;padding-bottom:10px}
-.tabs.admin-tabs button{flex:0 0 auto;display:inline-flex;align-items:center;gap:6px;padding:10px 14px;font-size:14px;white-space:nowrap}
-.tabs.admin-tabs button.active{box-shadow:0 4px 14px rgba(11,122,62,.35)}
 .tab-icon{font-size:16px;line-height:1}
 .tab-badge{background:var(--red);color:#fff;border-radius:999px;min-width:20px;text-align:center;padding:1px 7px;font-size:12px;font-weight:800}
 .tab-badge.warn{background:#b26a00}
-.tabs button.active .tab-badge{background:#fff;color:var(--red)}
 .live-bar{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin:4px 0 10px}
 .live-dot{width:10px;height:10px;border-radius:50%;background:#22c55e;box-shadow:0 0 0 0 rgba(34,197,94,.5);animation:livePulse 1.8s infinite}
 @keyframes livePulse{0%{box-shadow:0 0 0 0 rgba(34,197,94,.45)}70%{box-shadow:0 0 0 8px rgba(34,197,94,0)}100%{box-shadow:0 0 0 0 rgba(34,197,94,0)}}
@@ -206,7 +199,27 @@ code.pix{background:#f1f5f2;border:1px solid var(--border);border-radius:8px;pad
 .timeline .tl-label{font-weight:700}
 .timeline .tl-sub{font-size:13px;color:var(--muted)}
 .toast-live{position:fixed;left:50%;transform:translateX(-50%);bottom:18px;z-index:80;background:var(--green-d);color:#fff;border-radius:999px;padding:12px 18px;font-weight:700;box-shadow:0 10px 28px rgba(0,0,0,.28);max-width:92vw;text-align:center}
-@media(max-width:640px){.kpi{grid-template-columns:1fr 1fr}.kpi .v.big{font-size:24px}.btn{padding:12px 16px}.tabs.admin-tabs{margin-left:-16px;margin-right:-16px;padding-left:16px;padding-right:16px}}
+@media(max-width:640px){.kpi{grid-template-columns:1fr 1fr}.kpi .v.big{font-size:24px}.btn{padding:12px 16px}}
+/* ---------- painel do administrador: tudo dentro de um quadrado ---------- */
+.admin-square{background:var(--card);border:2px solid #bfe6cc;border-radius:20px;padding:18px;margin:12px 0;box-shadow:0 14px 34px rgba(18,64,40,.10)}
+.admin-square-head{border-bottom:3px solid var(--gold);padding-bottom:12px;margin-bottom:12px}
+.admin-square-head h1{color:var(--green-d);margin-bottom:4px}
+.admin-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(158px,1fr));gap:12px;margin:12px 0}
+.admin-block{position:relative;display:flex;flex-direction:column;align-items:flex-start;gap:6px;text-align:left;background:#fbfdfb;border:1.5px solid var(--border);border-radius:16px;padding:16px;min-height:132px;font:inherit;color:var(--text);transition:transform .12s,box-shadow .12s,border-color .12s}
+.admin-block:hover{transform:translateY(-2px);border-color:var(--green);box-shadow:0 10px 24px rgba(18,64,40,.14)}
+.admin-block:active{transform:translateY(0)}
+.admin-block.active{border-color:var(--green);background:#e7f6ec;box-shadow:inset 0 0 0 1px var(--green)}
+.admin-block .block-icon{font-size:32px;line-height:1}
+.admin-block .block-label{font-size:17px;font-weight:800;color:var(--green-d)}
+.admin-block .block-hint{font-size:12.5px;line-height:1.4;color:var(--muted)}
+.admin-block .tab-badge{position:absolute;top:10px;right:10px}
+.admin-block.emails-highlight{background:linear-gradient(160deg,#fff8e1,#fffdf4);border:2px solid var(--gold)}
+.admin-block.emails-highlight .block-label{color:#7a5b00}
+.admin-block .block-tag{background:var(--gold);color:#3a2d00;border-radius:999px;padding:2px 9px;font-size:12px;font-weight:800}
+.admin-back-bar{display:flex;align-items:center;gap:12px;flex-wrap:wrap;background:#f2faf5;border:1.5px solid #bfe6cc;border-radius:14px;padding:10px 12px;margin:12px 0}
+.admin-back-bar .current-function{font-size:18px;font-weight:800;color:var(--green-d)}
+.admin-back-bar .current-hint{flex-basis:100%;margin:0}
+@media(max-width:640px){.admin-square{padding:14px 12px;border-radius:16px}.admin-grid{grid-template-columns:repeat(2,1fr);gap:10px}.admin-block{min-height:124px;padding:14px 12px}.admin-block .block-icon{font-size:28px}.admin-block .block-label{font-size:16px}}
 /* ---------- Minhas parcelas (cliente): moderna e mobile-first ---------- */
 .tabs.client-tabs{flex-wrap:nowrap;overflow-x:auto;-webkit-overflow-scrolling:touch;scrollbar-width:thin;padding-bottom:8px}
 .tabs.client-tabs button{flex:0 0 auto;white-space:nowrap;padding:11px 16px}
@@ -270,7 +283,7 @@ code.pix{background:#f1f5f2;border:1px solid var(--border);border-radius:8px;pad
 <script>
 'use strict';
 // ------------------------------------------------------------------ estado
-const state = { token: localStorage.getItem('ae_token') || '', role: '', name: '', hasAdmin: null, adminTab: 'hoje', clientTab: 'solicitar', cashPeriod: 'all', apps: [], lastAppsAt: null, seenAppIds: new Set(), summary: null, loans: [], clients: [], asaas: null, asaasCustomerCpf: '', chatMessages: [], supportTopics: [], flashMsg: '', appsQuery: '', appsTab: 'pendentes', appsCounts: null, clientsQuery: '', adminBadges: null, adminQuery: '', adminLiveAt: 0, adminLivePending: false, adminBadgesUpdatedAt: '', emailTemplateId: '', emailTargetType: 'client', emailClientCpf: '', emailClientCpfs: [], emailClientQuery: '', emailGroup: 'pendencia', emailPreview: null, emailResult: '', emailCustomSubject: '', emailCustomBody: '', emailCustomName: '', businessWhatsapp: null, sentQuery: '', sentStatus: 'all' };
+const state = { token: localStorage.getItem('ae_token') || '', role: '', name: '', hasAdmin: null, adminTab: 'hoje', adminView: 'menu', clientTab: 'solicitar', cashPeriod: 'all', apps: [], lastAppsAt: null, seenAppIds: new Set(), summary: null, loans: [], clients: [], asaas: null, asaasCustomerCpf: '', chatMessages: [], supportTopics: [], flashMsg: '', appsQuery: '', appsTab: 'pendentes', appsCounts: null, clientsQuery: '', adminBadges: null, adminQuery: '', adminLiveAt: 0, adminLivePending: false, adminBadgesUpdatedAt: '', emailTemplateId: '', emailTargetType: 'client', emailClientCpf: '', emailClientCpfs: [], emailClientQuery: '', emailGroup: 'pendencia', emailPreview: null, emailResult: '', emailCustomSubject: '', emailCustomBody: '', emailCustomName: '', businessWhatsapp: null, sentQuery: '', sentStatus: 'all' };
 const $ = (s, el) => (el || document).querySelector(s);
 const $$ = (s, el) => Array.from((el || document).querySelectorAll(s));
 const BRL = (n) => Number(n || 0).toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' });
@@ -2045,7 +2058,7 @@ document.addEventListener('visibilitychange', () => {
   if (state.role === 'admin') adminLiveTick();
   else if (state.role === 'client' && clientLiveTick && state.clientTab === 'acompanhar') clientLiveTick();
 });
-// Navegação do administrador: ícone + nome curto + ajuda de uma linha.
+// Funções do administrador (blocos do quadrado): ícone + nome curto + ajuda de uma linha.
 // A ordem é o fluxo do dia: ver o resumo, analisar pedidos, acompanhar
 // empréstimos e clientes, conferir caixa/Asaas, atender e ajustar a conta.
 const ADMIN_TABS = [
@@ -2057,47 +2070,77 @@ const ADMIN_TABS = [
   ['caixa', '💰', 'Caixa', 'Entradas, saídas e a chave Pix que recebe os pagamentos.'],
   ['asaas', '🏦', 'Asaas', 'Conexão, cobranças, envios e consulta Serasa.'],
   ['atendimento', '💬', 'Atendimento', 'Conversas do chat e pedidos de devolução aguardando análise.'],
-  ['minha-conta', '⚙️', 'Minha conta', 'Seus dados, notificações por e-mail e notificações neste aparelho.'],
   ['emails', '✉️', 'E-mails', 'Envie mensagens prontas aos clientes: pendências, atrasos, pagamentos e avisos.'],
+  ['minha-conta', '⚙️', 'Minha conta', 'Seus dados, notificações por e-mail e notificações neste aparelho.'],
 ];
 function goAdminTab(tab, appsTab) {
   state.adminTab = tab;
+  state.adminView = 'funcao';
   if (appsTab) state.appsTab = appsTab;
   // Entrar em Pedidos sempre mostra a lista do selo: busca antiga limpa
   // (busca esquecida escondia os pedidos e parecia selo fantasma).
   if (tab === 'pedidos') state.appsQuery = '';
   renderAdmin($('#app'));
 }
+// Painel do administrador: TUDO dentro de um grande quadrado —
+// cabeçalho, busca global e a grade de blocos com todas as funções.
+// Tocar num bloco abre a função dentro do mesmo quadrado, com o botão
+// "Todas as funções" sempre visível para voltar à grade.
 async function renderAdmin(app) {
   const tabs = ADMIN_TABS;
-  const hint = (tabs.find(([k]) => k === state.adminTab) || tabs[0])[3];
+  const current = tabs.find(([k]) => k === state.adminTab) || tabs[0];
+  const inFunction = state.adminView === 'funcao';
   app.innerHTML = `
-  <div id="msg"></div>
-  <h1>Painel do administrador</h1>
-  <div class="live-bar"><span class="live-dot" aria-hidden="true"></span><span class="small" id="admin-live-status">Ao vivo — atualiza sozinho a cada 1 minuto</span></div>
-  <div class="admin-search">
-    <input id="admin-global-search" type="search" placeholder="🔎 Buscar cliente ou pedido (nome, CPF ou nº)…" value="${esc(state.adminQuery || '')}" autocomplete="off">
-  </div>
-  <div id="admin-search-results"></div>
-  <div class="tabs admin-tabs">${tabs.map(([k, icon, l], i) => `<button data-t="${k}" class="${state.adminTab === k ? 'active' : ''}" aria-current="${state.adminTab === k ? 'page' : 'false'}"><span class="step-num">${i + 1}</span><span class="tab-icon">${icon}</span>${l}<span class="tab-badge" id="tab-badge-${k}" style="display:none"></span></button>`).join('')}</div>
-  <p class="small admin-hint">${esc(hint)}</p>
-  <div id="admin-news"></div>
-  <div id="admin-body"></div>`;
+  <section class="admin-square" aria-label="Painel do administrador">
+    <div id="msg"></div>
+    <div class="admin-square-head">
+      <h1>Painel do administrador</h1>
+      <div class="live-bar"><span class="live-dot" aria-hidden="true"></span><span class="small" id="admin-live-status">Ao vivo — atualiza sozinho a cada 1 minuto</span></div>
+      <div class="admin-search">
+        <input id="admin-global-search" type="search" placeholder="🔎 Buscar cliente ou pedido (nome, CPF ou nº)…" value="${esc(state.adminQuery || '')}" autocomplete="off">
+      </div>
+      <div id="admin-search-results"></div>
+    </div>
+    <div id="admin-news"></div>
+    ${inFunction ? `
+    <div class="admin-back-bar">
+      <button class="btn ghost sm" id="btn-admin-home">← Todas as funções</button>
+      <span class="current-function">${current[1]} ${esc(current[2])}</span>
+      <p class="small current-hint">${esc(current[3])}</p>
+    </div>
+    <div id="admin-body"></div>` : `
+    <p class="small admin-hint">Todas as funções dentro deste quadrado — toque em um bloco para abrir.</p>
+    <nav class="admin-grid" aria-label="Funções do administrador">${tabs.map(([k, icon, l, hint]) => `
+      <button data-admin-block="${k}" class="admin-block${k === 'emails' ? ' emails-highlight' : ''}${state.adminTab === k ? ' active' : ''}" aria-label="Abrir ${esc(l)}">
+        <span class="tab-badge" id="tab-badge-${k}" style="display:none"></span>
+        <span class="block-icon" aria-hidden="true">${icon}</span>
+        <span class="block-label">${esc(l)}</span>
+        ${k === 'emails' ? '<span class="block-tag">25 modelos prontos</span>' : ''}
+        <span class="block-hint">${esc(hint)}</span>
+      </button>`).join('')}
+    </nav>
+    <div id="admin-body"></div>`}
+  </section>`;
   showFlash();
   // Selos começam ocultos e só aparecem com número fresco do servidor:
   // pintar o selo antigo antes da busca criava "notificação" de pedido
   // que já não existia quando a lista abria.
-  $$('.tabs.admin-tabs button', app).forEach((b) => b.onclick = () => {
-    state.adminTab = b.dataset.t;
+  $$('[data-admin-block]', app).forEach((b) => b.onclick = () => {
+    state.adminTab = b.dataset.adminBlock;
+    state.adminView = 'funcao';
     if (state.adminTab === 'pedidos') { state.appsTab = 'pendentes'; state.appsQuery = ''; }
     renderAdmin(app);
   });
+  const homeBtn = $('#btn-admin-home');
+  if (homeBtn) homeBtn.onclick = () => { state.adminView = 'menu'; renderAdmin(app); };
   bindAdminGlobalSearch();
   startAdminPolling();
   const body = $('#admin-body');
   try { state.summary = await api('/api/summary'); } catch {}
   try { updateAdminBadges(await api('/api/admin/live-summary')); markAdminLive(); }
   catch { if (state.summary) updateAdminBadges(state.summary); else clearAdminBadges(); }
+  // Na grade (menu) nenhuma função abre: só os blocos com os selos.
+  if (!inFunction) return;
   if (state.adminTab === 'hoje') renderAdminHoje(body);
   else if (state.adminTab === 'pedidos') renderAdminPedidos(body);
   else if (state.adminTab === 'emprestimos') renderAdminLoans(body);
@@ -2110,7 +2153,7 @@ async function renderAdmin(app) {
   else renderAdminAccount(body);
 }
 
-// Selos ao vivo em TODAS as abas: pedidos pendentes, parcelas vencidas,
+// Selos ao vivo em TODOS os blocos: pedidos pendentes, parcelas vencidas,
 // contratos aguardando assinatura, mensagens/devoluções aguardando e
 // pendências do Asaas. Atualizados a cada ciclo do polling, mesmo com
 // modal aberto ou campo focado.
@@ -2271,7 +2314,7 @@ function statusBadgeHTML(kind, label) {
 // digitadas (guardadas no state) e a rolagem da página.
 function refreshAdminBody() {
   const body = document.getElementById('admin-body');
-  if (!body || state.role !== 'admin') return;
+  if (!body || state.role !== 'admin' || state.adminView !== 'funcao') return;
   const scrollY = window.scrollY;
   const done = () => requestAnimationFrame(() => window.scrollTo(0, scrollY));
   const render = {
@@ -2750,8 +2793,7 @@ async function openApplicationDetail(id) {
   $('#btn-view-asaas').onclick = () => {
     closeModal();
     state.asaasCustomerCpf = a.cpf;
-    state.adminTab = 'asaas';
-    renderAdmin($('#app'));
+    goAdminTab('asaas');
   };
   if (!pending) return;
   // Navegação das etapas da análise (voltar/avançar ou tocar na etapa).

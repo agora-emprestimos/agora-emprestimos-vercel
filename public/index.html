@@ -4073,7 +4073,6 @@ async function renderAdminEmails(body) {
     ${rep ? ` · último resultado: ${rep.sent || 0} enviado(s), ${rep.failed || 0} falha(s), ${rep.skippedNoEmail || 0} sem e-mail, ${rep.skippedAlreadyToday || 0} já cobrado(s) hoje` : ''}</p>
     ${rep && rep.errors && rep.errors.length ? rep.errors.map((e) => `<p class="small"><span class="badge failed">erro</span> ${esc(e.name)}: ${esc(e.error)}</p>`).join('') : ''}
     <div class="row">
-      <input type="password" id="auto-charge-pass" placeholder="Sua senha de administrador" autocomplete="current-password" style="width:230px">
       <button class="btn sm" type="button" id="btn-auto-charge-toggle">${ac.enabled ? 'Desligar cobrança automática' : 'Ligar cobrança automática'}</button>
       ${ac.enabled ? '<button class="btn ghost sm" type="button" id="btn-auto-charge-run">Disparar agora</button>' : ''}
     </div>
@@ -4208,13 +4207,11 @@ async function renderAdminEmails(body) {
   });
   const btnAutoToggle = $('#btn-auto-charge-toggle');
   if (btnAutoToggle) btnAutoToggle.onclick = (e) => withBusy(e.currentTarget, async () => {
-    const pass = ($('#auto-charge-pass') || {}).value || '';
     const m = $('#auto-charge-msg');
-    if (!pass) { if (m) m.innerHTML = '<div class="err">Informe sua senha de administrador para ligar/desligar a cobrança automática.</div>'; return; }
     const turningOn = !(data.autoCharge && data.autoCharge.enabled);
     if (turningOn && !confirm('Ligar a cobrança automática? O site vai enviar e-mail com Pix para clientes com parcela vencendo hoje ou vencida, no máximo 1 por cliente por dia.')) return;
     try {
-      await api('/api/admin/auto-charge-email', { method: 'POST', body: JSON.stringify({ enabled: turningOn, adminPassword: pass }) });
+      await api('/api/admin/auto-charge-email', { method: 'POST', body: JSON.stringify({ enabled: turningOn }) });
       state.emailResult = `<div class="ok">Cobrança automática ${turningOn ? 'LIGADA — o site dispara sozinho de hora em hora.' : 'DESLIGADA — nenhum disparo automático.'}</div>`;
       renderAdminEmails(body);
     } catch (err) { if (m) m.innerHTML = `<div class="err">${esc(err.message)}</div>`; }

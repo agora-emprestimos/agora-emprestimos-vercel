@@ -348,7 +348,7 @@ function installmentWhatsappCtx(detail) {
   const firstOverdue = overdueList[0] || null;
   const dueToday = list.find((x) => x.dueDate === localTodayISO() && x.remaining > 0.005) || null;
   return {
-    overdue: firstOverdue ? { amount: firstOverdue.remaining, dueDate: firstOverdue.dueDate, count: overdueList.length } : null,
+    overdue: firstOverdue ? { amount: firstOverdue.updatedAmount > 0.005 ? firstOverdue.updatedAmount : firstOverdue.remaining, dueDate: firstOverdue.dueDate, count: overdueList.length } : null,
     dueToday: dueToday ? { amount: dueToday.remaining, dueDate: dueToday.dueDate } : null,
   };
 }
@@ -1505,8 +1505,8 @@ function clientLoanCardHTML(l, apps) {
     <p class="small"><strong>${paidCount} de ${l.installments} parcelas pagas</strong> · pago ${BRL(l.paid)} · falta ${BRL(l.remaining)} de ${BRL(l.total_to_pay)}</p>
     ${next && l.status !== 'cancelled' ? `<div class="next-due ${nextVisual.row}">
       <span class="small">${nextVisual.kind === 'overdue' ? 'Parcela vencida' : nextVisual.kind === 'dueToday' ? 'Vence hoje' : 'Próximo vencimento'}</span><br>
-      <strong>Parcela ${next.installment} · ${BRL(next.remaining)}</strong>
-      <div class="small">Vencimento em ${fmtDateBRClient(next.dueDate)}${next.paid > 0.005 ? ` · já pago ${BRL(next.paid)} desta parcela` : ''}</div>
+      <strong>Parcela ${next.installment} · ${BRL(next.updatedAmount > 0.005 ? next.updatedAmount : next.remaining)}</strong>
+      <div class="small">Vencimento em ${fmtDateBRClient(next.dueDate)}${next.paid > 0.005 ? ` · já pago ${BRL(next.paid)} desta parcela` : ''}${next.daysOverdue > 0 ? `<br>⏰ ${next.daysOverdue} dia(s) de atraso · valor atualizado para hoje: <strong>${BRL(next.updatedAmount)}</strong>` : ''}</div>
       <div class="pay-actions">
         <button class="btn" data-pay="${l.id}:${next.installment}:pix">Pagar via Pix</button>
         <button class="btn ghost" data-pay="${l.id}:${next.installment}:boleto">Pagar por boleto</button>
@@ -1521,8 +1521,8 @@ function clientLoanCardHTML(l, apps) {
         return `<div class="installment-row ${visual.row}">
           <div class="installment-num">${x.installment}</div>
           <div class="installment-main"><strong>Parcela ${x.installment} de ${l.installments}</strong>
-          <span>Vence em ${fmtDateBRClient(x.dueDate)}${x.paid > 0.005 && x.remaining > 0.005 ? ` · pago ${BRL(x.paid)} · falta ${BRL(x.remaining)}` : ''}</span></div>
-          <div class="installment-side"><strong>${BRL(x.remaining > 0.005 ? x.remaining : x.amount)}</strong>${statusBadgeHTML(visual.kind, visual.label)}
+          <span>Vence em ${fmtDateBRClient(x.dueDate)}${x.paid > 0.005 && x.remaining > 0.005 ? ` · pago ${BRL(x.paid)} · falta ${BRL(x.remaining)}` : ''}${x.daysOverdue > 0 ? `<br>⏰ ${x.daysOverdue} dia(s) de atraso · valor atualizado hoje: <strong>${BRL(x.updatedAmount)}</strong>` : ''}</span></div>
+          <div class="installment-side"><strong>${BRL(x.remaining > 0.005 ? (x.updatedAmount > 0.005 ? x.updatedAmount : x.remaining) : x.amount)}</strong>${statusBadgeHTML(visual.kind, visual.label)}
           ${canPay ? `<div class="installment-pay"><button class="btn sm" data-pay="${l.id}:${x.installment}:pix">Pagar via Pix</button><button class="btn ghost sm" data-pay="${l.id}:${x.installment}:boleto">Boleto</button></div>` : ''}</div>
         </div>`;
       }).join('')}
@@ -1531,7 +1531,7 @@ function clientLoanCardHTML(l, apps) {
 }
 function installmentsHeroHTML(loans) {
   const active = (loans || []).filter((l) => l.status === 'active' && l.remaining > 0.005);
-  const remaining = active.reduce((sum, l) => sum + Number(l.remaining || 0), 0);
+  const remaining = active.reduce((sum, l) => sum + Number(l.remainingUpdated !== undefined ? l.remainingUpdated : (l.remaining || 0)), 0);
   const open = active.flatMap((l) => (l.installmentsDetail || [])
     .filter((x) => x.remaining > 0.005 && x.status !== 'refunded')
     .map((x) => ({ ...x, loanId: l.id })))
@@ -3185,15 +3185,15 @@ async function openLoanDetail(id) {
   const l = r.loan;
   openModal(`
   <h2>Empréstimo #${l.id} — ${esc(l.client_name)}</h2>
-  <p>${BRL(l.amount)} em ${l.installments}x de ${BRL(l.installment_amount)} · total ${BRL(l.total_to_pay)} · pago ${BRL(l.paid)} · restante ${BRL(l.remaining)}</p>
+  <p>${BRL(l.amount)} em ${l.installments}x de ${BRL(l.installment_amount)} · total ${BRL(l.total_to_pay)} · pago ${BRL(l.paid)} · restante ${BRL(l.remaining)}${l.lateInterestOpen > 0.005 ? ` · ⏰ juros de atraso em aberto ${BRL(l.lateInterestOpen)} · <strong>a receber hoje ${BRL(l.remainingUpdated)}</strong>` : ''}${l.lateInterestPaid > 0.005 ? ` · juros de atraso já recebidos ${BRL(l.lateInterestPaid)}` : ''}</p>
   <div class="row" style="margin:10px 0">${whatsappButtonHTML(l.clientPhone, { name: l.client_name, settled: l.status === 'paid', ...installmentWhatsappCtx(l.installmentsDetail) })}${l.remaining > 0.005 && l.status === 'active' ? '<button class="btn sm" id="btn-charge-email-loan">✉️ Enviar cobrança com Pix</button>' : ''}<span class="small">WhatsApp abre com a mensagem pronta; a cobrança por e-mail mostra a prévia com o Pix antes de enviar.</span></div>
   <h3>Parcelas</h3>
   <table><tr><th>#</th><th>Vencimento</th><th>Valor</th><th>Status</th><th>Ações</th></tr>
-  ${l.installmentsDetail.map((x) => `<tr><td>${x.installment}</td><td>${x.dueDate.split('-').reverse().join('/')}</td><td>${BRL(x.amount)}</td><td>${x.status === 'paid' ? 'Paga' : x.status === 'refunded' ? 'Estornada' : x.status === 'overdue' ? 'Atrasada' : 'A vencer'}</td>
+  ${l.installmentsDetail.map((x) => `<tr><td>${x.installment}</td><td>${x.dueDate.split('-').reverse().join('/')}</td><td>${BRL(x.amount)}${x.lateInterest > 0.005 ? `<br><span class="small">⏰ ${x.daysOverdue} dia(s) · juros ${BRL(x.lateInterest)} · hoje <strong>${BRL(x.updatedAmount)}</strong></span>` : ''}</td><td>${x.status === 'paid' ? 'Paga' : x.status === 'refunded' ? 'Estornada' : x.status === 'overdue' ? 'Atrasada' : 'A vencer'}</td>
   <td>${x.status === 'paid' || x.status === 'refunded' ? '' : `<button class="btn sm" data-charge="${l.id}:${x.installment}:pix">Gerar Pix</button> <button class="btn ghost sm" data-charge="${l.id}:${x.installment}:boleto">Gerar boleto</button> <button class="btn ghost sm" data-pay="${l.id}:${x.installment}">Registrar pagamento</button>`}</td></tr>`).join('')}
   </table>
   <h3>Pagamentos</h3>
-  ${(r.payments || []).length === 0 ? '<p class="small">Nenhum pagamento registrado.</p>' : r.payments.map((p) => `<p class="small">Parcela ${p.installment} — ${BRL(p.amount)} · ${esc(p.method)} · ${new Date(p.paid_at).toLocaleString('pt-BR')} · <button class="btn ghost sm" data-receipt="${p.id}">Recibo</button></p>`).join('')}
+  ${(r.payments || []).length === 0 ? '<p class="small">Nenhum pagamento registrado.</p>' : r.payments.map((p) => `<p class="small">Parcela ${p.installment} — ${BRL(p.amount)}${p.late_interest_amount > 0.005 ? ` (inclui ${BRL(p.late_interest_amount)} de juros de atraso)` : ''} · ${esc(p.method)} · ${new Date(p.paid_at).toLocaleString('pt-BR')} · <button class="btn ghost sm" data-receipt="${p.id}">Recibo</button></p>`).join('')}
   ${(r.transfers || []).length ? `<h3>📤 Pagamento enviado ao cliente (com comprovante)</h3><div id="loan-sent">${r.transfers.map(sentPaymentCardHTML).join('')}</div>` : ''}
   ${(() => { const last = (r.transfers || [])[0]; const done = (r.transfers || []).some((t) => t.status === 'done'); const processing = (r.transfers || []).some((t) => t.provider === 'asaas' && t.providerTransferId && ['PENDING','PROCESSING'].includes(String(t.providerStatus || '').toUpperCase())); return last && !done && !processing && l.status !== 'cancelled' ? `<div class="row"><button class="btn sm" id="btn-retry-transfer">Tentar enviar novamente</button></div>` : ''; })()}
   <div id="loan-msg"></div>

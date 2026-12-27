@@ -3160,7 +3160,7 @@ async function openChargeEmailModal({ cpf, loanId, name }) {
   ${c.receivePixKey ? `<p class="small">Chave Pix para pagamento: <strong>${esc(c.receivePixKey)}</strong></p>` : ''}
   <p><strong>Assunto:</strong> ${esc(p.subject)}</p>
   <div style="white-space:pre-wrap;border:1px solid var(--border);border-radius:8px;padding:12px;max-height:260px;overflow:auto" class="small">${esc(p.body)}</div>
-  ${p.configured ? '' : '<div class="err">E-mail ainda não configurado: salve as chaves do Mailjet (ou a senha do Yahoo / chave do Brevo) em Minha conta → Notificações por e-mail.</div>'}
+  ${p.configured ? '' : '<div class="err">E-mail ainda não configurado: salve a senha de aplicativo do Gmail (ou as chaves do Mailjet / senha do Yahoo / chave do Brevo) em Minha conta → Notificações por e-mail.</div>'}
   <div id="charge-email-msg"></div>
   <div class="row" style="margin-top:12px">
     <button class="btn" id="btn-charge-email-send" ${p.configured ? '' : 'disabled'}>Enviar cobrança agora</button>
@@ -4001,7 +4001,7 @@ async function renderAdminEmails(body) {
   body.innerHTML = `
   <div class="card"><h2>✉️ E-mails para clientes</h2><div id="msg2"></div>
     <p class="small">Mensagens prontas para você enviar quando quiser: pendências, atrasos, pagamentos e avisos. São 25 modelos prontos (mais os seus, se salvar) ou crie uma mensagem personalizada — escolha, escolha quem recebe, confira a prévia e confirme. Nada é enviado sem a sua confirmação. O envio sai do e-mail oficial do negócio (${esc(data.senderEmail || '')}) pelo ${esc(data.providerLabel || 'provedor configurado em Minha conta')}. Hoje: ${data.sentToday}/${data.dailyLimit} e-mails enviados (limite diário de segurança).</p>
-    ${data.configured ? '' : `<div class="err">E-mail ainda não configurado: salve as chaves do Mailjet (recomendado), a senha do Yahoo ou a chave do Brevo em <strong>Minha conta → Notificações por e-mail</strong> para poder enviar. <button class="btn ghost sm" type="button" id="btn-go-email-settings">Ir para Minha conta</button></div>`}
+    ${data.configured ? '' : `<div class="err">E-mail ainda não configurado: salve a senha de aplicativo do Gmail (recomendado), as chaves do Mailjet, a senha do Yahoo ou a chave do Brevo em <strong>Minha conta → Notificações por e-mail</strong> para poder enviar. <button class="btn ghost sm" type="button" id="btn-go-email-settings">Ir para Minha conta</button></div>`}
     <label>1) Modelo da mensagem</label>
     <select id="email-template">
       <option value="personalizada" ${isCustom ? 'selected' : ''}>✍️ Criar mensagem personalizada</option>
@@ -4259,15 +4259,21 @@ async function renderAdminAccount(body) {
     <div id="whatsapp-settings-msg"></div>
   </div>
   <div class="card"><h3>Notificações por e-mail</h3>
-    <p class="small">Avisos automáticos por e-mail: você recebe aviso de novo pedido, pedido pelo chat, pedido de devolução e pagamento recebido; o cliente recebe por e-mail todas as etapas: confirmação do pedido, aprovação, contraproposta ou recusa/cancelamento, o contrato para assinatura digital, a confirmação da assinatura, cada pagamento confirmado e a quitação. O envio pode sair pelo Mailjet (grátis), direto pela sua conta Yahoo ou pelo Brevo. Sem o provedor escolhido configurado, nenhum e-mail é enviado.</p>
+    <p class="small">Avisos automáticos por e-mail: você recebe aviso de novo pedido, pedido pelo chat, pedido de devolução e pagamento recebido; o cliente recebe por e-mail todas as etapas: confirmação do pedido, aprovação, contraproposta ou recusa/cancelamento, o contrato para assinatura digital, a confirmação da assinatura, cada pagamento confirmado e a quitação. O envio pode sair direto pela sua conta Gmail, pelo Mailjet (grátis), direto pela sua conta Yahoo ou pelo Brevo. Sem o provedor escolhido configurado, nenhum e-mail é enviado.</p>
     <p class="small">Status: ${es.configured ? `<span class="badge synced">Configurada</span> provedor ${esc(es.providerLabel || '')} · credencial ${esc(es.maskedKey || '')}` : '<span class="badge failed">Não configurada</span>'}</p>
     <form id="f-email-settings">
       <label>Provedor de envio</label>
       <select name="provider" id="email-provider">
-        <option value="mailjet" ${es.provider === 'mailjet' ? 'selected' : ''}>Mailjet (grátis) — recomendado</option>
+        <option value="gmail" ${es.provider === 'gmail' ? 'selected' : ''}>Gmail direto (SMTP) — recomendado</option>
+        <option value="mailjet" ${es.provider === 'mailjet' ? 'selected' : ''}>Mailjet (grátis)</option>
         <option value="yahoo" ${es.provider === 'yahoo' ? 'selected' : ''}>Yahoo direto (SMTP)</option>
         <option value="brevo" ${es.provider === 'brevo' ? 'selected' : ''}>Brevo (alternativa)</option>
       </select>
+      <div id="email-gmail-box">
+        <label>Senha de aplicativo do Google (Gmail) ${es.gmailConfigured ? '(deixe em branco para manter a atual)' : ''}</label>
+        <input name="gmailAppPassword" type="password" placeholder="${es.gmailConfigured ? 'Senha já salva — preencha só para trocar' : 'Cole a senha de aplicativo do Google (16 letras)'}" autocomplete="off">
+        <p class="small">Como gerar: na conta Google do negócio, ative a <strong>verificação em duas etapas</strong> (myaccount.google.com → Segurança) e depois gere a senha em <strong>myaccount.google.com/apppasswords</strong> (dê um nome, ex.: Agora Empréstimos). Cole aqui a senha de 16 letras gerada — <strong>não é a senha normal do Gmail</strong>. O <strong>e-mail remetente</strong> abaixo precisa ser essa conta Gmail. A senha fica salva só no servidor e nunca é exibida.</p>
+      </div>
       <div id="email-mailjet-box">
         <label>API Key do Mailjet ${es.mailjetConfigured ? '(deixe em branco para manter a atual)' : ''}</label>
         <input name="mailjetApiKey" type="password" placeholder="${es.mailjetConfigured ? 'API Key já salva — preencha só para trocar' : 'Cole a API Key do Mailjet'}" autocomplete="off">
@@ -4284,7 +4290,7 @@ async function renderAdminAccount(body) {
         <label>Chave de API do Brevo ${es.brevoConfigured ? '(deixe em branco para manter a atual)' : ''}</label>
         <input name="brevoApiKey" type="password" placeholder="${es.brevoConfigured ? 'Chave já salva — preencha só para trocar' : 'Cole a chave de API do Brevo'}" autocomplete="off">
       </div>
-      <label>E-mail remetente (no Mailjet e no Brevo, precisa estar validado/verificado lá; no Yahoo, é a conta que envia)</label>
+      <label>E-mail remetente (no Gmail e no Yahoo, é a conta que envia; no Mailjet e no Brevo, precisa estar validado/verificado lá)</label>
       <input name="senderEmail" type="email" value="${esc(es.senderEmail || 'agoraemprestimos@yahoo.com')}" required>
       <label>E-mail do administrador para receber os avisos</label>
       <input name="adminEmail" type="email" value="${esc(es.adminEmail || 'agoraemprestimos@yahoo.com')}" required>
@@ -4308,7 +4314,7 @@ async function renderAdminAccount(body) {
     <p class="small">Envia o e-mail de aprovação (valor liberado e quantidade de parcelas) para quem já foi aprovado e ainda não recebeu esse aviso. Cada pedido aprovado recebe uma única vez; quem aprovar depois já recebe automaticamente.</p>
     <p class="small" id="approved-email-preview">${approvedPreview ? (approvedPreview.configured
       ? `${approvedPreview.eligible} cliente(s) aprovado(s) com e-mail válido serão notificados pelo ${esc(approvedPreview.providerLabel || 'provedor configurado')}. ${approvedPreview.alreadyNotified} já foram notificados e ${approvedPreview.invalidEmail} estão sem e-mail válido (total de aprovados: ${approvedPreview.totalApproved}).`
-      : 'Notificações por e-mail não configuradas: salve as chaves do Mailjet (ou a senha do Yahoo / chave do Brevo) acima antes de notificar os clientes aprovados. Nenhum e-mail será enviado.') : 'Não foi possível carregar a contagem de clientes aprovados.'}</p>
+      : 'Notificações por e-mail não configuradas: salve a senha de aplicativo do Gmail (ou as chaves do Mailjet / senha do Yahoo / chave do Brevo) acima antes de notificar os clientes aprovados. Nenhum e-mail será enviado.') : 'Não foi possível carregar a contagem de clientes aprovados.'}</p>
     <div class="row"><button class="btn ghost" type="button" id="btn-notify-approved" ${approvedPreview && approvedPreview.configured && approvedPreview.eligible ? '' : 'disabled'}>Notificar clientes aprovados por e-mail</button></div>
     <div id="approved-email-msg"></div>
   </div>`;
@@ -4333,6 +4339,7 @@ async function renderAdminAccount(body) {
   const emailProviderSelect = $('#email-provider');
   const toggleEmailProviderBoxes = () => {
     const provider = emailProviderSelect ? emailProviderSelect.value : 'mailjet';
+    const gb = $('#email-gmail-box'); if (gb) gb.style.display = provider === 'gmail' ? '' : 'none';
     const mb = $('#email-mailjet-box'); if (mb) mb.style.display = provider === 'mailjet' ? '' : 'none';
     const yb = $('#email-yahoo-box'); if (yb) yb.style.display = provider === 'yahoo' ? '' : 'none';
     const bb = $('#email-brevo-box'); if (bb) bb.style.display = provider === 'brevo' ? '' : 'none';
@@ -4350,7 +4357,7 @@ async function renderAdminAccount(body) {
     const m = $('#approved-email-msg');
     try {
       const preview = (await api('/api/admin/approved-email-notifications')).preview;
-      if (!preview.configured) { if (m) m.innerHTML = '<div class="err">Notificações por e-mail não configuradas: salve as chaves do Mailjet (ou a senha do Yahoo / chave do Brevo) antes de notificar. Nenhum e-mail foi enviado.</div>'; return; }
+      if (!preview.configured) { if (m) m.innerHTML = '<div class="err">Notificações por e-mail não configuradas: salve a senha de aplicativo do Gmail (ou as chaves do Mailjet / senha do Yahoo / chave do Brevo) antes de notificar. Nenhum e-mail foi enviado.</div>'; return; }
       if (!preview.eligible) { if (m) m.innerHTML = '<div class="ok">Nenhum cliente aprovado aguardando o e-mail de aprovação.</div>'; return; }
       if (!confirm(`Enviar o e-mail de aprovação para ${preview.eligible} cliente(s) aprovado(s) com e-mail válido? Cada pedido recebe uma única vez.`)) return;
       const r = await api('/api/admin/approved-email-notifications/send', { method: 'POST', body: '{}' });

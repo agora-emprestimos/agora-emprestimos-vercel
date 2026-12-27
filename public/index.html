@@ -3140,13 +3140,53 @@ async function renderAdminLoans(body) {
   };
 }
 
+
+// Cobrança por e-mail com Pix (manual): prévia com valor/código/chave
+// gerados para o cliente e confirmação antes de enviar.
+async function openChargeEmailModal({ cpf, loanId, name }) {
+  let r;
+  try {
+    r = await api('/api/admin/charge-email/preview', { method: 'POST', body: JSON.stringify({ cpf, loanId }) });
+  } catch (err) { showErr(err.message); return; }
+  const p = r.preview;
+  const c = p.charge || {};
+  openModal(`
+  <h2>✉️ Enviar cobrança com Pix</h2>
+  <p class="small">Para <strong>${esc(p.recipientName)}</strong> (${esc(p.recipientEmail)}) · remetente ${esc(p.senderEmail)} pelo ${esc(p.providerLabel)}.</p>
+  <p><strong>${BRL(c.amount)}</strong> · ${c.grouped ? `parcelas ${c.installments[0]} a ${c.installments[c.installments.length - 1]}` : 'parcela ' + c.installments[0]} · vencimento ${String(c.dueDate || '').split('-').reverse().join('/')}${c.overdue ? ' <span class="badge failed">vencida</span>' : c.dueToday ? ' <span class="badge pending">vence hoje</span>' : ''}</p>
+  ${c.pixQrCodeImage ? `<div style="text-align:center"><img src="${c.pixQrCodeImage}" alt="QR Code Pix" width="200" height="200" style="background:#fff;border:1px solid var(--border);border-radius:12px;padding:8px"></div>` : ''}
+  <p class="small">Pix copia-e-cola que vai no e-mail:</p>
+  <code class="pix">${esc(c.code || '')}</code>
+  ${c.receivePixKey ? `<p class="small">Chave Pix para pagamento: <strong>${esc(c.receivePixKey)}</strong></p>` : ''}
+  <p><strong>Assunto:</strong> ${esc(p.subject)}</p>
+  <div style="white-space:pre-wrap;border:1px solid var(--border);border-radius:8px;padding:12px;max-height:260px;overflow:auto" class="small">${esc(p.body)}</div>
+  ${p.configured ? '' : '<div class="err">E-mail ainda não configurado: salve as chaves do Mailjet (ou a senha do Yahoo / chave do Brevo) em Minha conta → Notificações por e-mail.</div>'}
+  <div id="charge-email-msg"></div>
+  <div class="row" style="margin-top:12px">
+    <button class="btn" id="btn-charge-email-send" ${p.configured ? '' : 'disabled'}>Enviar cobrança agora</button>
+    <button class="btn ghost" onclick="document.querySelector('#modal').classList.remove('open')">Cancelar</button>
+  </div>
+  `, true);
+  const btn = $('#btn-charge-email-send');
+  if (btn) btn.onclick = (e) => withBusy(e.currentTarget, async () => {
+    try {
+      const sent = await api('/api/admin/charge-email/send', { method: 'POST', body: JSON.stringify({ cpf, loanId, confirm: true }) });
+      closeModal();
+      showOk(`Cobrança com Pix enviada para ${sent.sentTo} (${BRL(sent.charge.amount)}).`);
+    } catch (err) {
+      const m = $('#charge-email-msg');
+      if (m) m.innerHTML = `<div class="err">${esc(err.message)}</div>`;
+    }
+  });
+}
+
 async function openLoanDetail(id) {
   const r = await api('/api/loan/' + id);
   const l = r.loan;
   openModal(`
   <h2>Empréstimo #${l.id} — ${esc(l.client_name)}</h2>
   <p>${BRL(l.amount)} em ${l.installments}x de ${BRL(l.installment_amount)} · total ${BRL(l.total_to_pay)} · pago ${BRL(l.paid)} · restante ${BRL(l.remaining)}</p>
-  <div class="row" style="margin:10px 0">${whatsappButtonHTML(l.clientPhone, { name: l.client_name, settled: l.status === 'paid', ...installmentWhatsappCtx(l.installmentsDetail) })}<span class="small">Abre o seu WhatsApp com a mensagem pronta — você confere e aperta enviar.</span></div>
+  <div class="row" style="margin:10px 0">${whatsappButtonHTML(l.clientPhone, { name: l.client_name, settled: l.status === 'paid', ...installmentWhatsappCtx(l.installmentsDetail) })}${l.remaining > 0.005 && l.status === 'active' ? '<button class="btn sm" id="btn-charge-email-loan">✉️ Enviar cobrança com Pix</button>' : ''}<span class="small">WhatsApp abre com a mensagem pronta; a cobrança por e-mail mostra a prévia com o Pix antes de enviar.</span></div>
   <h3>Parcelas</h3>
   <table><tr><th>#</th><th>Vencimento</th><th>Valor</th><th>Status</th><th>Ações</th></tr>
   ${l.installmentsDetail.map((x) => `<tr><td>${x.installment}</td><td>${x.dueDate.split('-').reverse().join('/')}</td><td>${BRL(x.amount)}</td><td>${x.status === 'paid' ? 'Paga' : x.status === 'refunded' ? 'Estornada' : x.status === 'overdue' ? 'Atrasada' : 'A vencer'}</td>
@@ -3163,6 +3203,8 @@ async function openLoanDetail(id) {
     <button class="btn ghost" onclick="document.querySelector('#modal').classList.remove('open')">Fechar</button>
   </div>
   `, true);
+  const btnChargeEmailLoan = $('#btn-charge-email-loan');
+  if (btnChargeEmailLoan) btnChargeEmailLoan.onclick = () => openChargeEmailModal({ loanId: l.id, name: l.client_name });
   const loanSent = $('#loan-sent');
   if (loanSent) bindSentPaymentCards(loanSent, r.transfers, () => openLoanDetail(id));
   const btnCancelLoan = $('#btn-cancel-loan');
@@ -3661,6 +3703,7 @@ async function openCustomerOverview(cpf) {
   <p><span class="badge ${d.delinquent ? 'failed' : 'synced'}">${d.delinquent ? 'Inadimplente' : 'Adimplente'}</span> · CPF ${esc(fmtCPF(p.cpf))} · ${esc(p.email || '')} · ${esc(p.phone || '')}</p>
   <div class="row" style="margin:10px 0">${whatsappButtonHTML(p.phone, { name: p.name, pending: (ov.applications || []).some((x) => x.status === 'pending'), awaiting: (ov.applications || []).some((x) => x.status === 'awaiting_acceptance'), contractPending: !!(ov.contract && ov.contract.status === 'pending'), settled: !(ov.loans || []).some((x) => x.status === 'active' && x.remaining > 0.005) && (ov.loans || []).some((x) => x.status === 'paid'), ...installmentWhatsappCtx(((ov.loans || []).find((x) => x.status === 'active' && x.remaining > 0.005) || {}).installmentsDetail) })}<span class="small">Abre o seu WhatsApp com a mensagem pronta — você confere e aperta enviar.</span></div>
   <div id="ov-msg"></div>
+  ${(ov.loans || []).some((x) => x.status === 'active' && x.remaining > 0.005) ? '<div class="row" style="margin:10px 0"><button class="btn sm" id="btn-charge-email-customer">✉️ Enviar cobrança com Pix</button><span class="small">Envia para o e-mail do cadastro a parcela em aberto mais antiga, com valor, código Pix, QR Code e chave.</span></div>' : ''}
   <h3>Cadastro no Agora</h3>
   <p class="small">${esc(addr) || 'Endereço não informado.'}</p>
   <p class="small">Data de nascimento: ${p.birthDate ? fmtDate(p.birthDate) + (p.age !== null && p.age !== undefined ? ` (${p.age} anos)` : '') : 'não informada'}</p>
@@ -3741,6 +3784,8 @@ async function openCustomerOverview(cpf) {
     try { await api('/api/sync-asaas-customer', { method: 'POST', body: JSON.stringify({ cpf: ov.cpf }) }); showOk('Cliente sincronizado.'); openCustomerOverview(ov.cpf); }
     catch (err) { const m = $('#ov-msg'); if (m) m.innerHTML = `<div class="err">${esc(err.message)}</div>`; }
   };
+  const btnChargeEmailCustomer = $('#btn-charge-email-customer');
+  if (btnChargeEmailCustomer) btnChargeEmailCustomer.onclick = () => openChargeEmailModal({ cpf: ov.cpf, name: p.name });
   const ovSent = $('#ov-sent');
   if (ovSent) bindSentPaymentCards(ovSent, ov.sentPayments, () => openCustomerOverview(ov.cpf));
   const oc = $('#ov-credit');
@@ -3944,6 +3989,7 @@ async function renderAdminEmails(body) {
       <p class="small">${preview.recipientCount} cliente(s) receberão este e-mail${preview.skippedNoEmail ? ` · ${preview.skippedNoEmail} sem e-mail válido serão pulados` : ''}${preview.previewFor ? ` · prévia com os dados de ${esc(preview.previewFor)}` : ''}.</p>
       ${preview.recipients && preview.recipients.length ? `<p class="small"><strong>Vai exatamente para (${preview.recipientCount}):</strong></p><ul class="small" style="margin:4px 0 8px 18px;padding:0">${preview.recipients.map((r) => `<li>${esc(r.name)} · ${esc(r.email)}</li>`).join('')}</ul>` : ''}
       ${preview.exceedsDailyLimit ? `<div class="err">Este envio passaria do limite diário de segurança (${preview.dailyLimit} e-mails/dia; restam ${preview.remainingToday} hoje). Reduza os destinatários ou tente amanhã.</div>` : ''}
+      ${preview.charge ? `<p class="small"><strong>Pix incluído nesta cobrança:</strong> ${BRL(preview.charge.amount)} · ${preview.charge.grouped ? 'parcelas ' + preview.charge.installments.join(' a ') : 'parcela ' + preview.charge.installments[0]} · vencimento ${String(preview.charge.dueDate).split('-').reverse().join('/')}${preview.charge.receivePixKey ? ' · chave ' + esc(preview.charge.receivePixKey) : ''} (cada destinatário recebe o Pix dele).</p>` : preview.chargeError ? `<div class="err">Não foi possível gerar o Pix da prévia: ${esc(preview.chargeError)}</div>` : ''}
       <p><strong>Assunto:</strong> ${esc(preview.subject)}</p>
       <div style="white-space:pre-wrap;border:1px solid var(--border);border-radius:8px;padding:12px;background:#fff">${esc(preview.body)}</div>
       <p class="small">Remetente: Agora Empréstimos &lt;${esc(data.senderEmail || '')}&gt; pelo ${esc(data.providerLabel || 'provedor configurado')} · Limite de hoje: ${preview.sentToday}/${preview.dailyLimit} e-mails enviados.</p>
@@ -3955,7 +4001,7 @@ async function renderAdminEmails(body) {
   body.innerHTML = `
   <div class="card"><h2>✉️ E-mails para clientes</h2><div id="msg2"></div>
     <p class="small">Mensagens prontas para você enviar quando quiser: pendências, atrasos, pagamentos e avisos. São 25 modelos prontos (mais os seus, se salvar) ou crie uma mensagem personalizada — escolha, escolha quem recebe, confira a prévia e confirme. Nada é enviado sem a sua confirmação. O envio sai do e-mail oficial do negócio (${esc(data.senderEmail || '')}) pelo ${esc(data.providerLabel || 'provedor configurado em Minha conta')}. Hoje: ${data.sentToday}/${data.dailyLimit} e-mails enviados (limite diário de segurança).</p>
-    ${data.configured ? '' : `<div class="err">E-mail ainda não configurado: salve a senha de aplicativo do Yahoo (recomendado) ou a chave do Brevo em <strong>Minha conta → Notificações por e-mail</strong> para poder enviar. <button class="btn ghost sm" type="button" id="btn-go-email-settings">Ir para Minha conta</button></div>`}
+    ${data.configured ? '' : `<div class="err">E-mail ainda não configurado: salve as chaves do Mailjet (recomendado), a senha do Yahoo ou a chave do Brevo em <strong>Minha conta → Notificações por e-mail</strong> para poder enviar. <button class="btn ghost sm" type="button" id="btn-go-email-settings">Ir para Minha conta</button></div>`}
     <label>1) Modelo da mensagem</label>
     <select id="email-template">
       <option value="personalizada" ${isCustom ? 'selected' : ''}>✍️ Criar mensagem personalizada</option>
@@ -4019,6 +4065,21 @@ async function renderAdminEmails(body) {
     <div id="email-center-msg">${state.emailResult || ''}</div>
   </div>
   <div id="email-preview-box">${previewHTML}</div>
+  <div class="card"><h3>🤖 Cobrança automática por e-mail com Pix</h3>
+    ${(() => { const ac = data.autoCharge || { enabled: false, lastRunAt: null, lastReport: null, recentAutoSends: [] }; const rep = ac.lastReport; return `
+    <p class="small">Com o interruptor <strong>ligado</strong>, o site verifica de hora em hora quem tem parcela <strong>vencendo hoje ou vencida</strong> e envia a cobrança com Pix (valor, código copia-e-cola, QR Code e chave), no máximo <strong>1 e-mail por cliente por dia</strong>, respeitando o limite diário. Desligado, nada é disparado sozinho — você envia manualmente pelos modelos de cobrança acima, pelo empréstimo ou pela ficha do cliente.</p>
+    <p class="small">Situação: ${ac.enabled ? '<span class="badge synced">LIGADA</span>' : '<span class="badge pending">DESLIGADA</span>'}
+    ${ac.lastRunAt ? ` · último disparo: ${new Date(ac.lastRunAt).toLocaleString('pt-BR')}` : ' · nenhum disparo ainda'}
+    ${rep ? ` · último resultado: ${rep.sent || 0} enviado(s), ${rep.failed || 0} falha(s), ${rep.skippedNoEmail || 0} sem e-mail, ${rep.skippedAlreadyToday || 0} já cobrado(s) hoje` : ''}</p>
+    ${rep && rep.errors && rep.errors.length ? rep.errors.map((e) => `<p class="small"><span class="badge failed">erro</span> ${esc(e.name)}: ${esc(e.error)}</p>`).join('') : ''}
+    <div class="row">
+      <input type="password" id="auto-charge-pass" placeholder="Sua senha de administrador" autocomplete="current-password" style="width:230px">
+      <button class="btn sm" type="button" id="btn-auto-charge-toggle">${ac.enabled ? 'Desligar cobrança automática' : 'Ligar cobrança automática'}</button>
+      ${ac.enabled ? '<button class="btn ghost sm" type="button" id="btn-auto-charge-run">Disparar agora</button>' : ''}
+    </div>
+    <div id="auto-charge-msg"></div>
+    ${(ac.recentAutoSends || []).length ? `<p class="small" style="margin-top:10px"><strong>Últimas cobranças automáticas:</strong></p>${ac.recentAutoSends.map((x) => `<p class="small">${new Date(x.createdAt).toLocaleString('pt-BR')} → ${esc(x.recipientName || '')} (${esc(x.recipientEmail || '')}) · ${x.status === 'sent' ? '<span class="badge synced">enviado</span>' : `<span class="badge failed">falhou</span>${x.errorMessage ? ' · ' + esc(x.errorMessage) : ''}`}</p>`).join('')}` : ''}`; })()}
+  </div>
   <div class="card"><h3>Últimos envios</h3>
     ${recent.length ? recent.map((x) => `<p class="small">${new Date(x.createdAt).toLocaleString('pt-BR')} · <strong>${esc(x.templateTitle)}</strong> → ${esc(x.recipientName || '')} (${esc(x.recipientEmail || '')}) · ${x.status === 'sent' ? '<span class="badge synced">enviado</span>' : `<span class="badge failed">falhou</span>${x.errorMessage ? `<br><span class="err" style="display:inline-block;margin-top:4px">${esc(x.errorMessage)}</span>` : ''}`}</p>`).join('') : '<p class="small">Nenhum e-mail enviado por esta aba ainda.</p>'}
   </div>`;
@@ -4145,6 +4206,28 @@ async function renderAdminEmails(body) {
       renderAdminEmails(body);
     } catch (err) { msg(`<div class="err">${esc(err.message)}</div>`); }
   });
+  const btnAutoToggle = $('#btn-auto-charge-toggle');
+  if (btnAutoToggle) btnAutoToggle.onclick = (e) => withBusy(e.currentTarget, async () => {
+    const pass = ($('#auto-charge-pass') || {}).value || '';
+    const m = $('#auto-charge-msg');
+    if (!pass) { if (m) m.innerHTML = '<div class="err">Informe sua senha de administrador para ligar/desligar a cobrança automática.</div>'; return; }
+    const turningOn = !(data.autoCharge && data.autoCharge.enabled);
+    if (turningOn && !confirm('Ligar a cobrança automática? O site vai enviar e-mail com Pix para clientes com parcela vencendo hoje ou vencida, no máximo 1 por cliente por dia.')) return;
+    try {
+      await api('/api/admin/auto-charge-email', { method: 'POST', body: JSON.stringify({ enabled: turningOn, adminPassword: pass }) });
+      state.emailResult = `<div class="ok">Cobrança automática ${turningOn ? 'LIGADA — o site dispara sozinho de hora em hora.' : 'DESLIGADA — nenhum disparo automático.'}</div>`;
+      renderAdminEmails(body);
+    } catch (err) { if (m) m.innerHTML = `<div class="err">${esc(err.message)}</div>`; }
+  });
+  const btnAutoRun = $('#btn-auto-charge-run');
+  if (btnAutoRun) btnAutoRun.onclick = (e) => withBusy(e.currentTarget, async () => {
+    try {
+      const r = await api('/api/admin/auto-charge-email/run', { method: 'POST', body: JSON.stringify({}) });
+      const rep = r.report || {};
+      state.emailResult = `<div class="${rep.failed ? 'err' : 'ok'}">Disparo concluído: ${rep.sent || 0} cobrança(s) enviada(s), ${rep.failed || 0} falha(s), ${rep.skippedNoEmail || 0} sem e-mail, ${rep.skippedAlreadyToday || 0} já cobrado(s) hoje.</div>`;
+      renderAdminEmails(body);
+    } catch (err) { const m = $('#auto-charge-msg'); if (m) m.innerHTML = `<div class="err">${esc(err.message)}</div>`; }
+  });
 }
 
 async function renderAdminAccount(body) {
@@ -4176,14 +4259,22 @@ async function renderAdminAccount(body) {
     <div id="whatsapp-settings-msg"></div>
   </div>
   <div class="card"><h3>Notificações por e-mail</h3>
-    <p class="small">Avisos automáticos por e-mail: você recebe aviso de novo pedido, pedido pelo chat, pedido de devolução e pagamento recebido; o cliente recebe por e-mail todas as etapas: confirmação do pedido, aprovação, contraproposta ou recusa/cancelamento, o contrato para assinatura digital, a confirmação da assinatura, cada pagamento confirmado e a quitação. O envio pode sair direto pela sua conta Yahoo (recomendado) ou pelo Brevo. Sem o provedor escolhido configurado, nenhum e-mail é enviado.</p>
+    <p class="small">Avisos automáticos por e-mail: você recebe aviso de novo pedido, pedido pelo chat, pedido de devolução e pagamento recebido; o cliente recebe por e-mail todas as etapas: confirmação do pedido, aprovação, contraproposta ou recusa/cancelamento, o contrato para assinatura digital, a confirmação da assinatura, cada pagamento confirmado e a quitação. O envio pode sair pelo Mailjet (grátis), direto pela sua conta Yahoo ou pelo Brevo. Sem o provedor escolhido configurado, nenhum e-mail é enviado.</p>
     <p class="small">Status: ${es.configured ? `<span class="badge synced">Configurada</span> provedor ${esc(es.providerLabel || '')} · credencial ${esc(es.maskedKey || '')}` : '<span class="badge failed">Não configurada</span>'}</p>
     <form id="f-email-settings">
       <label>Provedor de envio</label>
       <select name="provider" id="email-provider">
-        <option value="yahoo" ${es.provider !== 'brevo' ? 'selected' : ''}>Yahoo direto (SMTP) — recomendado</option>
+        <option value="mailjet" ${es.provider === 'mailjet' ? 'selected' : ''}>Mailjet (grátis) — recomendado</option>
+        <option value="yahoo" ${es.provider === 'yahoo' ? 'selected' : ''}>Yahoo direto (SMTP)</option>
         <option value="brevo" ${es.provider === 'brevo' ? 'selected' : ''}>Brevo (alternativa)</option>
       </select>
+      <div id="email-mailjet-box">
+        <label>API Key do Mailjet ${es.mailjetConfigured ? '(deixe em branco para manter a atual)' : ''}</label>
+        <input name="mailjetApiKey" type="password" placeholder="${es.mailjetConfigured ? 'API Key já salva — preencha só para trocar' : 'Cole a API Key do Mailjet'}" autocomplete="off">
+        <label>Secret Key do Mailjet ${es.mailjetConfigured ? '(deixe em branco para manter a atual)' : ''}</label>
+        <input name="mailjetSecretKey" type="password" placeholder="${es.mailjetConfigured ? 'Secret Key já salva — preencha só para trocar' : 'Cole a Secret Key do Mailjet'}" autocomplete="off">
+        <p class="small">Como pegar: crie a conta grátis em <strong>mailjet.com</strong>, valide o remetente <strong>agoraemprestimos@yahoo.com</strong> (Senders &amp; Domains) e copie a <strong>API Key</strong> e a <strong>Secret Key</strong> em Account Settings → API Key Management. As chaves ficam salvas só no servidor e nunca são exibidas.</p>
+      </div>
       <div id="email-yahoo-box">
         <label>Senha de aplicativo do Yahoo ${es.yahooConfigured ? '(deixe em branco para manter a atual)' : ''}</label>
         <input name="yahooAppPassword" type="password" placeholder="${es.yahooConfigured ? 'Senha já salva — preencha só para trocar' : 'Cole a senha de aplicativo do Yahoo (16 letras)'}" autocomplete="off">
@@ -4193,7 +4284,7 @@ async function renderAdminAccount(body) {
         <label>Chave de API do Brevo ${es.brevoConfigured ? '(deixe em branco para manter a atual)' : ''}</label>
         <input name="brevoApiKey" type="password" placeholder="${es.brevoConfigured ? 'Chave já salva — preencha só para trocar' : 'Cole a chave de API do Brevo'}" autocomplete="off">
       </div>
-      <label>E-mail Yahoo remetente (a conta que envia; no Brevo, precisa estar verificado lá)</label>
+      <label>E-mail remetente (no Mailjet e no Brevo, precisa estar validado/verificado lá; no Yahoo, é a conta que envia)</label>
       <input name="senderEmail" type="email" value="${esc(es.senderEmail || 'agoraemprestimos@yahoo.com')}" required>
       <label>E-mail do administrador para receber os avisos</label>
       <input name="adminEmail" type="email" value="${esc(es.adminEmail || 'agoraemprestimos@yahoo.com')}" required>
@@ -4217,7 +4308,7 @@ async function renderAdminAccount(body) {
     <p class="small">Envia o e-mail de aprovação (valor liberado e quantidade de parcelas) para quem já foi aprovado e ainda não recebeu esse aviso. Cada pedido aprovado recebe uma única vez; quem aprovar depois já recebe automaticamente.</p>
     <p class="small" id="approved-email-preview">${approvedPreview ? (approvedPreview.configured
       ? `${approvedPreview.eligible} cliente(s) aprovado(s) com e-mail válido serão notificados pelo ${esc(approvedPreview.providerLabel || 'provedor configurado')}. ${approvedPreview.alreadyNotified} já foram notificados e ${approvedPreview.invalidEmail} estão sem e-mail válido (total de aprovados: ${approvedPreview.totalApproved}).`
-      : 'Notificações por e-mail não configuradas: salve a senha de aplicativo do Yahoo ou a chave do Brevo acima antes de notificar os clientes aprovados. Nenhum e-mail será enviado.') : 'Não foi possível carregar a contagem de clientes aprovados.'}</p>
+      : 'Notificações por e-mail não configuradas: salve as chaves do Mailjet (ou a senha do Yahoo / chave do Brevo) acima antes de notificar os clientes aprovados. Nenhum e-mail será enviado.') : 'Não foi possível carregar a contagem de clientes aprovados.'}</p>
     <div class="row"><button class="btn ghost" type="button" id="btn-notify-approved" ${approvedPreview && approvedPreview.configured && approvedPreview.eligible ? '' : 'disabled'}>Notificar clientes aprovados por e-mail</button></div>
     <div id="approved-email-msg"></div>
   </div>`;
@@ -4241,9 +4332,10 @@ async function renderAdminAccount(body) {
   });
   const emailProviderSelect = $('#email-provider');
   const toggleEmailProviderBoxes = () => {
-    const isYahoo = !emailProviderSelect || emailProviderSelect.value !== 'brevo';
-    const yb = $('#email-yahoo-box'); if (yb) yb.style.display = isYahoo ? '' : 'none';
-    const bb = $('#email-brevo-box'); if (bb) bb.style.display = isYahoo ? 'none' : '';
+    const provider = emailProviderSelect ? emailProviderSelect.value : 'mailjet';
+    const mb = $('#email-mailjet-box'); if (mb) mb.style.display = provider === 'mailjet' ? '' : 'none';
+    const yb = $('#email-yahoo-box'); if (yb) yb.style.display = provider === 'yahoo' ? '' : 'none';
+    const bb = $('#email-brevo-box'); if (bb) bb.style.display = provider === 'brevo' ? '' : 'none';
   };
   if (emailProviderSelect) emailProviderSelect.onchange = toggleEmailProviderBoxes;
   toggleEmailProviderBoxes();
@@ -4258,7 +4350,7 @@ async function renderAdminAccount(body) {
     const m = $('#approved-email-msg');
     try {
       const preview = (await api('/api/admin/approved-email-notifications')).preview;
-      if (!preview.configured) { if (m) m.innerHTML = '<div class="err">Notificações por e-mail não configuradas: salve a senha de aplicativo do Yahoo ou a chave do Brevo antes de notificar. Nenhum e-mail foi enviado.</div>'; return; }
+      if (!preview.configured) { if (m) m.innerHTML = '<div class="err">Notificações por e-mail não configuradas: salve as chaves do Mailjet (ou a senha do Yahoo / chave do Brevo) antes de notificar. Nenhum e-mail foi enviado.</div>'; return; }
       if (!preview.eligible) { if (m) m.innerHTML = '<div class="ok">Nenhum cliente aprovado aguardando o e-mail de aprovação.</div>'; return; }
       if (!confirm(`Enviar o e-mail de aprovação para ${preview.eligible} cliente(s) aprovado(s) com e-mail válido? Cada pedido recebe uma única vez.`)) return;
       const r = await api('/api/admin/approved-email-notifications/send', { method: 'POST', body: '{}' });

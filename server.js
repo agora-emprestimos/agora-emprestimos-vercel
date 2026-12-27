@@ -4732,7 +4732,7 @@ route('GET', '/api/clients', async (req, res) => {
   // pendente de cliente novo) também aparece, para a sinalização de
   // pedidos funcionar na aba Clientes. Sem id de clients: limite/excluir
   // pela ficha (que usa o CPF).
-  const accounts = await db.prepare('SELECT * FROM client_accounts ORDER BY name').all();
+  const accounts = await db.prepare('SELECT id, cpf, name, email, phone FROM client_accounts ORDER BY name').all();
   for (const acc of accounts) {
     if (known.has(acc.cpf)) continue;
     known.add(acc.cpf);
@@ -6594,27 +6594,26 @@ async function resolveEmailTemplate(b) {
 // para montar os grupos e preencher as variáveis dos modelos.
 async function emailRecipients() {
   const byCpf = new Map();
-  const accounts = await db.prepare('SELECT * FROM client_accounts ORDER BY name').all();
+  const accounts = await db.prepare('SELECT id, cpf, name, email, phone FROM client_accounts ORDER BY name').all();
   for (const acc of accounts) {
     byCpf.set(digits(acc.cpf), { cpf: digits(acc.cpf), name: acc.name, email: acc.email, phone: acc.phone, accountId: acc.id });
   }
-  const manuals = await db.prepare('SELECT * FROM clients ORDER BY name').all();
+  const manuals = await db.prepare('SELECT cpf, name, email, phone FROM clients ORDER BY name').all();
   for (const c of manuals) {
     const cpf = digits(c.cpf);
     if (!byCpf.has(cpf)) byCpf.set(cpf, { cpf, name: c.name, email: c.email, phone: c.phone, accountId: null });
     else if (!byCpf.get(cpf).email && c.email) byCpf.get(cpf).email = c.email;
   }
-  const apps = await db.prepare('SELECT * FROM loan_applications ORDER BY id DESC').all();
+  const apps = await db.prepare('SELECT id, cpf, full_name, email, phone, client_account_id, proposed_amount, approved_amount FROM loan_applications ORDER BY id DESC').all();
   const latestAppByCpf = new Map();
   for (const app of apps) {
     const cpf = digits(app.cpf);
     if (!latestAppByCpf.has(cpf)) latestAppByCpf.set(cpf, app);
     if (!byCpf.has(cpf)) byCpf.set(cpf, { cpf, name: app.full_name, email: app.email, phone: app.phone, accountId: app.client_account_id || null });
   }
-  const profiles = await db.prepare('SELECT client_account_id, proof_data, id_document_data, selfie_data, pix_key FROM client_profiles').all();
+  const profiles = await db.prepare("SELECT client_account_id, CASE WHEN proof_data IS NOT NULL AND proof_data <> '' THEN 1 ELSE 0 END AS proof_data, CASE WHEN id_document_data IS NOT NULL AND id_document_data <> '' THEN 1 ELSE 0 END AS id_document_data, CASE WHEN selfie_data IS NOT NULL AND selfie_data <> '' THEN 1 ELSE 0 END AS selfie_data, pix_key FROM client_profiles").all();
   const profileByAccount = new Map(profiles.map((p) => [p.client_account_id, p]));
-  const out = [];
-  for (const r of byCpf.values()) {
+  const out = await Promise.all([...byCpf.values()].map(async (r) => {
     const signals = await clientSignals(r.cpf);
     const summaries = signals._activeSummaries || [];
     delete signals._activeSummaries;
@@ -6638,7 +6637,7 @@ async function emailRecipients() {
     const approvedAmount = (openLoans[0] && openLoans[0].amount)
       || (latestApp && (latestApp.proposed_amount || latestApp.approved_amount))
       || null;
-    out.push({
+    return {
       ...r,
       email: String(r.email || '').trim().toLowerCase() || null,
       groups,
@@ -6653,8 +6652,8 @@ async function emailRecipients() {
         pedido: latestApp ? ` nº ${latestApp.id}` : '',
         site: SITE_URL,
       },
-    });
-  }
+    };
+  }));
   out.sort((x, y) => String(x.name).localeCompare(String(y.name), 'pt-BR'));
   return out;
 }

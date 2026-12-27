@@ -306,6 +306,16 @@ async function initDb() {
   // (administrador ou cliente) ficam em push_subscriptions.
   try { await db.exec('ALTER TABLE app_settings ADD COLUMN vapid_public_key TEXT'); } catch {}
   try { await db.exec('ALTER TABLE app_settings ADD COLUMN vapid_private_key TEXT'); } catch {}
+  // Cobrança automática por e-mail com Pix: interruptor do administrador
+  // (desligado por padrão), último disparo do timer interno e relatório
+  // do último disparo (JSON) para o painel mostrar sucesso/erros.
+  try { await db.exec('ALTER TABLE app_settings ADD COLUMN auto_charge_email_enabled INTEGER DEFAULT 0'); } catch {}
+  try { await db.exec('ALTER TABLE app_settings ADD COLUMN auto_charge_email_last_run_at TEXT'); } catch {}
+  try { await db.exec('ALTER TABLE app_settings ADD COLUMN auto_charge_email_last_report TEXT'); } catch {}
+  // Mailjet (plano grátis): API Key + Secret Key coladas pelo
+  // administrador em Minha conta; nunca exibidas de volta.
+  try { await db.exec('ALTER TABLE app_settings ADD COLUMN mailjet_api_key TEXT'); } catch {}
+  try { await db.exec('ALTER TABLE app_settings ADD COLUMN mailjet_secret_key TEXT'); } catch {}
   await db.exec(`
   CREATE TABLE IF NOT EXISTS push_subscriptions (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -3858,28 +3868,32 @@ function chargeResponse(row, extra = {}) {
     asaasError: extra.asaasError || null,
   };
 }
-route('POST', '/api/generate-charge', async (req, res) => {
-  const s = await getSession(req);
-  if (!s) return sendError(res, 401, 'Entre novamente.');
-  const b = await readBody(req);
-  const loanId = parseInt(b.loanId, 10);
-  const installment = parseInt(b.installment, 10);
-  const method = b.method === 'boleto' ? 'boleto' : 'pix';
-  const today = /^\d{4}-\d{2}-\d{2}$/.test(b.today || '') ? b.today : todayStr();
+// Geração/reaproveitamento da cobrança de uma parcela (Pix ou boleto),
+// reutilizável pela rota da tela de pagamento e pelo e-mail de cobrança
+// com Pix. Devolve { status, body } no mesmo formato da rota; `role`
+// ('admin' ou 'client') controla o nível de detalhe dos erros.
+async function generateInstallmentCharge({ loanId, installment, method = 'pix', today = todayStr(), role = 'admin' }) {
+  const capture = {
+    req: { headers: {} },
+    status: 500,
+    body: { ok: false, error: 'Erro interno ao gerar a cobrança.' },
+    writeHead(status) { this.status = status; },
+    end(buf) { try { this.body = JSON.parse(Buffer.from(buf).toString('utf8')); } catch {} },
+  };
+  const res = capture;
+  method = method === 'boleto' ? 'boleto' : 'pix';
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(today || '')) today = todayStr();
   const loan = await db.prepare('SELECT * FROM loans WHERE id = ?').get(loanId);
-  if (!loan) return sendError(res, 404, 'Empréstimo não encontrado.');
-  if (loan.status === 'cancelled') return sendError(res, 400, 'Este empréstimo está cancelado e não gera mais cobranças.');
-  if (s.role === 'client' && loan.client_account_id !== s.account_id) {
-    return sendError(res, 403, 'Este empréstimo não é seu.');
-  }
-  if (installment < 1 || installment > loan.installments) return sendError(res, 400, 'Parcela inválida.');
+  if (!loan) { sendError(res, 404, 'Empréstimo não encontrado.'); return capture; }
+  if (loan.status === 'cancelled') { sendError(res, 400, 'Este empréstimo está cancelado e não gera mais cobranças.'); return capture; }
+  if (installment < 1 || installment > loan.installments) { sendError(res, 400, 'Parcela inválida.'); return capture; }
   // Saldo restante de cada parcela (valor da parcela menos o já pago):
   // é o que entra no agrupamento e no valor da cobrança.
   const paidRows = await db.prepare('SELECT installment, COALESCE(SUM(amount),0) AS total FROM payments WHERE loan_id = ? GROUP BY installment').all(loanId);
   const paidMap = new Map(paidRows.map((x) => [x.installment, x.total]));
   const remainingOf = (i) => round2(loan.installment_amount - (paidMap.get(i) || 0));
   if (remainingOf(installment) <= 0.005) {
-    return sendError(res, 400, 'Esta parcela já está paga e não precisa de nova cobrança.');
+    sendError(res, 400, 'Esta parcela já está paga e não precisa de nova cobrança.'); return capture;
   }
   const originalDueDate = addDays(loan.start_date, installment - 1);
   // O Asaas não aceita vencimento no passado: parcela vencida gera a
@@ -3979,17 +3993,17 @@ route('POST', '/api/generate-charge', async (req, res) => {
         : ['PENDING', 'OVERDUE'].includes(status)
           && !!(current.identification_field || current.bank_slip_url || current.invoice_url));
     if (usable) {
-      return sendJSON(res, 200, {
+      sendJSON(res, 200, {
         ok: true,
         ...chargeResponse(current, {
           ...receivePixExtra,
           originalDueDate, dueDateAdjusted: current.due_date !== originalDueDate,
           asaasEnvironment: asaasConnected ? settings.environment : null, reused: true,
         }),
-      });
+      }); return capture;
     }
     if (['RECEIVED', 'CONFIRMED', 'RECEIVED_IN_CASH'].includes(status)) {
-      return sendError(res, 409, 'Este pagamento já foi confirmado e está sendo baixado. Aguarde alguns instantes e atualize a tela.');
+      sendError(res, 409, 'Este pagamento já foi confirmado e está sendo baixado. Aguarde alguns instantes e atualize a tela.'); return capture;
     }
     // Cobrança vencida/expirada, inválida, cancelada ou divergente:
     // cancela a antiga no Asaas (quando possível), apaga o registro e
@@ -4006,10 +4020,10 @@ route('POST', '/api/generate-charge', async (req, res) => {
   } else if (existing && method === 'pix') {
     const validation = validatePixPayload(existing.code, { amount: existing.amount, key: receivePixKey || undefined });
     if (validation.ok && chargeInstallments(existing).includes(installment) && sameChargeAmount(existing)) {
-      return sendJSON(res, 200, {
+      sendJSON(res, 200, {
         ok: true,
         ...chargeResponse(existing, { ...receivePixExtra, originalDueDate, reused: true }),
-      });
+      }); return capture;
     }
     regeneratedExpiredCharge = true;
     await deleteCharge(existing);
@@ -4086,7 +4100,7 @@ route('POST', '/api/generate-charge', async (req, res) => {
           identificationField, bankSlipUrl, invoiceUrl, pay.id, pay.status || 'PENDING',
           JSON.stringify(group), pixQrImage, pixExpiresAt, nowISO());
       const saved = await db.prepare('SELECT * FROM installment_charges WHERE id = ?').get(Number(row.lastInsertRowid));
-      return sendJSON(res, 200, {
+      sendJSON(res, 200, {
         ok: true,
         ...chargeResponse(saved, {
           ...receivePixExtra,
@@ -4097,25 +4111,25 @@ route('POST', '/api/generate-charge', async (req, res) => {
             ? 'O código anterior estava vencido ou inválido. Geramos um novo código Pix para você pagar.'
             : null,
         }),
-      });
+      }); return capture;
     } catch (e) {
       console.error(`Asaas ${method} falhou:`, e.message);
       asaasError = e.message;
       if (method === 'boleto') {
         if (belowMinimum) {
-          return sendError(res, 400, s.role === 'admin'
+          sendError(res, 400, role === 'admin'
             ? `Não foi possível gerar o boleto: o Asaas só gera boleto a partir de ${fmtBRL(ASAAS_MIN_BOLETO)} e o saldo restante (${groupLabel}) é ${fmtBRL(amount)}. Erro do Asaas: ${e.message}`
-            : `O boleto só pode ser gerado a partir de ${fmtBRL(ASAAS_MIN_BOLETO)} e o saldo restante é ${fmtBRL(amount)}. Pague via Pix ou fale com o administrador.`);
+            : `O boleto só pode ser gerado a partir de ${fmtBRL(ASAAS_MIN_BOLETO)} e o saldo restante é ${fmtBRL(amount)}. Pague via Pix ou fale com o administrador.`); return capture;
         }
-        return sendError(res, 400, s.role === 'admin'
+        sendError(res, 400, role === 'admin'
           ? `Não foi possível gerar o boleto no Asaas (${settings.environment === 'production' ? 'Produção' : 'Testes/Sandbox'}): ${e.message}`
-          : 'Não foi possível gerar o boleto agora. Tente pagar via Pix ou fale com o administrador.');
+          : 'Não foi possível gerar o boleto agora. Tente pagar via Pix ou fale com o administrador.'); return capture;
       }
     }
   } else if (method === 'boleto') {
-    return sendError(res, 400, s.role === 'admin'
+    sendError(res, 400, role === 'admin'
       ? 'Asaas não conectado: conecte a chave do Asaas na aba Asaas para gerar cobranças por boleto. Sem o Asaas, o cliente só consegue pagar via Pix com a chave de recebimento do Caixa.'
-      : 'O pagamento por boleto está indisponível no momento. Pague via Pix ou fale com o administrador.');
+      : 'O pagamento por boleto está indisponível no momento. Pague via Pix ou fale com o administrador.'); return capture;
   }
 
   // Pix gerado pelo próprio app (BR Code válido, com a chave de
@@ -4123,11 +4137,11 @@ route('POST', '/api/generate-charge', async (req, res) => {
   // Asaas não está conectado ou falhou. Com agrupamento, o código local
   // é do total do grupo.
   if (!appSettings || !receivePixKey) {
-    return sendError(res, 400, s.role === 'admin'
+    sendError(res, 400, role === 'admin'
       ? (asaasError
         ? `O Asaas não gerou a cobrança Pix agora (${asaasError}) e a chave Pix para receber pagamentos não está configurada. Cadastre a chave na aba Caixa para gerar o código pelo app.`
         : 'Asaas não conectado e chave Pix para receber pagamentos não configurada. Conecte o Asaas ou cadastre a chave na aba Caixa.')
-      : 'Não foi possível gerar o código Pix agora. Fale com o administrador.');
+      : 'Não foi possível gerar o código Pix agora. Fale com o administrador.'); return capture;
   }
   const code = buildPixPayload({
     key: receivePixKey,
@@ -4154,14 +4168,35 @@ route('POST', '/api/generate-charge', async (req, res) => {
       warning: [
         regeneratedExpiredCharge ? 'O código anterior estava vencido ou inválido. Geramos um novo código Pix para você pagar.' : '',
         asaasError
-          ? (s.role === 'admin'
+          ? (role === 'admin'
             ? `O Asaas não gerou a cobrança Pix (${asaasError}); foi gerado o código Pix do app, sem baixa automática.`
             : 'Código Pix gerado pelo app. Depois do pagamento, a baixa pode levar um tempo — se demorar, fale com o administrador.')
           : '',
       ].filter(Boolean).join(' ') || null,
-      asaasError: asaasError && s.role === 'admin' ? asaasError : null,
+      asaasError: asaasError && role === 'admin' ? asaasError : null,
     }),
   });
+  return capture;
+}
+
+
+route('POST', '/api/generate-charge', async (req, res) => {
+  const s = await getSession(req);
+  if (!s) return sendError(res, 401, 'Entre novamente.');
+  const b = await readBody(req);
+  const loanId = parseInt(b.loanId, 10);
+  const loan = await db.prepare('SELECT * FROM loans WHERE id = ?').get(loanId);
+  if (loan && s.role === 'client' && loan.client_account_id !== s.account_id) {
+    return sendError(res, 403, 'Este empréstimo não é seu.');
+  }
+  const result = await generateInstallmentCharge({
+    loanId,
+    installment: parseInt(b.installment, 10),
+    method: b.method === 'boleto' ? 'boleto' : 'pix',
+    today: /^\d{4}-\d{2}-\d{2}$/.test(b.today || '') ? b.today : todayStr(),
+    role: s.role,
+  });
+  sendJSON(res, result.status, result.body);
 });
 
 route('GET', '/api/receipt/:id', async (req, res, params) => {
@@ -5602,7 +5637,7 @@ route('POST', '/api/admin/whatsapp-settings', async (req, res) => {
 // nem chave), para a tela/registro mostrarem a falha real. Não há
 // lembrete de vencimento agendado (o site não tem rotina/cron); os
 // avisos são só dos eventos, no momento em que acontecem.
-const SITE_URL = 'https://agora-emprestimos-vercel.vercel.app/';
+const SITE_URL = 'https://agora-emprestimos-vercel-production.up.railway.app/';
 const DEFAULT_BUSINESS_EMAIL = 'agoraemprestimos@yahoo.com';
 function brevoBaseUrl() {
   // BREVO_BASE_URL existe só para testes locais com um servidor Brevo
@@ -5617,24 +5652,31 @@ function escapeHtml(s) {
 // do administrador manda; sem escolha, Yahoo configurado é o padrão e
 // o Brevo só entra se for o único configurado.
 function emailProviderState(s) {
-  const explicit = s && (s.email_provider === 'yahoo' || s.email_provider === 'brevo') ? s.email_provider : null;
-  const provider = explicit || (s && s.yahoo_app_password ? 'yahoo' : (s && s.brevo_api_key ? 'brevo' : 'yahoo'));
-  const configured = provider === 'yahoo' ? !!(s && s.yahoo_app_password) : !!(s && s.brevo_api_key);
+  const explicit = s && ['yahoo', 'brevo', 'mailjet'].includes(s.email_provider) ? s.email_provider : null;
+  const mailjetConfigured = !!(s && s.mailjet_api_key && s.mailjet_secret_key);
+  const provider = explicit || (s && s.yahoo_app_password ? 'yahoo' : (mailjetConfigured ? 'mailjet' : (s && s.brevo_api_key ? 'brevo' : 'yahoo')));
+  const configured = provider === 'yahoo' ? !!(s && s.yahoo_app_password)
+    : provider === 'mailjet' ? mailjetConfigured
+    : !!(s && s.brevo_api_key);
   return {
     provider,
     configured,
-    label: provider === 'yahoo' ? 'Yahoo (SMTP direto)' : 'Brevo',
+    label: provider === 'yahoo' ? 'Yahoo (SMTP direto)' : provider === 'mailjet' ? 'Mailjet' : 'Brevo',
     brevoConfigured: !!(s && s.brevo_api_key),
     yahooConfigured: !!(s && s.yahoo_app_password),
+    mailjetConfigured,
   };
 }
 function emailNotConfiguredMessage(s, action) {
   const st = emailProviderState(s);
-  if (!st.brevoConfigured && !st.yahooConfigured) {
-    return `Nenhum envio de e-mail configurado: salve a senha de aplicativo do Yahoo (recomendado) ou a chave do Brevo em Minha conta (Notificações por e-mail) ${action || 'antes de enviar'}. Nenhum e-mail foi enviado.`;
+  if (!st.brevoConfigured && !st.yahooConfigured && !st.mailjetConfigured) {
+    return `Nenhum envio de e-mail configurado: salve as chaves do Mailjet, a senha de aplicativo do Yahoo ou a chave do Brevo em Minha conta (Notificações por e-mail) ${action || 'antes de enviar'}. Nenhum e-mail foi enviado.`;
   }
   if (st.provider === 'yahoo') {
     return `E-mail não configurado: o provedor escolhido é o Yahoo (SMTP direto), mas falta salvar a senha de aplicativo do Yahoo em Minha conta (Notificações por e-mail) ${action || 'antes de enviar'}. Nenhum e-mail foi enviado.`;
+  }
+  if (st.provider === 'mailjet') {
+    return `E-mail não configurado: o provedor escolhido é o Mailjet, mas faltam a API Key e a Secret Key do Mailjet em Minha conta (Notificações por e-mail) ${action || 'antes de enviar'}. Nenhum e-mail foi enviado.`;
   }
   return `E-mail não configurado: o provedor escolhido é o Brevo, mas falta salvar a chave do Brevo em Minha conta (Notificações por e-mail) ${action || 'antes de enviar'}. Nenhum e-mail foi enviado.`;
 }
@@ -5718,7 +5760,7 @@ function buildMimeMessage({ from, to, subject, text, html, attachments }) {
   for (const file of files) {
     const name = String(file.name || 'anexo.pdf');
     const asciiName = name.replace(/[^\x20-\x7e]/g, '_').replace(/"/g, '');
-    const type = /\.pdf$/i.test(name) ? 'application/pdf' : 'application/octet-stream';
+    const type = /\.pdf$/i.test(name) ? 'application/pdf' : /\.png$/i.test(name) ? 'image/png' : /\.jpe?g$/i.test(name) ? 'image/jpeg' : /\.svg$/i.test(name) ? 'image/svg+xml' : 'application/octet-stream';
     parts.push([
       `Content-Type: ${type}; name="${asciiName}"`,
       'Content-Transfer-Encoding: base64',
@@ -5933,6 +5975,61 @@ async function sendViaBrevo(s, { to, subject, text, html, attachments }) {
     clearTimeout(timer);
   }
 }
+
+// Mailjet (API REST v3.1): POST /v3.1/send com autenticação básica
+// API Key:Secret Key. Remetente é o e-mail oficial do negócio (precisa
+// estar validado no Mailjet). Anexo(s) em base64 (PDF do contrato,
+// QR Code da cobrança). MAILJET_BASE_URL só para testes simulados.
+function mailjetBaseUrl() {
+  if (process.env.MAILJET_BASE_URL) return process.env.MAILJET_BASE_URL.replace(/\/$/, '');
+  return 'https://api.mailjet.com';
+}
+async function sendViaMailjet(s, { to, subject, text, html, attachments }) {
+  const sender = (s.email_sender || DEFAULT_BUSINESS_EMAIL).trim();
+  const message = {
+    From: { Email: sender, Name: 'Agora Empréstimos' },
+    To: [{ Email: String(to).trim() }],
+    Subject: subject,
+    TextPart: text,
+  };
+  if (html) message.HTMLPart = html;
+  if (Array.isArray(attachments) && attachments.length) {
+    message.Attachments = attachments.map((a) => ({
+      ContentType: /\.pdf$/i.test(a.name || '') ? 'application/pdf'
+        : /\.png$/i.test(a.name || '') ? 'image/png'
+        : /\.svg$/i.test(a.name || '') ? 'image/svg+xml' : 'application/octet-stream',
+      Filename: a.name || 'anexo',
+      Base64Content: a.content,
+    }));
+  }
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 10000);
+  try {
+    const res = await fetch(mailjetBaseUrl() + '/v3.1/send', {
+      method: 'POST',
+      headers: {
+        Authorization: 'Basic ' + Buffer.from(`${s.mailjet_api_key}:${s.mailjet_secret_key}`).toString('base64'),
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ Messages: [message] }),
+      signal: ctrl.signal,
+    });
+    const data = await res.json().catch(() => null);
+    const first = data && Array.isArray(data.Messages) ? data.Messages[0] : null;
+    if (!res.ok || (first && String(first.Status || '').toLowerCase() === 'error')) {
+      const detail = first && Array.isArray(first.Errors) && first.Errors[0]
+        ? (first.Errors[0].ErrorMessage || first.Errors[0].ErrorCode || '')
+        : '';
+      throw new Error(`O Mailjet recusou o envio (respondeu ${res.status})${detail ? ': ' + detail : ''}. Confira a API Key/Secret Key e se o remetente ${sender} está validado no Mailjet.`);
+    }
+    return { ok: true, provider: 'mailjet' };
+  } catch (e) {
+    if (e && e.name === 'AbortError') throw new Error('O Mailjet demorou demais para responder (tempo esgotado). Tente de novo em instantes.');
+    throw e;
+  } finally {
+    clearTimeout(timer);
+  }
+}
 async function sendNotificationEmail({ to, subject, text, html, attachments }) {
   let provider = null;
   try {
@@ -5942,7 +6039,7 @@ async function sendNotificationEmail({ to, subject, text, html, attachments }) {
     provider = st.provider;
     if (!st.configured) return { ok: false, skipped: true, provider, error: emailNotConfiguredMessage(s) };
     const message = { to: String(to).trim(), subject, text, html, attachments };
-    return provider === 'yahoo' ? await sendViaYahooSmtp(s, message) : await sendViaBrevo(s, message);
+    return provider === 'yahoo' ? await sendViaYahooSmtp(s, message) : provider === 'mailjet' ? await sendViaMailjet(s, message) : await sendViaBrevo(s, message);
   } catch (e) {
     const error = (e && e.message) || 'erro desconhecido ao enviar o e-mail';
     console.error(`Notificação por e-mail não enviada (${provider || 'sem provedor'}):`, error);
@@ -6010,13 +6107,18 @@ function emailSettingsPublic(s) {
     configured: st.configured,
     maskedKey: st.provider === 'yahoo'
       ? (s && s.yahoo_app_password ? maskKey(s.yahoo_app_password) : null)
-      : (s && s.brevo_api_key ? maskKey(s.brevo_api_key) : null),
+      : st.provider === 'mailjet'
+        ? (s && s.mailjet_api_key ? maskKey(s.mailjet_api_key) : null)
+        : (s && s.brevo_api_key ? maskKey(s.brevo_api_key) : null),
     provider: st.provider,
     providerLabel: st.label,
     brevoConfigured: st.brevoConfigured,
     maskedBrevoKey: s && s.brevo_api_key ? maskKey(s.brevo_api_key) : null,
     yahooConfigured: st.yahooConfigured,
     maskedYahooPassword: s && s.yahoo_app_password ? maskKey(s.yahoo_app_password) : null,
+    mailjetConfigured: st.mailjetConfigured,
+    maskedMailjetApiKey: s && s.mailjet_api_key ? maskKey(s.mailjet_api_key) : null,
+    maskedMailjetSecretKey: s && s.mailjet_secret_key ? maskKey(s.mailjet_secret_key) : null,
     senderEmail: (s && s.email_sender) || DEFAULT_BUSINESS_EMAIL,
     adminEmail: (s && s.email_admin) || DEFAULT_BUSINESS_EMAIL,
   };
@@ -6042,29 +6144,36 @@ route('POST', '/api/admin/email-settings', async (req, res) => {
   // Senha de aplicativo do Yahoo: 16 letras, às vezes exibida com
   // espaços em grupos de 4 — os espaços não fazem parte da senha.
   const yahooPassword = String(b.yahooAppPassword || '').replace(/\s+/g, '') || (current && current.yahoo_app_password) || null;
+  const mailjetApiKey = String(b.mailjetApiKey || '').trim() || (current && current.mailjet_api_key) || null;
+  const mailjetSecretKey = String(b.mailjetSecretKey || '').trim() || (current && current.mailjet_secret_key) || null;
   let provider = String(b.provider || '').trim().toLowerCase();
-  if (provider && provider !== 'yahoo' && provider !== 'brevo') {
-    return sendError(res, 400, 'Escolha o provedor de envio: Yahoo (SMTP direto) ou Brevo.');
+  if (provider && !['yahoo', 'brevo', 'mailjet'].includes(provider)) {
+    return sendError(res, 400, 'Escolha o provedor de envio: Mailjet, Yahoo (SMTP direto) ou Brevo.');
   }
   if (!provider) {
-    // Sem escolha explícita: salvou senha do Yahoo agora -> Yahoo é o
-    // padrão; senão mantém a escolha anterior (ou Brevo, se só ele).
-    provider = String(b.yahooAppPassword || '').trim() ? 'yahoo'
+    // Sem escolha explícita: salvou credencial agora -> ela vira o
+    // padrão; senão mantém a escolha anterior.
+    provider = String(b.mailjetApiKey || '').trim() || String(b.mailjetSecretKey || '').trim() ? 'mailjet'
+      : String(b.yahooAppPassword || '').trim() ? 'yahoo'
       : ((current && current.email_provider) || (yahooPassword ? 'yahoo' : 'brevo'));
   }
   if (provider === 'yahoo' && !yahooPassword) {
     return sendError(res, 400, 'Para enviar direto pelo Yahoo, informe a senha de aplicativo do Yahoo (gere em Segurança da conta do Yahoo → Gerar senha do aplicativo).');
   }
   if (provider === 'brevo' && !apiKey) {
-    return sendError(res, 400, 'Informe a chave de API do Brevo ou escolha o envio direto pelo Yahoo.');
+    return sendError(res, 400, 'Informe a chave de API do Brevo ou escolha outro provedor (Mailjet ou Yahoo direto).');
   }
-  await db.prepare(`INSERT INTO app_settings (id, brevo_api_key, email_sender, email_admin, email_provider, yahoo_app_password, updated_at)
-    VALUES (1, ?, ?, ?, ?, ?, ?)
+  if (provider === 'mailjet' && (!mailjetApiKey || !mailjetSecretKey)) {
+    return sendError(res, 400, 'Para enviar pelo Mailjet, informe a API Key e a Secret Key (em mailjet.com → Account Settings → API Key Management). O remetente precisa estar validado no Mailjet.');
+  }
+  await db.prepare(`INSERT INTO app_settings (id, brevo_api_key, email_sender, email_admin, email_provider, yahoo_app_password, mailjet_api_key, mailjet_secret_key, updated_at)
+    VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(id) DO UPDATE SET brevo_api_key = excluded.brevo_api_key,
     email_sender = excluded.email_sender, email_admin = excluded.email_admin,
     email_provider = excluded.email_provider, yahoo_app_password = excluded.yahoo_app_password,
+    mailjet_api_key = excluded.mailjet_api_key, mailjet_secret_key = excluded.mailjet_secret_key,
     updated_at = excluded.updated_at`)
-    .run(apiKey, senderEmail, adminEmail, provider, yahooPassword, nowISO());
+    .run(apiKey, senderEmail, adminEmail, provider, yahooPassword, mailjetApiKey, mailjetSecretKey, nowISO());
   // Credencial/provedor podem ter mudado: encerra a sessão SMTP em
   // cache para o próximo envio autenticar com os dados novos.
   if (yahooSmtpSession) { try { yahooSmtpSession.close(); } catch {} yahooSmtpSession = null; }
@@ -6493,6 +6602,7 @@ route('GET', '/api/admin/email-center', async (req, res) => {
     dailyLimit: EMAIL_DAILY_LIMIT,
     sentToday,
     remainingToday: Math.max(0, EMAIL_DAILY_LIMIT - sentToday),
+    autoCharge: await autoChargeEmailStatus(),
     recentSends: recent.map((x) => ({
       batchId: x.batch_id, templateTitle: x.template_title, targetType: x.target_type,
       targetGroup: x.target_group, recipientName: x.recipient_name,
@@ -6525,7 +6635,20 @@ route('POST', '/api/admin/email-center/preview', async (req, res) => {
   const b = await readBody(req);
   const resolved = await resolveEmailTarget(b);
   if (resolved.error) return sendError(res, 400, resolved.error);
-  sendJSON(res, 200, { ok: true, preview: emailCenterPreviewPayload(resolved, await emailSentToday()) });
+  const preview = emailCenterPreviewPayload(resolved, await emailSentToday());
+  // Modelos de cobrança/vencimento incluem o Pix de pagamento de cada
+  // destinatário; a prévia mostra o do primeiro (valor, código e chave).
+  if (CHARGE_EMAIL_TEMPLATE_IDS.has(resolved.template.id) && resolved.recipients.length) {
+    const built = await buildChargeEmail(resolved.recipients[0], {});
+    if (!built.error) {
+      preview.charge = built.charge;
+      preview.body = preview.body + '\n\n--- Pix para pagamento ---\n'
+        + built.paragraphs.slice(2).join('\n\n');
+    } else {
+      preview.chargeError = built.error;
+    }
+  }
+  sendJSON(res, 200, { ok: true, preview });
 });
 route('POST', '/api/admin/email-center/send', async (req, res) => {
   const a = await adminFromSession(req, res); if (!a) return;
@@ -6547,7 +6670,28 @@ route('POST', '/api/admin/email-center/send', async (req, res) => {
   const report = { sent: 0, failed: 0, skippedNoEmail: resolved.skippedNoEmail, recipientCount: resolved.recipients.length };
   for (const r of resolved.recipients) {
     const rendered = renderEmailTemplate(resolved.template, r.vars);
-    const result = await notificationEmail(r.email, rendered.subject, rendered.body.split(/\n\n+/));
+    let result;
+    if (CHARGE_EMAIL_TEMPLATE_IDS.has(resolved.template.id)) {
+      // Cobrança com Pix: anexa valor exato, copia-e-cola, QR Code e
+      // chave aleatória gerados para este destinatário.
+      const built = await buildChargeEmail(r, {});
+      if (!built.error) {
+        result = await sendNotificationEmail({
+          to: r.email, subject: rendered.subject,
+          text: [...rendered.body.split(/\n\n+/), '--- Pix para pagamento ---', ...built.paragraphs.slice(2),
+            `Acesse o site: ${SITE_URL}`, 'Agora Empréstimos'].join('\n\n'),
+          html: '<div style="font-family:Arial,Helvetica,sans-serif;font-size:15px;line-height:1.5;color:#1a1a1a">'
+            + rendered.body.split(/\n\n+/).map((p) => `<p>${escapeHtml(p)}</p>`).join('')
+            + '<hr>' + built.html.replace(/^<div[^>]*>/, '').replace(/<\/div>$/, '')
+            + '</div>',
+          attachments: built.attachments,
+        });
+      } else {
+        result = await notificationEmail(r.email, rendered.subject, rendered.body.split(/\n\n+/));
+      }
+    } else {
+      result = await notificationEmail(r.email, rendered.subject, rendered.body.split(/\n\n+/));
+    }
     const status = result && result.ok ? 'sent' : 'failed';
     if (status === 'sent') report.sent++; else report.failed++;
     await db.prepare(`INSERT INTO email_send_log
@@ -6561,6 +6705,322 @@ route('POST', '/api/admin/email-center/send', async (req, res) => {
     .run('email_center_send', a.admin.id, null, null,
       `Administrador enviou o modelo "${resolved.template.title}" (${resolved.targetType}${resolved.targetGroup ? '/' + resolved.targetGroup : ''}): ${report.sent} enviado(s), ${report.failed} falha(s), ${report.skippedNoEmail} sem e-mail válido.`, nowISO());
   sendJSON(res, 200, { ok: true, report, sentToday: await emailSentToday(), remainingToday: Math.max(0, EMAIL_DAILY_LIMIT - (await emailSentToday())) });
+});
+
+
+// ---- Cobrança por e-mail com Pix (manual e automática)
+// Diego pediu em 26/12/2026: o administrador pode enviar manualmente a
+// cobrança com o Pix para pagamento, e o site pode disparar sozinho
+// (interruptor desligado por padrão). O e-mail traz valor exato,
+// vencimento, parcelas incluídas (agrupadas até o mínimo do Asaas
+// quando pequenas), código Pix copia-e-cola, QR Code (imagem no corpo
+// e anexada) e a chave Pix aleatória explícita. Se o provedor estiver
+// bloqueado (Brevo desativado/Yahoo sem senha de aplicativo), o erro
+// real fica registrado em email_send_log — nunca finge sucesso.
+const CHARGE_EMAIL_TEMPLATE_IDS = new Set([
+  'parcela-vence-hoje', 'parcela-vence-amanha', 'parcela-vencida-1-dia',
+  'parcela-vencida-varios-dias', 'cobranca-amigavel', 'ultima-chamada-regularizacao',
+]);
+// Parcela em aberto mais antiga de um cliente (ou de um empréstimo
+// específico): é ela que a cobrança cobre (com agrupamento, se pequena).
+async function earliestOpenInstallment(cpf, loanId) {
+  const loans = loanId
+    ? await db.prepare("SELECT * FROM loans WHERE id = ? AND status = 'active'").all(loanId)
+    : await db.prepare("SELECT * FROM loans WHERE client_cpf = ? AND status = 'active' ORDER BY id ASC").all(digits(cpf));
+  let best = null;
+  for (const loan of loans) {
+    const inst = await loanInstallments(loan);
+    for (const x of inst) {
+      if (x.remaining <= 0.005) continue;
+      if (!best || x.dueDate < best.dueDate) best = { loan, installment: x.installment, dueDate: x.dueDate, remaining: x.remaining };
+      break; // só a primeira em aberto de cada empréstimo
+    }
+  }
+  return best;
+}
+// Monta a cobrança Pix + conteúdo do e-mail para um destinatário.
+// Devolve { error } quando não há parcela em aberto ou a cobrança não
+// pôde ser gerada (sem Asaas e sem chave de recebimento, por exemplo).
+async function buildChargeEmail(recipient, { loanId = null } = {}) {
+  const open = await earliestOpenInstallment(recipient.cpf, loanId);
+  if (!open) return { error: 'Este cliente não tem parcela em aberto para cobrar.' };
+  const result = await generateInstallmentCharge({
+    loanId: open.loan.id, installment: open.installment, method: 'pix', role: 'admin',
+  });
+  if (result.status !== 200 || !result.body || !result.body.code) {
+    return { error: (result.body && result.body.error) || 'Não foi possível gerar a cobrança Pix agora.' };
+  }
+  const c = result.body;
+  const today = todayStr();
+  const overdue = c.originalDueDate < today;
+  const dueToday = c.originalDueDate === today;
+  const firstName = String(recipient.name || 'cliente').trim().split(/\s+/)[0];
+  const installmentsText = c.grouped
+    ? `parcelas ${c.firstInstallment} a ${c.lastInstallment}`
+    : `parcela ${c.firstInstallment}`;
+  const subject = overdue
+    ? `Parcela vencida — pague via Pix, ${firstName}`
+    : dueToday
+      ? `Sua parcela vence hoje — pague via Pix, ${firstName}`
+      : `Cobrança Pix — ${installmentsText} vence em ${fmtDateBR(c.originalDueDate)}, ${firstName}`;
+  const keyLine = c.receivePixKey
+    ? `Chave Pix para pagamento (copiar e colar): ${c.receivePixKey} — no app do seu banco, toque em Pix → Pagar com chave, cole a chave, confira o recebedor e pague o valor exato de ${fmtBRL(c.amount)}.`
+    : null;
+  const paragraphs = [
+    `Olá, ${firstName}!`,
+    overdue
+      ? `Sua ${installmentsText} do empréstimo #${open.loan.id}, com vencimento em ${fmtDateBR(c.originalDueDate)}, ainda consta em aberto. Acontece — o importante é regularizar, e você pode pagar agora mesmo pelo Pix abaixo.`
+      : dueToday
+        ? `Sua ${installmentsText} do empréstimo #${open.loan.id} vence hoje, ${fmtDateBR(c.originalDueDate)}. Pague agora pelo Pix abaixo e fique em dia.`
+        : `Sua ${installmentsText} do empréstimo #${open.loan.id} vence em ${fmtDateBR(c.originalDueDate)}. Você já pode pagar pelo Pix abaixo e ficar tranquilo(a).`,
+    `Valor exato a pagar: ${fmtBRL(c.amount)} (${installmentsText}).`,
+    'Pix copia-e-cola (copie o código inteiro e cole no app do seu banco, em Pix → Pix copia e cola):',
+    c.code,
+    ...(keyLine ? [keyLine] : []),
+    'O QR Code para pagamento vai anexado a este e-mail (qr-code-pix) e também aparece na aba "Minhas parcelas" do site.',
+    'Se já pagou, desconsidere este aviso e guarde o comprovante. Se estiver com dificuldade para pagar, fale com a gente pelo atendimento no site — queremos ajudar você a ficar em dia.',
+  ];
+  const text = [...paragraphs, `Acesse o site: ${SITE_URL}`, 'Agora Empréstimos'].join('\n\n');
+  const qrImg = c.pixQrCodeImage
+    ? `<p style="text-align:center"><img src="${c.pixQrCodeImage}" alt="QR Code Pix para pagamento" width="240" height="240" style="background:#fff;border:1px solid #ddd;border-radius:12px;padding:10px"></p>`
+    : '';
+  const html = '<div style="font-family:Arial,Helvetica,sans-serif;font-size:15px;line-height:1.5;color:#1a1a1a">'
+    + paragraphs.map((p) => (p === c.code
+      ? `<p style="word-break:break-all;background:#f2f7f2;border:1px solid #cfe3d2;border-radius:10px;padding:12px;font-family:monospace;font-size:13px">${escapeHtml(p)}</p>`
+      : `<p>${escapeHtml(p)}</p>`)).join('')
+    + qrImg
+    + `<p><a href="${SITE_URL}">Acessar o site do Agora Empréstimos</a></p>`
+    + '<p>Agora Empréstimos</p></div>';
+  // QR Code anexado: imagem do Asaas (PNG) ou SVG gerado pelo app.
+  let attachments;
+  if (c.pixQrImage) {
+    attachments = [{ name: 'qr-code-pix.png', content: String(c.pixQrImage).replace(/^data:image\/png;base64,/, '') }];
+  } else if (c.pixQrCodeImage && c.pixQrCodeImage.startsWith('data:image/svg+xml')) {
+    const svg = decodeURIComponent(c.pixQrCodeImage.split(',').slice(1).join(','));
+    attachments = [{ name: 'qr-code-pix.svg', content: Buffer.from(svg, 'utf8').toString('base64') }];
+  }
+  return {
+    subject, text, html, attachments, paragraphs,
+    charge: {
+      loanId: open.loan.id,
+      amount: c.amount,
+      installments: c.installments,
+      grouped: !!c.grouped,
+      dueDate: c.originalDueDate,
+      chargeDueDate: c.dueDate,
+      overdue,
+      dueToday,
+      code: c.code,
+      pixQrCodeImage: c.pixQrCodeImage || null,
+      receivePixKey: c.receivePixKey || null,
+      provider: c.provider || null,
+      warning: c.warning || null,
+    },
+  };
+}
+async function logChargeEmail({ batchId, templateId, templateTitle, targetType, recipient, subject, result, adminId }) {
+  const status = result && result.ok ? 'sent' : 'failed';
+  await db.prepare(`INSERT INTO email_send_log
+    (batch_id, template_id, template_title, target_type, target_group, recipient_name, recipient_email, recipient_cpf, subject, status, error_message, sent_date, admin_id, created_at)
+    VALUES (?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+    .run(batchId, templateId, templateTitle, targetType, recipient.name, recipient.email, recipient.cpf,
+      subject, status, status === 'sent' ? null : ((result && result.error) || 'O provedor não confirmou o envio'),
+      todayStr(), adminId || null, nowISO());
+  return status;
+}
+// Destinatário da cobrança manual: por empréstimo (detalhe) ou por CPF
+// (ficha do cliente), com e-mail válido obrigatório.
+async function chargeEmailRecipient(b) {
+  const loanId = b.loanId ? parseInt(b.loanId, 10) : null;
+  let cpf = digits(b.cpf || '');
+  if (loanId) {
+    const loan = await db.prepare('SELECT * FROM loans WHERE id = ?').get(loanId);
+    if (!loan) return { error: 'Empréstimo não encontrado.', status: 404 };
+    cpf = digits(loan.client_cpf);
+  }
+  if (!cpf) return { error: 'Informe o cliente ou o empréstimo para cobrar.' };
+  const all = await emailRecipients();
+  const recipient = all.find((r) => r.cpf === cpf);
+  if (!recipient) return { error: 'Cliente não encontrado.', status: 404 };
+  if (!recipient.email || !validEmail(recipient.email)) {
+    return { error: `${recipient.name} está sem e-mail válido no cadastro. Atualize o e-mail do cliente antes de enviar a cobrança.` };
+  }
+  return { recipient, loanId };
+}
+route('POST', '/api/admin/charge-email/preview', async (req, res) => {
+  const a = await adminFromSession(req, res); if (!a) return;
+  const b = await readBody(req);
+  const found = await chargeEmailRecipient(b);
+  if (found.error) return sendError(res, found.status || 400, found.error);
+  const built = await buildChargeEmail(found.recipient, { loanId: found.loanId });
+  if (built.error) return sendError(res, 400, built.error);
+  const settings = await getAppSettings();
+  const st = emailProviderState(settings);
+  sendJSON(res, 200, {
+    ok: true,
+    preview: {
+      recipientName: found.recipient.name,
+      recipientEmail: found.recipient.email,
+      subject: built.subject,
+      body: built.text,
+      charge: built.charge,
+      configured: st.configured,
+      providerLabel: st.label,
+      senderEmail: (settings && settings.email_sender) || DEFAULT_BUSINESS_EMAIL,
+    },
+  });
+});
+route('POST', '/api/admin/charge-email/send', async (req, res) => {
+  const a = await adminFromSession(req, res); if (!a) return;
+  const b = await readBody(req);
+  if (b.confirm !== true) return sendError(res, 400, 'Confirme o envio para continuar. Nenhum e-mail foi enviado.');
+  const settings = await getAppSettings();
+  const st = emailProviderState(settings);
+  if (!st.configured) return sendError(res, 400, emailNotConfiguredMessage(settings, 'antes de enviar a cobrança'));
+  const found = await chargeEmailRecipient(b);
+  if (found.error) return sendError(res, found.status || 400, found.error);
+  if ((await emailSentToday()) >= EMAIL_DAILY_LIMIT) {
+    return sendError(res, 400, `Limite diário de segurança atingido (${EMAIL_DAILY_LIMIT} e-mails/dia). Tente amanhã. Nenhum e-mail foi enviado.`);
+  }
+  const built = await buildChargeEmail(found.recipient, { loanId: found.loanId });
+  if (built.error) return sendError(res, 400, built.error);
+  const result = await sendNotificationEmail({
+    to: found.recipient.email, subject: built.subject, text: built.text, html: built.html, attachments: built.attachments,
+  });
+  const status = await logChargeEmail({
+    batchId: newToken().slice(0, 16), templateId: 'cobranca-pix', templateTitle: 'Cobrança com Pix',
+    targetType: 'manual-charge', recipient: found.recipient, subject: built.subject, result, adminId: a.admin.id,
+  });
+  await db.prepare('INSERT INTO admin_audit (action, admin_id, target_loan_id, amount, details, created_at) VALUES (?, ?, ?, ?, ?, ?)')
+    .run('charge_email_send', a.admin.id, built.charge.loanId, built.charge.amount,
+      `Administrador enviou cobrança com Pix por e-mail para ${found.recipient.name} (${found.recipient.email}): ${fmtBRL(built.charge.amount)}, ${built.charge.grouped ? 'parcelas ' + built.charge.installments.join(' a ') : 'parcela ' + built.charge.installments[0]} — ${status === 'sent' ? 'enviado' : 'falhou: ' + ((result && result.error) || 'provedor não confirmou')}.`, nowISO());
+  if (status !== 'sent') {
+    return sendError(res, 400, `Não foi possível enviar a cobrança pelo ${st.label}. ${(result && result.error) || 'Confira a configuração em Minha conta.'} A falha ficou registrada em Últimos envios.`);
+  }
+  sendJSON(res, 200, { ok: true, sentTo: found.recipient.email, charge: built.charge, providerLabel: st.label });
+});
+
+// Disparo automático: com o interruptor ligado, o servidor verifica de
+// hora em hora (timer interno, sem cron externo) quem tem parcela
+// vencendo hoje ou vencida e envia no máximo 1 cobrança por cliente
+// por dia (tentativa registrada conta, para não repetir em caso de
+// falha do provedor no mesmo dia), respeitando o limite diário.
+let autoChargeEmailRunning = false;
+async function autoChargeEmailStatus() {
+  const s = await getAppSettings();
+  let lastReport = null;
+  try { lastReport = s && s.auto_charge_email_last_report ? JSON.parse(s.auto_charge_email_last_report) : null; } catch {}
+  const recent = await db.prepare(`SELECT recipient_name, recipient_email, subject, status, error_message, created_at
+    FROM email_send_log WHERE target_type = 'auto-charge' ORDER BY id DESC LIMIT 10`).all();
+  return {
+    enabled: !!(s && Number(s.auto_charge_email_enabled) === 1),
+    lastRunAt: (s && s.auto_charge_email_last_run_at) || null,
+    lastReport,
+    recentAutoSends: recent.map((x) => ({
+      recipientName: x.recipient_name, recipientEmail: x.recipient_email, subject: x.subject,
+      status: x.status, errorMessage: x.error_message || null, createdAt: x.created_at,
+    })),
+  };
+}
+async function runAutoChargeEmails(source = 'timer') {
+  if (autoChargeEmailRunning) return { skipped: 'already-running' };
+  autoChargeEmailRunning = true;
+  try {
+    await ensureInit();
+    const settings = await getAppSettings();
+    if (!settings || Number(settings.auto_charge_email_enabled) !== 1) {
+      return { skipped: 'disabled' };
+    }
+    const st = emailProviderState(settings);
+    const report = {
+      source, checkedAt: nowISO(), eligible: 0, sent: 0, failed: 0,
+      skippedNoEmail: 0, skippedAlreadyToday: 0, skippedDailyLimit: 0, errors: [],
+    };
+    if (!st.configured) {
+      report.errors.push({ name: 'Provedor de e-mail', error: emailNotConfiguredMessage(settings) });
+    } else {
+      const recipients = await emailRecipients();
+      const byCpf = new Map(recipients.map((r) => [r.cpf, r]));
+      const loans = await db.prepare("SELECT * FROM loans WHERE status = 'active' ORDER BY id ASC").all();
+      const dueCpfs = new Set();
+      for (const loan of loans) {
+        const open = await earliestOpenInstallment(loan.client_cpf, loan.id);
+        if (open && open.dueDate <= todayStr()) dueCpfs.add(digits(loan.client_cpf));
+      }
+      report.eligible = dueCpfs.size;
+      const batchId = newToken().slice(0, 16);
+      for (const cpf of dueCpfs) {
+        const recipient = byCpf.get(cpf);
+        if (!recipient || !recipient.email || !validEmail(recipient.email)) { report.skippedNoEmail++; continue; }
+        const already = await db.prepare(`SELECT id FROM email_send_log
+          WHERE target_type = 'auto-charge' AND recipient_cpf = ? AND sent_date = ? LIMIT 1`).get(cpf, todayStr());
+        if (already) { report.skippedAlreadyToday++; continue; }
+        if ((await emailSentToday()) >= EMAIL_DAILY_LIMIT) { report.skippedDailyLimit++; continue; }
+        const built = await buildChargeEmail(recipient, {});
+        if (built.error) {
+          report.failed++;
+          report.errors.push({ name: recipient.name, error: built.error });
+          await logChargeEmail({
+            batchId, templateId: 'cobranca-pix-automatica', templateTitle: 'Cobrança automática com Pix',
+            targetType: 'auto-charge', recipient, subject: 'Cobrança com Pix — Agora Empréstimos',
+            result: { ok: false, error: built.error }, adminId: null,
+          });
+          continue;
+        }
+        const result = await sendNotificationEmail({
+          to: recipient.email, subject: built.subject, text: built.text, html: built.html, attachments: built.attachments,
+        });
+        const status = await logChargeEmail({
+          batchId, templateId: 'cobranca-pix-automatica', templateTitle: 'Cobrança automática com Pix',
+          targetType: 'auto-charge', recipient, subject: built.subject, result, adminId: null,
+        });
+        if (status === 'sent') report.sent++;
+        else {
+          report.failed++;
+          report.errors.push({ name: recipient.name, error: (result && result.error) || 'O provedor não confirmou o envio' });
+        }
+      }
+    }
+    report.errors = report.errors.slice(0, 10);
+    await db.prepare(`INSERT INTO app_settings (id, auto_charge_email_last_run_at, auto_charge_email_last_report, updated_at)
+      VALUES (1, ?, ?, ?)
+      ON CONFLICT(id) DO UPDATE SET auto_charge_email_last_run_at = excluded.auto_charge_email_last_run_at,
+      auto_charge_email_last_report = excluded.auto_charge_email_last_report, updated_at = excluded.updated_at`)
+      .run(report.checkedAt, JSON.stringify(report), nowISO());
+    return report;
+  } finally {
+    autoChargeEmailRunning = false;
+  }
+}
+route('GET', '/api/admin/auto-charge-email', async (req, res) => {
+  const a = await adminFromSession(req, res); if (!a) return;
+  sendJSON(res, 200, { ok: true, autoCharge: await autoChargeEmailStatus() });
+});
+route('POST', '/api/admin/auto-charge-email', async (req, res) => {
+  const a = await adminFromSession(req, res); if (!a) return;
+  const b = await readBody(req);
+  if (hashPassword(b.adminPassword || '', a.admin.salt) !== a.admin.password_hash) {
+    return sendError(res, 401, 'Senha do administrador não confere.');
+  }
+  const enabled = b.enabled === true;
+  await db.prepare(`INSERT INTO app_settings (id, auto_charge_email_enabled, updated_at)
+    VALUES (1, ?, ?)
+    ON CONFLICT(id) DO UPDATE SET auto_charge_email_enabled = excluded.auto_charge_email_enabled,
+    updated_at = excluded.updated_at`)
+    .run(enabled ? 1 : 0, nowISO());
+  await db.prepare('INSERT INTO admin_audit (action, admin_id, target_loan_id, amount, details, created_at) VALUES (?, ?, ?, ?, ?, ?)')
+    .run(enabled ? 'auto_charge_email_enabled' : 'auto_charge_email_disabled', a.admin.id, null, null,
+      `Administrador ${enabled ? 'ligou' : 'desligou'} a cobrança automática por e-mail com Pix (máximo de 1 por cliente por dia, para parcela vencendo hoje ou vencida).`, nowISO());
+  sendJSON(res, 200, { ok: true, autoCharge: await autoChargeEmailStatus() });
+});
+route('POST', '/api/admin/auto-charge-email/run', async (req, res) => {
+  const a = await adminFromSession(req, res); if (!a) return;
+  const status = await autoChargeEmailStatus();
+  if (!status.enabled) {
+    return sendError(res, 400, 'A cobrança automática está desligada. Ligue o interruptor (com sua senha) antes de disparar.');
+  }
+  const report = await runAutoChargeEmails('manual-run');
+  sendJSON(res, 200, { ok: true, report, autoCharge: await autoChargeEmailStatus() });
 });
 
 // ---- Notificações diretas no navegador/aplicativo (Web Push)
@@ -7751,5 +8211,11 @@ if (require.main === module) {
   server.listen(PORT, HOST, () => {
     console.log(`Agora Empréstimos rodando em http://${HOST}:${PORT}`);
     console.log(`Banco de dados: ${DB_URL}`);
+    // Cobrança automática por e-mail com Pix: verificação de hora em
+    // hora (e uma primeira 1 minuto após subir), só age se o
+    // administrador tiver ligado o interruptor na aba E-mails.
+    const autoChargeTick = () => { runAutoChargeEmails('timer').catch((e) => console.error('Cobrança automática por e-mail falhou:', e.message)); };
+    setTimeout(autoChargeTick, 60 * 1000).unref();
+    setInterval(autoChargeTick, 60 * 60 * 1000).unref();
   });
 }

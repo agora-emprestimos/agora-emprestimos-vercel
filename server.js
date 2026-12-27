@@ -5930,8 +5930,8 @@ function smtpFriendlyError(provider, stage, code, serverText, password) {
   }[stage] || `enviar pelo ${name}`;
   return `Não foi possível ${where}${code ? ` (resposta ${code} do servidor` : ''}${detail ? `: ${detail}` : ''}${code ? ')' : ''}.`;
 }
-function openSmtpSession(provider, user, password) {
-  const cfg = smtpConfig(provider);
+function openSmtpSession(provider, user, password, cfgOverride) {
+  const cfg = cfgOverride || smtpConfig(provider);
   const name = smtpProviderName(provider);
   return new Promise((resolve, reject) => {
     let socket = null;
@@ -6061,7 +6061,17 @@ async function sendViaSmtp(provider, s, message) {
       try { smtpSessions[provider].close(); } catch {}
       smtpSessions[provider] = null;
     }
-    if (!smtpSessions[provider]) smtpSessions[provider] = await openSmtpSession(provider, sender, password);
+    if (!smtpSessions[provider]) {
+      try {
+        smtpSessions[provider] = await openSmtpSession(provider, sender, password);
+      } catch (e) {
+        // Hospedagem pode bloquear a porta 465: tenta 587 com STARTTLS
+        // antes de desistir (só na conexão, nunca repete envio aceito).
+        const cfg = smtpConfig(provider);
+        if (cfg.port !== 465 || process.env[provider === 'gmail' ? 'GMAIL_SMTP_PORT' : 'YAHOO_SMTP_PORT']) throw e;
+        smtpSessions[provider] = await openSmtpSession(provider, sender, password, { ...cfg, port: 587, mode: 'starttls' });
+      }
+    }
     try {
       return await smtpSessions[provider].send({ ...message, from: sender });
     } catch (e) {

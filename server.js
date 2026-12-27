@@ -6266,9 +6266,8 @@ route('GET', '/api/admin/email-settings', async (req, res) => {
 route('POST', '/api/admin/email-settings', async (req, res) => {
   const a = await adminFromSession(req, res); if (!a) return;
   const b = await readBody(req);
-  if (hashPassword(b.adminPassword || '', a.admin.salt) !== a.admin.password_hash) {
-    return sendError(res, 401, 'Senha do administrador não confere.');
-  }
+  // Sessão de administrador já autenticada basta para salvar o provedor
+  // de e-mail (pedido do Diego: digitar a senha de novo travava a tela).
   const senderEmail = String(b.senderEmail || DEFAULT_BUSINESS_EMAIL).trim().toLowerCase();
   const adminEmail = String(b.adminEmail || DEFAULT_BUSINESS_EMAIL).trim().toLowerCase();
   if (!validEmail(senderEmail)) return sendError(res, 400, 'Informe um e-mail remetente válido.');

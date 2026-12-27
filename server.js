@@ -413,6 +413,11 @@ async function initDb() {
   // recusa o código. Cobranças antigas ficam NULL e são conferidas
   // pelo vencimento/status e, quando possível, direto no Asaas.
   try { await db.exec('ALTER TABLE installment_charges ADD COLUMN pix_expires_at TEXT'); } catch {}
+  // Juros de atraso (5,90% ao dia, desde 27/12/2026): quanto do valor
+  // da cobrança/baixa foi juros de atraso. Pagamentos antigos ficam
+  // NULL/0 — passado já pago não é recalculado.
+  try { await db.exec('ALTER TABLE installment_charges ADD COLUMN late_interest_amount REAL DEFAULT 0'); } catch {}
+  try { await db.exec('ALTER TABLE payments ADD COLUMN late_interest_amount REAL DEFAULT 0'); } catch {}
   // Data de nascimento do cliente (cadastro). Perfis antigos ficam sem a
   // data (NULL) até o cliente completar em "Meus dados" ou no próximo pedido.
   try { await db.exec('ALTER TABLE client_profiles ADD COLUMN birth_date TEXT'); } catch {}
@@ -737,6 +742,35 @@ const addDays = (dateStr, days) => {
 };
 const digits = (s) => String(s || '').replace(/\D/g, '');
 const round2 = (n) => Math.round((n + Number.EPSILON) * 100) / 100;
+
+// Juros de atraso definidos pelo Diego em 27/12/2026: 5,90% POR DIA
+// sobre o saldo vencido da parcela, juros simples (5,90% × dias, sem
+// capitalizar). Exemplo confirmado: parcela de R$ 29,40 vencida há
+// 1 dia paga R$ 31,13; há 2 dias, R$ 32,87. No dia do vencimento não
+// há juros. A cobrança vale a partir da publicação: parcela já
+// vencida antes dela só acumula juros dos dias posteriores à data de
+// início abaixo (empréstimos existentes entram no atraso futuro, sem
+// recalcular o passado). Se a publicação atrasar, ajustar esta data.
+const LATE_INTEREST_RATE = 0.059;
+const LATE_INTEREST_START_DATE = /^\d{4}-\d{2}-\d{2}$/.test(process.env.AGORA_LATE_INTEREST_START_DATE || '')
+  ? process.env.AGORA_LATE_INTEREST_START_DATE : '2026-12-27';
+const diffDays = (from, to) => Math.round(
+  (Date.parse(to + 'T12:00:00Z') - Date.parse(from + 'T12:00:00Z')) / 86400000);
+// Cálculo central do atraso de uma parcela: dias de atraso reais,
+// dias efetivamente cobrados (a partir da publicação), juros do dia
+// e total atualizado. Datas em America/Sao_Paulo via todayStr().
+function lateInterestFor(remaining, dueDate, today = todayStr()) {
+  const balance = Math.max(0, round2(remaining || 0));
+  const daysOverdue = Math.max(0, diffDays(dueDate, today));
+  const chargedFrom = dueDate > LATE_INTEREST_START_DATE ? dueDate : LATE_INTEREST_START_DATE;
+  const chargedDays = balance > 0.005 ? Math.max(0, diffDays(chargedFrom, today)) : 0;
+  const lateInterest = round2(balance * LATE_INTEREST_RATE * chargedDays);
+  return {
+    daysOverdue, chargedDays, lateInterest,
+    lateRate: LATE_INTEREST_RATE,
+    updatedAmount: round2(balance + lateInterest),
+  };
+}
 
 function hashPassword(password, salt) {
   return crypto.scryptSync(password, salt, 64).toString('hex');
@@ -1907,10 +1941,17 @@ async function runSerasaDirectCreditCheck(settings, cpf) {
 }
 
 // ------------------------------------------------------------- loan helpers
-async function loanInstallments(loan) {
-  const paid = await db.prepare('SELECT installment, amount FROM payments WHERE loan_id = ?').all(loan.id);
+async function loanInstallments(loan, today = todayStr()) {
+  const paid = await db.prepare('SELECT installment, amount, late_interest_amount FROM payments WHERE loan_id = ?').all(loan.id);
+  // payments.amount é o total recebido; a parte de juros de atraso
+  // fica em late_interest_amount e NÃO abate o principal da parcela.
   const paidMap = new Map();
-  for (const p of paid) paidMap.set(p.installment, round2((paidMap.get(p.installment) || 0) + p.amount));
+  const latePaidMap = new Map();
+  for (const p of paid) {
+    const late = round2(p.late_interest_amount || 0);
+    paidMap.set(p.installment, round2((paidMap.get(p.installment) || 0) + p.amount - late));
+    latePaidMap.set(p.installment, round2((latePaidMap.get(p.installment) || 0) + late));
+  }
   const charges = await db.prepare('SELECT * FROM installment_charges WHERE loan_id = ?').all(loan.id);
   const chargeMap = new Map();
   for (const c of charges) {
@@ -1923,10 +1964,19 @@ async function loanInstallments(loan) {
     const remaining = round2(loan.installment_amount - paidAmt);
     let status = 'upcoming';
     if (remaining <= 0) status = 'paid';
-    else if (due < todayStr()) status = 'overdue';
+    else if (due < today) status = 'overdue';
+    // Juros de atraso do dia sobre o saldo vencido (parcela paga não
+    // acumula; pagamento parcial mantém juros sobre o saldo restante).
+    const late = remaining > 0.005
+      ? lateInterestFor(remaining, due, today)
+      : { daysOverdue: 0, chargedDays: 0, lateInterest: 0, lateRate: LATE_INTEREST_RATE, updatedAmount: 0 };
     out.push({
       installment: i, dueDate: due, amount: loan.installment_amount,
       paid: paidAmt, remaining, status,
+      daysOverdue: late.daysOverdue, lateChargedDays: late.chargedDays,
+      lateInterest: late.lateInterest, lateRate: late.lateRate,
+      lateInterestPaid: latePaidMap.get(i) || 0,
+      updatedAmount: remaining > 0.005 ? late.updatedAmount : 0,
       pix: chargeMap.get(`${i}:pix`) || null,
       boleto: chargeMap.get(`${i}:boleto`) || null,
     });
@@ -1948,13 +1998,18 @@ async function loanInstallments(loan) {
   return out;
 }
 async function loanSummary(loan) {
-  const paid = (await db.prepare('SELECT COALESCE(SUM(amount), 0) AS t FROM payments WHERE loan_id = ?').get(loan.id)).t;
+  const paidRow = await db.prepare(
+    'SELECT COALESCE(SUM(amount), 0) AS t, COALESCE(SUM(late_interest_amount), 0) AS late FROM payments WHERE loan_id = ?').get(loan.id);
+  const paid = round2(paidRow.t - (paidRow.late || 0));
+  const lateInterestPaid = round2(paidRow.late || 0);
   const remaining = round2(loan.total_to_pay - paid);
   const inst = await loanInstallments(loan);
   const dueToday = inst.filter((x) => x.dueDate === todayStr() && x.status !== 'paid')
     .reduce((s, x) => s + x.remaining, 0);
+  // Atraso já com os juros do dia: é o valor atualizado a receber.
   const overdue = inst.filter((x) => x.status === 'overdue')
-    .reduce((s, x) => s + x.remaining, 0);
+    .reduce((s, x) => s + x.updatedAmount, 0);
+  const lateInterestOpen = inst.reduce((s, x) => s + (x.lateInterest || 0), 0);
   // Telefone do cliente para os botões de WhatsApp do administrador
   // (conta do site primeiro; cadastro do operador como reserva).
   const acc = loan.client_cpf
@@ -1962,7 +2017,12 @@ async function loanSummary(loan) {
   const cli = !acc && loan.client_cpf
     ? await db.prepare('SELECT phone FROM clients WHERE cpf = ?').get(loan.client_cpf) : null;
   const clientPhone = (acc && acc.phone) || (cli && cli.phone) || '';
-  return { ...loan, paid: round2(paid), remaining, dueToday: round2(dueToday), overdue: round2(overdue), installmentsDetail: inst, clientPhone };
+  return {
+    ...loan, paid, remaining, dueToday: round2(dueToday), overdue: round2(overdue),
+    lateInterestOpen: round2(lateInterestOpen), lateInterestPaid,
+    remainingUpdated: round2(remaining + lateInterestOpen),
+    installmentsDetail: inst, clientPhone,
+  };
 }
 async function getClientLimit(cpf) {
   const row = await db.prepare('SELECT limit_amount, approved_status FROM clients WHERE cpf = ?').get(digits(cpf));
@@ -1997,7 +2057,8 @@ async function requestBlockForCpf(cpfRaw) {
   // empréstimo nem é bloqueado por ele (só consome o limite próprio).
   const loans = await db.prepare("SELECT * FROM loans WHERE client_cpf = ? AND status = 'active' AND model != 'pix_parcelado' ORDER BY id DESC").all(cpf);
   for (const loan of loans) {
-    const paid = (await db.prepare('SELECT COALESCE(SUM(amount), 0) AS t FROM payments WHERE loan_id = ?').get(loan.id)).t;
+    const paidRow = await db.prepare('SELECT COALESCE(SUM(amount), 0) AS t, COALESCE(SUM(late_interest_amount), 0) AS late FROM payments WHERE loan_id = ?').get(loan.id);
+    const paid = round2(paidRow.t - (paidRow.late || 0));
     const remaining = round2(loan.total_to_pay - paid);
     if (remaining > 0.005) {
       const inst = await loanInstallments(loan);
@@ -2051,7 +2112,8 @@ async function pixParceladoState(cpfRaw) {
       loan = await db.prepare('SELECT * FROM loans WHERE id = ?').get(use.loan_id);
       if (loan && loan.status === 'cancelled') principalOpen = 0;
       else if (loan) {
-        const paid = (await db.prepare('SELECT COALESCE(SUM(amount), 0) AS t FROM payments WHERE loan_id = ?').get(loan.id)).t;
+        const paidRow = await db.prepare('SELECT COALESCE(SUM(amount), 0) AS t, COALESCE(SUM(late_interest_amount), 0) AS late FROM payments WHERE loan_id = ?').get(loan.id);
+        const paid = round2(paidRow.t - (paidRow.late || 0));
         const principalReturned = loan.total_to_pay > 0
           ? Math.min(loan.amount, round2(paid * loan.amount / loan.total_to_pay)) : 0;
         principalOpen = Math.max(0, round2(loan.amount - principalReturned));
@@ -2446,7 +2508,8 @@ async function buildContractText(app, loan, pixUse) {
     '',
     '3. ATRASO E INADIMPLÊNCIA',
     '3.1. Parcela vencida e não paga caracteriza inadimplência. Em caso de atraso, o CREDOR poderá cobrar o valor vencido, suspender novos empréstimos ao DEVEDOR e adotar as medidas de cobrança cabíveis, inclusive o registro da dívida nos órgãos de proteção ao crédito, na forma da lei.',
-    '3.2. O DEVEDOR deve manter seus dados de contato atualizados para receber avisos de vencimento e de cobrança.',
+    '3.2. Sobre o saldo vencido de cada parcela incidem juros de atraso de 5,90% (cinco vírgula noventa por cento) ao dia, calculados de forma simples (5,90% multiplicado pelo número de dias de atraso, sem capitalização), a partir do dia seguinte ao vencimento até o pagamento. Exemplo: parcela de R$ 29,40 vencida há 1 dia é paga por R$ 31,13; vencida há 2 dias, por R$ 32,87. No dia do vencimento não há juros de atraso, e parcela paga não acumula juros. Em pagamento parcial, os juros continuam incidindo sobre o saldo vencido restante. O valor atualizado do dia aparece na área do cliente ("Minhas parcelas") e é o valor da cobrança Pix/boleto gerada.',
+    '3.3. O DEVEDOR deve manter seus dados de contato atualizados para receber avisos de vencimento e de cobrança.',
     '',
     '4. QUITAÇÃO ANTECIPADA',
     '4.1. O DEVEDOR pode quitar antecipadamente, a qualquer tempo, o saldo restante do empréstimo, pagando as parcelas em aberto pelo aplicativo/site ou combinando a quitação com o CREDOR.',
@@ -2535,8 +2598,9 @@ async function computeDelinquency(cpf, settings) {
       if (inst.status !== 'overdue') continue;
       overdueApp.push({
         source: 'app', loanId: loan.id, installment: inst.installment,
-        dueDate: inst.dueDate, amount: inst.remaining, fullAmount: inst.amount,
-        paid: inst.paid,
+        dueDate: inst.dueDate, amount: inst.updatedAmount, fullAmount: inst.amount,
+        remaining: inst.remaining, daysOverdue: inst.daysOverdue,
+        lateInterest: inst.lateInterest, paid: inst.paid,
         asaasStatus: (inst.pix && inst.pix.provider_status) || (inst.boleto && inst.boleto.provider_status) || null,
       });
     }
@@ -3839,6 +3903,13 @@ function chargeResponse(row, extra = {}) {
     lastInstallment: covered[covered.length - 1],
     grouped: covered.length > 1,
     amount: row.amount,
+    // Cliente não vê a quebra/taxa (decisão do Diego): só o valor
+    // atualizado. Administrador continua vendo juros e taxa.
+    ...(extra.hideLateInterest ? {} : {
+      lateInterestAmount: round2(extra.lateInterestAmount !== undefined
+        ? extra.lateInterestAmount : (row.late_interest_amount || 0)),
+      lateRate: LATE_INTEREST_RATE,
+    }),
     dueDate: row.due_date || row.dueDate,
     originalDueDate: extra.originalDueDate || row.due_date || row.dueDate,
     dueDateAdjusted: !!extra.dueDateAdjusted,
@@ -3893,9 +3964,14 @@ async function generateInstallmentCharge({ loanId, installment, method = 'pix', 
   if (installment < 1 || installment > loan.installments) { sendError(res, 400, 'Parcela inválida.'); return capture; }
   // Saldo restante de cada parcela (valor da parcela menos o já pago):
   // é o que entra no agrupamento e no valor da cobrança.
-  const paidRows = await db.prepare('SELECT installment, COALESCE(SUM(amount),0) AS total FROM payments WHERE loan_id = ? GROUP BY installment').all(loanId);
+  const paidRows = await db.prepare('SELECT installment, COALESCE(SUM(amount - COALESCE(late_interest_amount, 0)),0) AS total FROM payments WHERE loan_id = ? GROUP BY installment').all(loanId);
   const paidMap = new Map(paidRows.map((x) => [x.installment, x.total]));
   const remainingOf = (i) => round2(loan.installment_amount - (paidMap.get(i) || 0));
+  // Valor atualizado do dia: saldo + juros de atraso (5,90% ao dia).
+  // Cobrança gerada ontem com valor menor não é reaproveitada hoje —
+  // sameChargeAmount compara com o atualizado de hoje e regenera.
+  const lateOf = (i) => lateInterestFor(Math.max(0, remainingOf(i)), addDays(loan.start_date, i - 1), today);
+  const updatedOf = (i) => lateOf(i).updatedAmount;
   if (remainingOf(installment) <= 0.005) {
     sendError(res, 400, 'Esta parcela já está paga e não precisa de nova cobrança.'); return capture;
   }
@@ -3912,6 +3988,7 @@ async function generateInstallmentCharge({ loanId, installment, method = 'pix', 
   const receivePixKey = appSettings && appSettings.receive_pix_key
     ? normalizePixKey(appSettings.receive_pix_key) : null;
   const receivePixExtra = {
+    hideLateInterest: role === 'client',
     receivePixKey,
     receivePixName: appSettings ? appSettings.receive_pix_name : null,
     receivePixCity: appSettings ? appSettings.receive_pix_city : null,
@@ -3922,13 +3999,19 @@ async function generateInstallmentCharge({ loanId, installment, method = 'pix', 
   const minAmount = asaasConnected ? asaasMinForMethod(method) : 0;
   const group = [];
   let amount = 0;
+  let lateInterestTotal = 0;
   for (let i = installment; i <= loan.installments && amount < minAmount - 0.005; i++) {
     const remaining = remainingOf(i);
     if (remaining <= 0.005) break;
     group.push(i);
-    amount = round2(amount + remaining);
+    amount = round2(amount + updatedOf(i));
+    lateInterestTotal = round2(lateInterestTotal + lateOf(i).lateInterest);
   }
-  if (!group.length) { group.push(installment); amount = remainingOf(installment); }
+  if (!group.length) {
+    group.push(installment);
+    amount = updatedOf(installment);
+    lateInterestTotal = lateOf(installment).lateInterest;
+  }
   const belowMinimum = asaasConnected && amount < minAmount - 0.005;
   const groupLabel = installmentsLabel(group);
   // Cobrança existente do mesmo método cobrindo a parcela pedida
@@ -3937,7 +4020,7 @@ async function generateInstallmentCharge({ loanId, installment, method = 'pix', 
   const existing = sameMethod.find((c) => chargeInstallments(c).includes(installment)) || null;
   let regeneratedExpiredCharge = false;
   const coveredRemaining = (row) => round2(chargeInstallments(row)
-    .reduce((sum, i) => sum + Math.max(0, remainingOf(i)), 0));
+    .reduce((sum, i) => sum + updatedOf(i), 0));
   const sameChargeAmount = (row) => {
     const covered = coveredRemaining(row);
     return covered > 0.005 && Math.abs(Number(row.amount || 0) - covered) <= 0.005;
@@ -4098,11 +4181,11 @@ async function generateInstallmentCharge({ loanId, installment, method = 'pix', 
         }
       }
       const row = await db.prepare(`INSERT INTO installment_charges
-        (loan_id, installment, amount, due_date, method, code, barcode, identification_field, bank_slip_url, invoice_url, provider, provider_payment_id, provider_status, installments_json, pix_qr_image, pix_expires_at, created_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'asaas', ?, ?, ?, ?, ?, ?)`)
+        (loan_id, installment, amount, due_date, method, code, barcode, identification_field, bank_slip_url, invoice_url, provider, provider_payment_id, provider_status, installments_json, pix_qr_image, pix_expires_at, late_interest_amount, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'asaas', ?, ?, ?, ?, ?, ?, ?)`)
         .run(loanId, group[0], amount, dueDate, method, code, identificationField,
           identificationField, bankSlipUrl, invoiceUrl, pay.id, pay.status || 'PENDING',
-          JSON.stringify(group), pixQrImage, pixExpiresAt, nowISO());
+          JSON.stringify(group), pixQrImage, pixExpiresAt, lateInterestTotal, nowISO());
       const saved = await db.prepare('SELECT * FROM installment_charges WHERE id = ?').get(Number(row.lastInsertRowid));
       sendJSON(res, 200, {
         ok: true,
@@ -4158,9 +4241,9 @@ async function generateInstallmentCharge({ loanId, installment, method = 'pix', 
     txid: `AGORA${loanId}P${group[0]}X${group[group.length - 1]}V${Math.round(amount * 100)}`,
   });
   const row = await db.prepare(`INSERT INTO installment_charges
-    (loan_id, installment, amount, due_date, method, code, barcode, provider, provider_payment_id, provider_status, installments_json, created_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?, 'local', NULL, NULL, ?, ?)`)
-    .run(loanId, group[0], amount, dueDate, method, code, null, JSON.stringify(group), nowISO());
+    (loan_id, installment, amount, due_date, method, code, barcode, provider, provider_payment_id, provider_status, installments_json, late_interest_amount, created_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, 'local', NULL, NULL, ?, ?, ?)`)
+    .run(loanId, group[0], amount, dueDate, method, code, null, JSON.stringify(group), lateInterestTotal, nowISO());
   const saved = await db.prepare('SELECT * FROM installment_charges WHERE id = ?').get(Number(row.lastInsertRowid));
   sendJSON(res, 200, {
     ok: true,
@@ -5428,12 +5511,23 @@ route('POST', '/api/record-payment', async (req, res) => {
   const summary = await loanSummary(loan);
   const inst = summary.installmentsDetail.find((x) => x.installment === installment);
   if (!inst || inst.remaining <= 0) return sendError(res, 400, 'Esta parcela já está quitada.');
-  if (amount > inst.remaining + 0.01) return sendError(res, 400, `O valor restante desta parcela é ${fmtBRL(inst.remaining)}.`);
+  // Baixa manual aceita até o valor atualizado do dia (saldo + juros
+  // de atraso). O que passar do saldo é registrado como juros de
+  // atraso; pagamento parcial abate o saldo e o restante continua
+  // acumulando juros sobre o saldo vencido.
+  if (amount > inst.updatedAmount + 0.01) {
+    return sendError(res, 400, inst.lateInterest > 0
+      ? `O valor atualizado desta parcela hoje é ${fmtBRL(inst.updatedAmount)} (${fmtBRL(inst.remaining)} + ${fmtBRL(inst.lateInterest)} de juros de atraso).`
+      : `O valor restante desta parcela é ${fmtBRL(inst.remaining)}.`);
+  }
+  const latePart = round2(Math.max(0, Math.min(inst.lateInterest, amount - inst.remaining)));
   const method = ['Pix', 'Dinheiro', 'Cartão', 'Transferência', 'Outro'].includes(b.method) ? b.method : 'Pix';
-  const info = await db.prepare("INSERT INTO payments (loan_id, installment, amount, method, paid_at, created_at) VALUES (?, ?, ?, ?, ?, ?)")
-    .run(loan.id, installment, round2(amount), method, nowISO(), nowISO());
+  const info = await db.prepare("INSERT INTO payments (loan_id, installment, amount, method, paid_at, created_at, late_interest_amount) VALUES (?, ?, ?, ?, ?, ?, ?)")
+    .run(loan.id, installment, round2(amount), method, nowISO(), nowISO(), latePart);
   await db.prepare("INSERT INTO cash_entries (type, amount, method, description, date, loan_id, created_at) VALUES ('in', ?, ?, ?, ?, ?, ?)")
-    .run(round2(amount), method, `Pagamento parcela ${installment} — ${loan.client_name}`, todayStr(), loan.id, nowISO());
+    .run(round2(amount), method,
+      `Pagamento parcela ${installment} — ${loan.client_name}${latePart > 0 ? ` (inclui ${fmtBRL(latePart)} de juros de atraso)` : ''}`,
+      todayStr(), loan.id, nowISO());
   const after = await loanSummary(await db.prepare('SELECT * FROM loans WHERE id = ?').get(loan.id));
   if (after.remaining <= 0) await db.prepare("UPDATE loans SET status = 'paid' WHERE id = ?").run(loan.id);
   // Aviso ao cliente (o administrador registrou a baixa, então não
@@ -5451,7 +5545,11 @@ route('POST', '/api/record-payment', async (req, res) => {
       ? `Parcela ${installment} de ${fmtBRL(amount)} confirmada. Empréstimo totalmente quitado!`
       : `Parcela ${installment} de ${fmtBRL(amount)} confirmada. Saldo restante: ${fmtBRL(after.remaining)}.`),
   ]);
-  sendJSON(res, 200, { ok: true, paymentId: Number(info.lastInsertRowid), remaining: after.remaining, settled: after.remaining <= 0 });
+  sendJSON(res, 200, {
+    ok: true, paymentId: Number(info.lastInsertRowid), remaining: after.remaining,
+    remainingUpdated: after.remainingUpdated, lateInterestAmount: latePart,
+    settled: after.remaining <= 0,
+  });
 });
 
 route('DELETE', '/api/payment/:id', async (req, res, params) => {
@@ -6823,6 +6921,11 @@ async function buildChargeEmail(recipient, { loanId = null } = {}) {
         ? `Sua ${installmentsText} do empréstimo #${open.loan.id} vence hoje, ${fmtDateBR(c.originalDueDate)}. Pague agora pelo Pix abaixo e fique em dia.`
         : `Sua ${installmentsText} do empréstimo #${open.loan.id} vence em ${fmtDateBR(c.originalDueDate)}. Você já pode pagar pelo Pix abaixo e ficar tranquilo(a).`,
     `Valor exato a pagar: ${fmtBRL(c.amount)} (${installmentsText}).`,
+    // Texto ao cliente sem mencionar taxa/encargos (decisão do Diego):
+    // só o valor atualizado de hoje.
+    ...(c.lateInterestAmount > 0.005
+      ? ['Esse é o valor atualizado para pagamento hoje. Pagando hoje, você regulariza pelo valor acima; a partir de amanhã o valor pode mudar.']
+      : []),
     'Pix copia-e-cola (copie o código inteiro e cole no app do seu banco, em Pix → Pix copia e cola):',
     c.code,
     ...(keyLine ? [keyLine] : []),
@@ -6853,6 +6956,8 @@ async function buildChargeEmail(recipient, { loanId = null } = {}) {
     charge: {
       loanId: open.loan.id,
       amount: c.amount,
+      lateInterestAmount: c.lateInterestAmount || 0,
+      lateRate: LATE_INTEREST_RATE,
       installments: c.installments,
       grouped: !!c.grouped,
       dueDate: c.originalDueDate,
@@ -7331,7 +7436,7 @@ async function adminLiveSummary() {
   const paidByLoan = new Map();
   if (activeLoans.length) {
     const paidRows = await db.prepare(
-      `SELECT loan_id, installment, SUM(amount) AS t FROM payments
+      `SELECT loan_id, installment, SUM(amount - COALESCE(late_interest_amount, 0)) AS t FROM payments
        WHERE loan_id IN (${activeLoans.map(() => '?').join(',')}) GROUP BY loan_id, installment`)
       .all(...activeLoans.map((l) => l.id));
     for (const r of paidRows) {
@@ -7347,8 +7452,12 @@ async function adminLiveSummary() {
       const remaining = round2(loan.installment_amount - (paidByLoanInst.get(`${loan.id}:${i}`) || 0));
       if (remaining <= 0) continue;
       const due = addDays(loan.start_date, i - 1);
-      if (due < today) { overdueInstallments++; overdueAmount += remaining; }
-      else if (due === today) dueTodayAmount += remaining;
+      if (due < today) {
+        overdueInstallments++;
+        const late = lateInterestFor(remaining, due, today);
+        overdueAmount += late.updatedAmount;
+        openAmount += late.lateInterest;
+      } else if (due === today) dueTodayAmount += remaining;
     }
   }
   const receivedToday = round2((await db.prepare("SELECT COALESCE(SUM(amount),0) AS t FROM payments WHERE paid_at >= ?").get(todayStr() + 'T00:00:00')).t);
@@ -7665,18 +7774,25 @@ route('POST', '/api/sync-asaas-payments', async (req, res) => {
         let toDistribute = round2(ch.amount);
         let insertedTotal = 0;
         const paidNow = [];
+        let lateInsertedTotal = 0;
         if (loan) {
           for (const inst of covered) {
             if (toDistribute <= 0.005) break;
-            const already = (await db.prepare('SELECT COALESCE(SUM(amount),0) AS total FROM payments WHERE loan_id = ? AND installment = ?').get(ch.loan_id, inst)).total;
+            const already = (await db.prepare('SELECT COALESCE(SUM(amount - COALESCE(late_interest_amount, 0)),0) AS total FROM payments WHERE loan_id = ? AND installment = ?').get(ch.loan_id, inst)).total;
             const remaining = round2(loan.installment_amount - already);
             if (remaining <= 0.005) continue;
-            const part = round2(Math.min(remaining, toDistribute));
+            // A cobrança já nasceu com o valor atualizado do dia da
+            // geração (saldo + juros de atraso): distribui até esse
+            // total por parcela e registra quanto foi juros.
+            const late = lateInterestFor(remaining, addDays(loan.start_date, inst - 1), todayStr());
+            const part = round2(Math.min(late.updatedAmount, toDistribute));
+            const latePart = round2(Math.max(0, Math.min(late.lateInterest, part - remaining)));
             const payMethod = ch.method === 'boleto' ? 'Boleto' : 'Pix';
-            await db.prepare("INSERT INTO payments (loan_id, installment, amount, method, paid_at, created_at) VALUES (?, ?, ?, ?, ?, ?)")
-              .run(ch.loan_id, inst, part, payMethod, nowISO(), nowISO());
+            await db.prepare("INSERT INTO payments (loan_id, installment, amount, method, paid_at, created_at, late_interest_amount) VALUES (?, ?, ?, ?, ?, ?, ?)")
+              .run(ch.loan_id, inst, part, payMethod, nowISO(), nowISO(), latePart);
             toDistribute = round2(toDistribute - part);
             insertedTotal = round2(insertedTotal + part);
+            lateInsertedTotal = round2(lateInsertedTotal + latePart);
             paidNow.push(inst);
           }
         }
@@ -7684,7 +7800,9 @@ route('POST', '/api/sync-asaas-payments', async (req, res) => {
           const payMethod = ch.method === 'boleto' ? 'Boleto' : 'Pix';
           const label = installmentsLabel(paidNow);
           await db.prepare("INSERT INTO cash_entries (type, amount, method, description, date, loan_id, created_at) VALUES ('in', ?, ?, ?, ?, ?, ?)")
-            .run(insertedTotal, payMethod, `${payMethod} recebido (Asaas) — ${label}`, todayStr(), ch.loan_id, nowISO());
+            .run(insertedTotal, payMethod,
+              `${payMethod} recebido (Asaas) — ${label}${lateInsertedTotal > 0 ? ` (inclui ${fmtBRL(lateInsertedTotal)} de juros de atraso)` : ''}`,
+              todayStr(), ch.loan_id, nowISO());
           const after = await loanSummary(loan);
           if (after.remaining <= 0) await db.prepare("UPDATE loans SET status = 'paid' WHERE id = ?").run(ch.loan_id);
           // Baixa nova vinda do Asaas: avisa o cliente e o administrador.

@@ -3155,11 +3155,14 @@ async function openChargeEmailModal({ cpf, loanId, name }) {
   openModal(`
   <h2>✉️ Enviar cobrança com Pix</h2>
   <p class="small">Para <strong>${esc(p.recipientName)}</strong> (${esc(p.recipientEmail)}) · remetente ${esc(p.senderEmail)} pelo ${esc(p.providerLabel)}.</p>
-  <p><strong>${BRL(c.amount)}</strong> · ${c.grouped ? `parcelas ${c.installments[0]} a ${c.installments[c.installments.length - 1]}` : 'parcela ' + c.installments[0]} · vencimento ${String(c.dueDate || '').split('-').reverse().join('/')}${c.overdue ? ' <span class="badge failed">vencida</span>' : c.dueToday ? ' <span class="badge pending">vence hoje</span>' : ''}</p>
-  ${c.pixQrCodeImage ? `<div style="text-align:center"><img src="${c.pixQrCodeImage}" alt="QR Code Pix" width="200" height="200" style="background:#fff;border:1px solid var(--border);border-radius:12px;padding:8px"></div>` : ''}
-  <p class="small">Pix copia-e-cola que vai no e-mail:</p>
-  <code class="pix">${esc(c.code || '')}</code>
-  ${c.receivePixKey ? `<p class="small">Chave Pix para pagamento: <strong>${esc(c.receivePixKey)}</strong></p>` : ''}
+  <p>${c.grouped ? `parcelas ${c.installments[0]} a ${c.installments[c.installments.length - 1]}` : 'parcela ' + c.installments[0]} · vencimento ${String(c.dueDate || '').split('-').reverse().join('/')}${c.overdue ? ' <span class="badge failed">vencida</span>' : c.dueToday ? ' <span class="badge pending">vence hoje</span>' : ''}</p>
+  <div style="background:#eaf6ec;border:2px solid #1d7a3a;border-radius:12px;padding:14px;text-align:center;margin:12px 0">
+    <div class="small">Valor exato a pagar</div>
+    <div style="font-size:34px;font-weight:bold;color:#14532d">${BRL(c.amount)}</div>
+    ${c.receivePixKey ? `<div class="small" style="margin-top:8px">🔑 Chave Pix aleatória<br><strong style="word-break:break-all">${esc(c.receivePixKey)}</strong></div>` : ''}
+  </div>
+  <div style="text-align:center"><img src="/qr-pix-chave-aleatoria.png" alt="QR Code Pix" width="220" height="220" style="background:#fff;border:1px solid var(--border);border-radius:12px;padding:8px"></div>
+  <p class="small">Site atualizado: <a href="https://agora-emprestimos-vercel-production.up.railway.app/" target="_blank" rel="noopener">agora-emprestimos-vercel-production.up.railway.app</a></p>
   <p><strong>Assunto:</strong> ${esc(p.subject)}</p>
   <div style="white-space:pre-wrap;border:1px solid var(--border);border-radius:8px;padding:12px;max-height:260px;overflow:auto" class="small">${esc(p.body)}</div>
   ${p.configured ? '' : '<div class="err">E-mail ainda não configurado: salve a senha de aplicativo do Gmail (ou as chaves do Mailjet / senha do Yahoo / chave do Brevo) em Minha conta → Notificações por e-mail.</div>'}

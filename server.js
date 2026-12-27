@@ -6613,10 +6613,25 @@ async function emailRecipients() {
   }
   const profiles = await db.prepare("SELECT client_account_id, CASE WHEN proof_data IS NOT NULL AND proof_data <> '' THEN 1 ELSE 0 END AS proof_data, CASE WHEN id_document_data IS NOT NULL AND id_document_data <> '' THEN 1 ELSE 0 END AS id_document_data, CASE WHEN selfie_data IS NOT NULL AND selfie_data <> '' THEN 1 ELSE 0 END AS selfie_data, pix_key FROM client_profiles").all();
   const profileByAccount = new Map(profiles.map((p) => [p.client_account_id, p]));
-  const out = await Promise.all([...byCpf.values()].map(async (r) => {
-    const signals = await clientSignals(r.cpf);
-    const summaries = signals._activeSummaries || [];
-    delete signals._activeSummaries;
+  // Consultas em lote (a aba E-mails não pode fazer 5 consultas por
+  // cliente no banco remoto — demorava quase 1 minuto).
+  const pendingCpfs = new Set((await db.prepare("SELECT DISTINCT cpf FROM loan_applications WHERE status = 'pending'").all()).map((x) => digits(x.cpf)));
+  const awaitingCpfs = new Set((await db.prepare("SELECT DISTINCT cpf FROM loan_applications WHERE status = 'awaiting_acceptance'").all()).map((x) => digits(x.cpf)));
+  const pendingContractCpfs = new Set((await db.prepare("SELECT DISTINCT client_cpf FROM loan_contracts WHERE status = 'pending'").all()).map((x) => digits(x.client_cpf)));
+  const activeLoanRows = await db.prepare("SELECT * FROM loans WHERE status = 'active' ORDER BY id DESC").all();
+  const summariesByCpf = new Map();
+  for (const summary of await Promise.all(activeLoanRows.map(loanSummary))) {
+    const cpf = digits(summary.client_cpf);
+    if (!summariesByCpf.has(cpf)) summariesByCpf.set(cpf, []);
+    summariesByCpf.get(cpf).push(summary);
+  }
+  const out = [...byCpf.values()].map((r) => {
+    const signals = {
+      pendingApplication: pendingCpfs.has(r.cpf) ? true : null,
+      awaitingAcceptance: awaitingCpfs.has(r.cpf) ? true : null,
+      contract: pendingContractCpfs.has(r.cpf) ? { status: 'pending' } : null,
+    };
+    const summaries = summariesByCpf.get(r.cpf) || [];
     const openLoans = summaries.filter((l) => l.remaining > 0.005);
     const unpaid = openLoans.flatMap((l) => l.installmentsDetail.filter((x) => x.remaining > 0.005));
     const overdue = unpaid.filter((x) => x.status === 'overdue');
@@ -6653,7 +6668,7 @@ async function emailRecipients() {
         site: SITE_URL,
       },
     };
-  }));
+  });
   out.sort((x, y) => String(x.name).localeCompare(String(y.name), 'pt-BR'));
   return out;
 }

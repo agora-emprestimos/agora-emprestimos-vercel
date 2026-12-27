@@ -753,7 +753,7 @@ const round2 = (n) => Math.round((n + Number.EPSILON) * 100) / 100;
 // recalcular o passado). Se a publicação atrasar, ajustar esta data.
 const LATE_INTEREST_RATE = 0.059;
 const LATE_INTEREST_START_DATE = /^\d{4}-\d{2}-\d{2}$/.test(process.env.AGORA_LATE_INTEREST_START_DATE || '')
-  ? process.env.AGORA_LATE_INTEREST_START_DATE : '2026-12-27';
+  ? process.env.AGORA_LATE_INTEREST_START_DATE : '2026-12-26';
 const diffDays = (from, to) => Math.round(
   (Date.parse(to + 'T12:00:00Z') - Date.parse(from + 'T12:00:00Z')) / 86400000);
 // Cálculo central do atraso de uma parcela: dias de atraso reais,

@@ -4209,7 +4209,6 @@ async function renderAdminEmails(body) {
   if (btnAutoToggle) btnAutoToggle.onclick = (e) => withBusy(e.currentTarget, async () => {
     const m = $('#auto-charge-msg');
     const turningOn = !(data.autoCharge && data.autoCharge.enabled);
-    if (turningOn && !confirm('Ligar a cobrança automática? O site vai enviar e-mail com Pix para clientes com parcela vencendo hoje ou vencida, no máximo 1 por cliente por dia.')) return;
     try {
       await api('/api/admin/auto-charge-email', { method: 'POST', body: JSON.stringify({ enabled: turningOn }) });
       state.emailResult = `<div class="ok">Cobrança automática ${turningOn ? 'LIGADA — o site dispara sozinho de hora em hora.' : 'DESLIGADA — nenhum disparo automático.'}</div>`;

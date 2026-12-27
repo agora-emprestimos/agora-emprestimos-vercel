@@ -7162,9 +7162,7 @@ route('GET', '/api/admin/auto-charge-email', async (req, res) => {
 route('POST', '/api/admin/auto-charge-email', async (req, res) => {
   const a = await adminFromSession(req, res); if (!a) return;
   const b = await readBody(req);
-  if (hashPassword(b.adminPassword || '', a.admin.salt) !== a.admin.password_hash) {
-    return sendError(res, 401, 'Senha do administrador não confere.');
-  }
+  // Sessão de administrador autenticada basta (mesma regra do provedor).
   const enabled = b.enabled === true;
   await db.prepare(`INSERT INTO app_settings (id, auto_charge_email_enabled, updated_at)
     VALUES (1, ?, ?)

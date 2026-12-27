@@ -4732,7 +4732,16 @@ route('GET', '/api/clients', async (req, res) => {
   // pendente de cliente novo) também aparece, para a sinalização de
   // pedidos funcionar na aba Clientes. Sem id de clients: limite/excluir
   // pela ficha (que usa o CPF).
-  const accounts = await db.prepare('SELECT id, cpf, name, email, phone FROM client_accounts ORDER BY name').all();
+  const [accounts, manuals, apps, profiles, pendingRows, awaitingRows, pendingContractRows, activeLoanRows] = await Promise.all([
+    db.prepare('SELECT id, cpf, name, email, phone FROM client_accounts ORDER BY name').all(),
+    db.prepare('SELECT cpf, name, email, phone FROM clients ORDER BY name').all(),
+    db.prepare('SELECT id, cpf, full_name, email, phone, client_account_id, proposed_amount, approved_amount FROM loan_applications ORDER BY id DESC').all(),
+    db.prepare("SELECT client_account_id, CASE WHEN proof_data IS NOT NULL AND proof_data <> '' THEN 1 ELSE 0 END AS proof_data, CASE WHEN id_document_data IS NOT NULL AND id_document_data <> '' THEN 1 ELSE 0 END AS id_document_data, CASE WHEN selfie_data IS NOT NULL AND selfie_data <> '' THEN 1 ELSE 0 END AS selfie_data, pix_key FROM client_profiles").all(),
+    db.prepare("SELECT DISTINCT cpf FROM loan_applications WHERE status = 'pending'").all(),
+    db.prepare("SELECT DISTINCT cpf FROM loan_applications WHERE status = 'awaiting_acceptance'").all(),
+    db.prepare("SELECT DISTINCT client_cpf FROM loan_contracts WHERE status = 'pending'").all(),
+    db.prepare("SELECT * FROM loans WHERE status = 'active' ORDER BY id DESC").all(),
+  ]);
   for (const acc of accounts) {
     if (known.has(acc.cpf)) continue;
     known.add(acc.cpf);
@@ -6594,31 +6603,36 @@ async function resolveEmailTemplate(b) {
 // para montar os grupos e preencher as variáveis dos modelos.
 async function emailRecipients() {
   const byCpf = new Map();
-  const accounts = await db.prepare('SELECT id, cpf, name, email, phone FROM client_accounts ORDER BY name').all();
+  const [accounts, manuals, apps, profiles, pendingRows, awaitingRows, pendingContractRows, activeLoanRows] = await Promise.all([
+    db.prepare('SELECT id, cpf, name, email, phone FROM client_accounts ORDER BY name').all(),
+    db.prepare('SELECT cpf, name, email, phone FROM clients ORDER BY name').all(),
+    db.prepare('SELECT id, cpf, full_name, email, phone, client_account_id, proposed_amount, approved_amount FROM loan_applications ORDER BY id DESC').all(),
+    db.prepare("SELECT client_account_id, CASE WHEN proof_data IS NOT NULL AND proof_data <> '' THEN 1 ELSE 0 END AS proof_data, CASE WHEN id_document_data IS NOT NULL AND id_document_data <> '' THEN 1 ELSE 0 END AS id_document_data, CASE WHEN selfie_data IS NOT NULL AND selfie_data <> '' THEN 1 ELSE 0 END AS selfie_data, pix_key FROM client_profiles").all(),
+    db.prepare("SELECT DISTINCT cpf FROM loan_applications WHERE status = 'pending'").all(),
+    db.prepare("SELECT DISTINCT cpf FROM loan_applications WHERE status = 'awaiting_acceptance'").all(),
+    db.prepare("SELECT DISTINCT client_cpf FROM loan_contracts WHERE status = 'pending'").all(),
+    db.prepare("SELECT * FROM loans WHERE status = 'active' ORDER BY id DESC").all(),
+  ]);
   for (const acc of accounts) {
     byCpf.set(digits(acc.cpf), { cpf: digits(acc.cpf), name: acc.name, email: acc.email, phone: acc.phone, accountId: acc.id });
   }
-  const manuals = await db.prepare('SELECT cpf, name, email, phone FROM clients ORDER BY name').all();
   for (const c of manuals) {
     const cpf = digits(c.cpf);
     if (!byCpf.has(cpf)) byCpf.set(cpf, { cpf, name: c.name, email: c.email, phone: c.phone, accountId: null });
     else if (!byCpf.get(cpf).email && c.email) byCpf.get(cpf).email = c.email;
   }
-  const apps = await db.prepare('SELECT id, cpf, full_name, email, phone, client_account_id, proposed_amount, approved_amount FROM loan_applications ORDER BY id DESC').all();
   const latestAppByCpf = new Map();
   for (const app of apps) {
     const cpf = digits(app.cpf);
     if (!latestAppByCpf.has(cpf)) latestAppByCpf.set(cpf, app);
     if (!byCpf.has(cpf)) byCpf.set(cpf, { cpf, name: app.full_name, email: app.email, phone: app.phone, accountId: app.client_account_id || null });
   }
-  const profiles = await db.prepare("SELECT client_account_id, CASE WHEN proof_data IS NOT NULL AND proof_data <> '' THEN 1 ELSE 0 END AS proof_data, CASE WHEN id_document_data IS NOT NULL AND id_document_data <> '' THEN 1 ELSE 0 END AS id_document_data, CASE WHEN selfie_data IS NOT NULL AND selfie_data <> '' THEN 1 ELSE 0 END AS selfie_data, pix_key FROM client_profiles").all();
   const profileByAccount = new Map(profiles.map((p) => [p.client_account_id, p]));
   // Consultas em lote (a aba E-mails não pode fazer 5 consultas por
   // cliente no banco remoto — demorava quase 1 minuto).
-  const pendingCpfs = new Set((await db.prepare("SELECT DISTINCT cpf FROM loan_applications WHERE status = 'pending'").all()).map((x) => digits(x.cpf)));
-  const awaitingCpfs = new Set((await db.prepare("SELECT DISTINCT cpf FROM loan_applications WHERE status = 'awaiting_acceptance'").all()).map((x) => digits(x.cpf)));
-  const pendingContractCpfs = new Set((await db.prepare("SELECT DISTINCT client_cpf FROM loan_contracts WHERE status = 'pending'").all()).map((x) => digits(x.client_cpf)));
-  const activeLoanRows = await db.prepare("SELECT * FROM loans WHERE status = 'active' ORDER BY id DESC").all();
+  const pendingCpfs = new Set(pendingRows.map((x) => digits(x.cpf)));
+  const awaitingCpfs = new Set(awaitingRows.map((x) => digits(x.cpf)));
+  const pendingContractCpfs = new Set(pendingContractRows.map((x) => digits(x.client_cpf)));
   const summariesByCpf = new Map();
   for (const summary of await Promise.all(activeLoanRows.map(loanSummary))) {
     const cpf = digits(summary.client_cpf);
@@ -6749,10 +6763,14 @@ function emailCenterPreviewPayload(resolved, sentToday) {
 }
 route('GET', '/api/admin/email-center', async (req, res) => {
   const a = await adminFromSession(req, res); if (!a) return;
-  const settings = await getAppSettings();
-  const recipients = await emailRecipients();
-  const sentToday = await emailSentToday();
-  const recent = await db.prepare('SELECT batch_id, template_title, target_type, target_group, recipient_name, recipient_email, subject, status, error_message, created_at FROM email_send_log ORDER BY id DESC LIMIT 20').all();
+  const [settings, recipients, sentToday, recent, customTemplates, autoCharge] = await Promise.all([
+    getAppSettings(),
+    emailRecipients(),
+    emailSentToday(),
+    db.prepare('SELECT batch_id, template_title, target_type, target_group, recipient_name, recipient_email, subject, status, error_message, created_at FROM email_send_log ORDER BY id DESC LIMIT 20').all(),
+    db.prepare('SELECT * FROM email_custom_templates ORDER BY title').all(),
+    autoChargeEmailStatus(),
+  ]);
   const st = emailProviderState(settings);
   sendJSON(res, 200, {
     ok: true,
@@ -6762,7 +6780,7 @@ route('GET', '/api/admin/email-center', async (req, res) => {
     senderEmail: (settings && settings.email_sender) || DEFAULT_BUSINESS_EMAIL,
     templates: [
       ...EMAIL_TEMPLATES.map(({ id, category, title, description, subject, body }) => ({ id, category, title, description, subject, body, custom: false })),
-      ...(await db.prepare('SELECT * FROM email_custom_templates ORDER BY title').all()).map((t) => ({
+      ...customTemplates.map((t) => ({
         id: 'meu-modelo-' + t.id, customId: t.id, category: 'Meus modelos', title: t.title,
         description: 'Modelo criado por você.', subject: t.subject, body: t.body, custom: true,
       })),
@@ -6772,7 +6790,7 @@ route('GET', '/api/admin/email-center', async (req, res) => {
     dailyLimit: EMAIL_DAILY_LIMIT,
     sentToday,
     remainingToday: Math.max(0, EMAIL_DAILY_LIMIT - sentToday),
-    autoCharge: await autoChargeEmailStatus(),
+    autoCharge,
     recentSends: recent.map((x) => ({
       batchId: x.batch_id, templateTitle: x.template_title, targetType: x.target_type,
       targetGroup: x.target_group, recipientName: x.recipient_name,

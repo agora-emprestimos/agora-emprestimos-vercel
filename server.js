@@ -261,6 +261,7 @@ async function initDb() {
     email_admin TEXT,
     email_provider TEXT,
     yahoo_app_password TEXT,
+    gmail_app_password TEXT,
     business_whatsapp TEXT,
     updated_at TEXT NOT NULL
   );
@@ -316,6 +317,9 @@ async function initDb() {
   // administrador em Minha conta; nunca exibidas de volta.
   try { await db.exec('ALTER TABLE app_settings ADD COLUMN mailjet_api_key TEXT'); } catch {}
   try { await db.exec('ALTER TABLE app_settings ADD COLUMN mailjet_secret_key TEXT'); } catch {}
+  // Gmail (SMTP direto): senha de aplicativo do Google (com verificação
+  // em duas etapas), colada pelo administrador; nunca exibida de volta.
+  try { await db.exec('ALTER TABLE app_settings ADD COLUMN gmail_app_password TEXT'); } catch {}
   await db.exec(`
   CREATE TABLE IF NOT EXISTS push_subscriptions (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -4725,7 +4729,7 @@ route('POST', '/api/admin/contract/:loanId/resend-email', async (req, res, param
   const r = await sendContractEmail(contract, target, req);
   if (!r || !r.ok) {
     return sendError(res, 400, r && r.skipped
-      ? 'E-mail não enviado: configure as notificações por e-mail (Yahoo SMTP ou Brevo) na aba Minha conta ou confira o e-mail do cliente.'
+      ? 'E-mail não enviado: configure as notificações por e-mail (Gmail, Mailjet, Yahoo ou Brevo) na aba Minha conta ou confira o e-mail do cliente.'
       : 'Não foi possível enviar o e-mail do contrato agora. Tente de novo em instantes.');
   }
   sendJSON(res, 200, { ok: true, contract: contractPublic(contract), message: `E-mail do contrato reenviado para ${target.email}.` });
@@ -5617,16 +5621,23 @@ route('POST', '/api/admin/whatsapp-settings', async (req, res) => {
   sendJSON(res, 200, { ok: true, settings: whatsappPublicConfig({ business_whatsapp: number }) });
 });
 
-// ---- Notificações por e-mail (Yahoo SMTP direto ou Brevo)
+// ---- Notificações por e-mail (Gmail/Yahoo SMTP direto, Mailjet ou Brevo)
 // Avisos automáticos para o administrador e para o cliente nos eventos
 // principais (novo pedido, aprovação/contraproposta, recusa, devolução,
-// pagamento confirmado) e os envios manuais da aba E-mails. Dois
-// provedores, à escolha do administrador em Minha conta:
-//  - 'yahoo' (recomendado): envio direto pela conta Yahoo do negócio
-//    via SMTP (smtp.mail.yahoo.com:465, SSL implícito), com senha de
+// pagamento confirmado) e os envios manuais da aba E-mails. Provedores
+// à escolha do administrador em Minha conta:
+//  - 'gmail': envio direto pela conta Gmail do negócio via SMTP
+//    (smtp.gmail.com:465, SSL implícito), autenticando com o e-mail
+//    remetente + senha de aplicativo do Google (exige verificação em
+//    duas etapas; gera em myaccount.google.com/apppasswords). O
+//    remetente precisa ser a conta Gmail da senha.
+//  - 'yahoo': envio direto pela conta Yahoo do negócio via SMTP
+//    (smtp.mail.yahoo.com:465, SSL implícito), com senha de
 //    aplicativo gerada no Yahoo. Cliente SMTP mínimo só com módulos
-//    nativos do Node (net/tls), sem dependência nova. Se a senha de
-//    aplicativo estiver salva, este é o provedor padrão.
+//    nativos do Node (net/tls), sem dependência nova, compartilhado
+//    entre Gmail e Yahoo.
+//  - 'mailjet': API REST do Mailjet (plano grátis) com API Key +
+//    Secret Key e remetente validado.
 //  - 'brevo': API do Brevo (plano grátis) com a chave salva. Fica como
 //    alternativa; em 25/12/2026 o Brevo desativou a plataforma de
 //    envio da conta e passou a aceitar sem entregar, por isso o
@@ -5652,25 +5663,30 @@ function escapeHtml(s) {
 // do administrador manda; sem escolha, Yahoo configurado é o padrão e
 // o Brevo só entra se for o único configurado.
 function emailProviderState(s) {
-  const explicit = s && ['yahoo', 'brevo', 'mailjet'].includes(s.email_provider) ? s.email_provider : null;
+  const explicit = s && ['yahoo', 'brevo', 'mailjet', 'gmail'].includes(s.email_provider) ? s.email_provider : null;
   const mailjetConfigured = !!(s && s.mailjet_api_key && s.mailjet_secret_key);
-  const provider = explicit || (s && s.yahoo_app_password ? 'yahoo' : (mailjetConfigured ? 'mailjet' : (s && s.brevo_api_key ? 'brevo' : 'yahoo')));
+  const provider = explicit || (s && s.gmail_app_password ? 'gmail' : (s && s.yahoo_app_password ? 'yahoo' : (mailjetConfigured ? 'mailjet' : (s && s.brevo_api_key ? 'brevo' : 'yahoo'))));
   const configured = provider === 'yahoo' ? !!(s && s.yahoo_app_password)
+    : provider === 'gmail' ? !!(s && s.gmail_app_password)
     : provider === 'mailjet' ? mailjetConfigured
     : !!(s && s.brevo_api_key);
   return {
     provider,
     configured,
-    label: provider === 'yahoo' ? 'Yahoo (SMTP direto)' : provider === 'mailjet' ? 'Mailjet' : 'Brevo',
+    label: provider === 'yahoo' ? 'Yahoo (SMTP direto)' : provider === 'gmail' ? 'Gmail (SMTP direto)' : provider === 'mailjet' ? 'Mailjet' : 'Brevo',
     brevoConfigured: !!(s && s.brevo_api_key),
     yahooConfigured: !!(s && s.yahoo_app_password),
+    gmailConfigured: !!(s && s.gmail_app_password),
     mailjetConfigured,
   };
 }
 function emailNotConfiguredMessage(s, action) {
   const st = emailProviderState(s);
-  if (!st.brevoConfigured && !st.yahooConfigured && !st.mailjetConfigured) {
-    return `Nenhum envio de e-mail configurado: salve as chaves do Mailjet, a senha de aplicativo do Yahoo ou a chave do Brevo em Minha conta (Notificações por e-mail) ${action || 'antes de enviar'}. Nenhum e-mail foi enviado.`;
+  if (!st.brevoConfigured && !st.yahooConfigured && !st.mailjetConfigured && !st.gmailConfigured) {
+    return `Nenhum envio de e-mail configurado: salve a senha de aplicativo do Gmail, as chaves do Mailjet, a senha de aplicativo do Yahoo ou a chave do Brevo em Minha conta (Notificações por e-mail) ${action || 'antes de enviar'}. Nenhum e-mail foi enviado.`;
+  }
+  if (st.provider === 'gmail') {
+    return `E-mail não configurado: o provedor escolhido é o Gmail (SMTP direto), mas falta salvar a senha de aplicativo do Google em Minha conta (Notificações por e-mail) ${action || 'antes de enviar'}. Nenhum e-mail foi enviado.`;
   }
   if (st.provider === 'yahoo') {
     return `E-mail não configurado: o provedor escolhido é o Yahoo (SMTP direto), mas falta salvar a senha de aplicativo do Yahoo em Minha conta (Notificações por e-mail) ${action || 'antes de enviar'}. Nenhum e-mail foi enviado.`;
@@ -5681,17 +5697,23 @@ function emailNotConfiguredMessage(s, action) {
   return `E-mail não configurado: o provedor escolhido é o Brevo, mas falta salvar a chave do Brevo em Minha conta (Notificações por e-mail) ${action || 'antes de enviar'}. Nenhum e-mail foi enviado.`;
 }
 
-// ---- Cliente SMTP mínimo (Yahoo) só com net/tls nativos
-// YAHOO_SMTP_HOST/PORT/SECURE existem só para testes locais com um
-// servidor SMTP simulado (SECURE: '1' SSL implícito, 'starttls' ou
-// '0' sem TLS); em produção vale smtp.mail.yahoo.com:465 com SSL.
-function yahooSmtpConfig() {
-  const secure = String(process.env.YAHOO_SMTP_SECURE || '1').toLowerCase();
+// ---- Cliente SMTP mínimo (Yahoo e Gmail) só com net/tls nativos
+// YAHOO_SMTP_*/GMAIL_SMTP_* (HOST/PORT/SECURE) existem só para testes
+// locais com um servidor SMTP simulado (SECURE: '1' SSL implícito,
+// 'starttls' ou '0' sem TLS); em produção vale a porta 465 com SSL
+// implícito: smtp.mail.yahoo.com (Yahoo) ou smtp.gmail.com (Gmail,
+// autenticação com o e-mail remetente + senha de aplicativo do Google).
+function smtpConfig(provider) {
+  const prefix = provider === 'gmail' ? 'GMAIL_SMTP' : 'YAHOO_SMTP';
+  const secure = String(process.env[`${prefix}_SECURE`] || '1').toLowerCase();
   return {
-    host: process.env.YAHOO_SMTP_HOST || 'smtp.mail.yahoo.com',
-    port: parseInt(process.env.YAHOO_SMTP_PORT || '465', 10),
+    host: process.env[`${prefix}_HOST`] || (provider === 'gmail' ? 'smtp.gmail.com' : 'smtp.mail.yahoo.com'),
+    port: parseInt(process.env[`${prefix}_PORT`] || '465', 10),
     mode: secure === 'starttls' ? 'starttls' : (secure === '0' || secure === 'false' ? 'plain' : 'implicit'),
   };
+}
+function smtpProviderName(provider) {
+  return provider === 'gmail' ? 'Gmail' : 'Yahoo';
 }
 function encodeHeaderWord(value) {
   const str = String(value || '');
@@ -5777,31 +5799,42 @@ function buildMimeMessage({ from, to, subject, text, html, attachments }) {
     `--${mixed}--`,
   ].join('\r\n') + '\r\n';
 }
-// Uma sessão SMTP autenticada reutilizável (envios em lote da aba
-// E-mails reaproveitam a mesma conexão; o Yahoo limita conexões
-// seguidas). Envios são serializados por uma fila simples.
-let yahooSmtpSession = null;
-let yahooSmtpQueue = Promise.resolve();
-function smtpFriendlyError(stage, code, serverText, password) {
+// Uma sessão SMTP autenticada reutilizável por provedor (envios em
+// lote da aba E-mails reaproveitam a mesma conexão; Yahoo e Gmail
+// limitam conexões seguidas). Envios são serializados por uma fila
+// simples por provedor.
+const smtpSessions = { yahoo: null, gmail: null };
+const smtpQueues = { yahoo: Promise.resolve(), gmail: Promise.resolve() };
+function closeSmtpSessions() {
+  for (const provider of Object.keys(smtpSessions)) {
+    if (smtpSessions[provider]) { try { smtpSessions[provider].close(); } catch {} smtpSessions[provider] = null; }
+  }
+}
+function smtpFriendlyError(provider, stage, code, serverText, password) {
+  const name = smtpProviderName(provider);
   let detail = String(serverText || '').replace(/\s+/g, ' ').trim().slice(0, 160);
   if (password) detail = detail.split(password).join('***');
   if (stage === 'auth' || code === 535) {
+    if (provider === 'gmail') {
+      return `O Gmail recusou o login do e-mail (senha de aplicativo inválida ou revogada)${detail ? `: ${detail}` : ''}. Confira se a verificação em duas etapas está ativada na conta Google, gere uma nova senha de aplicativo em myaccount.google.com/apppasswords e salve em Minha conta. O e-mail remetente precisa ser a conta Gmail que gerou a senha.`;
+    }
     return 'O Yahoo recusou o login do e-mail (senha de aplicativo inválida ou revogada). Gere uma nova senha de aplicativo no Yahoo (Segurança da conta → Gerar senha do aplicativo) e salve em Minha conta.';
   }
   const where = {
-    connect: 'conectar no servidor do Yahoo',
-    greeting: 'iniciar a conversa com o servidor do Yahoo',
-    ehlo: 'se apresentar ao servidor do Yahoo',
-    starttls: 'ativar a criptografia com o servidor do Yahoo',
-    mail: 'informar o remetente ao Yahoo',
-    rcpt: 'informar o destinatário ao Yahoo',
-    data: 'iniciar o envio da mensagem ao Yahoo',
-    send: 'entregar a mensagem ao Yahoo',
-  }[stage] || 'enviar pelo Yahoo';
+    connect: `conectar no servidor do ${name}`,
+    greeting: `iniciar a conversa com o servidor do ${name}`,
+    ehlo: `se apresentar ao servidor do ${name}`,
+    starttls: `ativar a criptografia com o servidor do ${name}`,
+    mail: `informar o remetente ao ${name}`,
+    rcpt: `informar o destinatário ao ${name}`,
+    data: `iniciar o envio da mensagem ao ${name}`,
+    send: `entregar a mensagem ao ${name}`,
+  }[stage] || `enviar pelo ${name}`;
   return `Não foi possível ${where}${code ? ` (resposta ${code} do servidor` : ''}${detail ? `: ${detail}` : ''}${code ? ')' : ''}.`;
 }
-function openYahooSmtpSession(user, password) {
-  const cfg = yahooSmtpConfig();
+function openSmtpSession(provider, user, password) {
+  const cfg = smtpConfig(provider);
+  const name = smtpProviderName(provider);
   return new Promise((resolve, reject) => {
     let socket = null;
     let buffer = '';
@@ -5834,13 +5867,13 @@ function openYahooSmtpSession(user, password) {
       sock.setTimeout(15000);
       sock.on('data', onData);
       sock.on('timeout', () => {
-        const err = new Error('O servidor do Yahoo demorou demais para responder (tempo esgotado). Tente de novo em instantes.');
+        const err = new Error(`O servidor do ${name} demorou demais para responder (tempo esgotado). Tente de novo em instantes.`);
         if (waiter) { const w = waiter; waiter = null; w.reject(err); }
         try { sock.destroy(); } catch {}
         fail(err);
       });
       sock.on('error', (e) => {
-        const err = new Error(`Falha de conexão com o servidor do Yahoo (${(e && e.code) || 'erro de rede'}). Confira a internet do servidor e tente de novo.`);
+        const err = new Error(`Falha de conexão com o servidor do ${name} (${(e && e.code) || 'erro de rede'}). Confira a internet do servidor e tente de novo.`);
         if (waiter) { const w = waiter; waiter = null; w.reject(err); }
         fail(err);
       });
@@ -5849,7 +5882,7 @@ function openYahooSmtpSession(user, password) {
     const command = async (line, stage, expected) => {
       socket.write(line + '\r\n');
       const r = await readResponse();
-      if (!expected.includes(r.code)) throw new Error(smtpFriendlyError(stage, r.code, r.text, password));
+      if (!expected.includes(r.code)) throw new Error(smtpFriendlyError(provider, stage, r.code, r.text, password));
       return r;
     };
     const session = {
@@ -5871,11 +5904,11 @@ function openYahooSmtpSession(user, password) {
         // Dot-stuffing: linha começando com ponto ganha um ponto extra.
         socket.write(mime.replace(/\r\n\./g, '\r\n..') + '.\r\n');
         const r = await readResponse();
-        if (r.code !== 250) throw new Error(smtpFriendlyError('send', r.code, r.text, password));
+        if (r.code !== 250) throw new Error(smtpFriendlyError(provider, 'send', r.code, r.text, password));
         // Fecha a conexão ociosa depois de 60s (lote reaproveita antes).
         session.idleTimer = setTimeout(() => session.close(), 60000);
         if (session.idleTimer.unref) session.idleTimer.unref();
-        return { ok: true, provider: 'yahoo' };
+        return { ok: true, provider };
       },
       close() {
         session.dead = true;
@@ -5890,16 +5923,16 @@ function openYahooSmtpSession(user, password) {
           await new Promise((res, rej) => {
             socket.once('secureConnect', res);
             socket.once('error', rej);
-          }).catch((e) => { throw new Error(`Não foi possível conectar com segurança no servidor do Yahoo (${(e && e.code) || 'erro de rede'}).`); });
+          }).catch((e) => { throw new Error(`Não foi possível conectar com segurança no servidor do ${name} (${(e && e.code) || 'erro de rede'}).`); });
         } else {
           attach(net.connect({ host: cfg.host, port: cfg.port }));
           await new Promise((res, rej) => {
             socket.once('connect', res);
             socket.once('error', rej);
-          }).catch((e) => { throw new Error(`Não foi possível conectar no servidor do Yahoo (${(e && e.code) || 'erro de rede'}).`); });
+          }).catch((e) => { throw new Error(`Não foi possível conectar no servidor do ${name} (${(e && e.code) || 'erro de rede'}).`); });
         }
         const greeting = await readResponse();
-        if (greeting.code !== 220) throw new Error(smtpFriendlyError('greeting', greeting.code, greeting.text, password));
+        if (greeting.code !== 220) throw new Error(smtpFriendlyError(provider, 'greeting', greeting.code, greeting.text, password));
         await command('EHLO agora-emprestimos-vercel.vercel.app', 'ehlo', [250]);
         if (cfg.mode === 'starttls') {
           await command('STARTTLS', 'starttls', [220]);
@@ -5909,7 +5942,7 @@ function openYahooSmtpSession(user, password) {
           await new Promise((res, rej) => {
             socket.once('secureConnect', res);
             socket.once('error', rej);
-          }).catch((e) => { throw new Error(`Não foi possível ativar a criptografia com o servidor do Yahoo (${(e && e.code) || 'erro de rede'}).`); });
+          }).catch((e) => { throw new Error(`Não foi possível ativar a criptografia com o servidor do ${name} (${(e && e.code) || 'erro de rede'}).`); });
           await command('EHLO agora-emprestimos-vercel.vercel.app', 'ehlo', [250]);
         }
         await command('AUTH LOGIN', 'auth', [334]);
@@ -5922,26 +5955,27 @@ function openYahooSmtpSession(user, password) {
     })();
   });
 }
-async function sendViaYahooSmtp(s, message) {
+async function sendViaSmtp(provider, s, message) {
   const sender = (s.email_sender || DEFAULT_BUSINESS_EMAIL).trim().toLowerCase();
+  const password = provider === 'gmail' ? s.gmail_app_password : s.yahoo_app_password;
   const run = async () => {
-    if (yahooSmtpSession && (yahooSmtpSession.isDead() || yahooSmtpSession.user !== sender)) {
-      try { yahooSmtpSession.close(); } catch {}
-      yahooSmtpSession = null;
+    if (smtpSessions[provider] && (smtpSessions[provider].isDead() || smtpSessions[provider].user !== sender)) {
+      try { smtpSessions[provider].close(); } catch {}
+      smtpSessions[provider] = null;
     }
-    if (!yahooSmtpSession) yahooSmtpSession = await openYahooSmtpSession(sender, s.yahoo_app_password);
+    if (!smtpSessions[provider]) smtpSessions[provider] = await openSmtpSession(provider, sender, password);
     try {
-      return await yahooSmtpSession.send({ ...message, from: sender });
+      return await smtpSessions[provider].send({ ...message, from: sender });
     } catch (e) {
       // Sessão quebrada não é reaproveitada; sem repetir o envio (a
       // mensagem pode ter sido aceita antes da falha).
-      try { yahooSmtpSession.close(); } catch {}
-      yahooSmtpSession = null;
+      try { smtpSessions[provider].close(); } catch {}
+      smtpSessions[provider] = null;
       throw e;
     }
   };
-  const result = yahooSmtpQueue.then(run, run);
-  yahooSmtpQueue = result.catch(() => {});
+  const result = smtpQueues[provider].then(run, run);
+  smtpQueues[provider] = result.catch(() => {});
   return result;
 }
 async function sendViaBrevo(s, { to, subject, text, html, attachments }) {
@@ -6039,7 +6073,7 @@ async function sendNotificationEmail({ to, subject, text, html, attachments }) {
     provider = st.provider;
     if (!st.configured) return { ok: false, skipped: true, provider, error: emailNotConfiguredMessage(s) };
     const message = { to: String(to).trim(), subject, text, html, attachments };
-    return provider === 'yahoo' ? await sendViaYahooSmtp(s, message) : provider === 'mailjet' ? await sendViaMailjet(s, message) : await sendViaBrevo(s, message);
+    return (provider === 'yahoo' || provider === 'gmail') ? await sendViaSmtp(provider, s, message) : provider === 'mailjet' ? await sendViaMailjet(s, message) : await sendViaBrevo(s, message);
   } catch (e) {
     const error = (e && e.message) || 'erro desconhecido ao enviar o e-mail';
     console.error(`Notificação por e-mail não enviada (${provider || 'sem provedor'}):`, error);
@@ -6107,15 +6141,19 @@ function emailSettingsPublic(s) {
     configured: st.configured,
     maskedKey: st.provider === 'yahoo'
       ? (s && s.yahoo_app_password ? maskKey(s.yahoo_app_password) : null)
-      : st.provider === 'mailjet'
-        ? (s && s.mailjet_api_key ? maskKey(s.mailjet_api_key) : null)
-        : (s && s.brevo_api_key ? maskKey(s.brevo_api_key) : null),
+      : st.provider === 'gmail'
+        ? (s && s.gmail_app_password ? maskKey(s.gmail_app_password) : null)
+        : st.provider === 'mailjet'
+          ? (s && s.mailjet_api_key ? maskKey(s.mailjet_api_key) : null)
+          : (s && s.brevo_api_key ? maskKey(s.brevo_api_key) : null),
     provider: st.provider,
     providerLabel: st.label,
     brevoConfigured: st.brevoConfigured,
     maskedBrevoKey: s && s.brevo_api_key ? maskKey(s.brevo_api_key) : null,
     yahooConfigured: st.yahooConfigured,
     maskedYahooPassword: s && s.yahoo_app_password ? maskKey(s.yahoo_app_password) : null,
+    gmailConfigured: st.gmailConfigured,
+    maskedGmailPassword: s && s.gmail_app_password ? maskKey(s.gmail_app_password) : null,
     mailjetConfigured: st.mailjetConfigured,
     maskedMailjetApiKey: s && s.mailjet_api_key ? maskKey(s.mailjet_api_key) : null,
     maskedMailjetSecretKey: s && s.mailjet_secret_key ? maskKey(s.mailjet_secret_key) : null,
@@ -6144,39 +6182,50 @@ route('POST', '/api/admin/email-settings', async (req, res) => {
   // Senha de aplicativo do Yahoo: 16 letras, às vezes exibida com
   // espaços em grupos de 4 — os espaços não fazem parte da senha.
   const yahooPassword = String(b.yahooAppPassword || '').replace(/\s+/g, '') || (current && current.yahoo_app_password) || null;
+  // Senha de aplicativo do Google: 16 letras, exibida com espaços em
+  // grupos de 4 — os espaços não fazem parte da senha.
+  const gmailPassword = String(b.gmailAppPassword || '').replace(/\s+/g, '') || (current && current.gmail_app_password) || null;
   const mailjetApiKey = String(b.mailjetApiKey || '').trim() || (current && current.mailjet_api_key) || null;
   const mailjetSecretKey = String(b.mailjetSecretKey || '').trim() || (current && current.mailjet_secret_key) || null;
   let provider = String(b.provider || '').trim().toLowerCase();
-  if (provider && !['yahoo', 'brevo', 'mailjet'].includes(provider)) {
-    return sendError(res, 400, 'Escolha o provedor de envio: Mailjet, Yahoo (SMTP direto) ou Brevo.');
+  if (provider && !['yahoo', 'brevo', 'mailjet', 'gmail'].includes(provider)) {
+    return sendError(res, 400, 'Escolha o provedor de envio: Gmail (SMTP direto), Mailjet, Yahoo (SMTP direto) ou Brevo.');
   }
   if (!provider) {
     // Sem escolha explícita: salvou credencial agora -> ela vira o
     // padrão; senão mantém a escolha anterior.
-    provider = String(b.mailjetApiKey || '').trim() || String(b.mailjetSecretKey || '').trim() ? 'mailjet'
+    provider = String(b.gmailAppPassword || '').trim() ? 'gmail'
+      : String(b.mailjetApiKey || '').trim() || String(b.mailjetSecretKey || '').trim() ? 'mailjet'
       : String(b.yahooAppPassword || '').trim() ? 'yahoo'
-      : ((current && current.email_provider) || (yahooPassword ? 'yahoo' : 'brevo'));
+      : ((current && current.email_provider) || (gmailPassword ? 'gmail' : (yahooPassword ? 'yahoo' : 'brevo')));
+  }
+  if (provider === 'gmail' && !gmailPassword) {
+    return sendError(res, 400, 'Para enviar direto pelo Gmail, informe a senha de aplicativo do Google (ative a verificação em duas etapas na conta Google e gere a senha em myaccount.google.com/apppasswords).');
+  }
+  if (provider === 'gmail' && !/@(gmail|googlemail)\.com$/.test(senderEmail)) {
+    return sendError(res, 400, 'Para enviar pelo Gmail, o e-mail remetente precisa ser a conta Gmail que gerou a senha de aplicativo (ex.: agoraemprestimos@gmail.com). Troque o remetente para o endereço do Gmail e salve de novo.');
   }
   if (provider === 'yahoo' && !yahooPassword) {
     return sendError(res, 400, 'Para enviar direto pelo Yahoo, informe a senha de aplicativo do Yahoo (gere em Segurança da conta do Yahoo → Gerar senha do aplicativo).');
   }
   if (provider === 'brevo' && !apiKey) {
-    return sendError(res, 400, 'Informe a chave de API do Brevo ou escolha outro provedor (Mailjet ou Yahoo direto).');
+    return sendError(res, 400, 'Informe a chave de API do Brevo ou escolha outro provedor (Gmail, Mailjet ou Yahoo direto).');
   }
   if (provider === 'mailjet' && (!mailjetApiKey || !mailjetSecretKey)) {
     return sendError(res, 400, 'Para enviar pelo Mailjet, informe a API Key e a Secret Key (em mailjet.com → Account Settings → API Key Management). O remetente precisa estar validado no Mailjet.');
   }
-  await db.prepare(`INSERT INTO app_settings (id, brevo_api_key, email_sender, email_admin, email_provider, yahoo_app_password, mailjet_api_key, mailjet_secret_key, updated_at)
-    VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?)
+  await db.prepare(`INSERT INTO app_settings (id, brevo_api_key, email_sender, email_admin, email_provider, yahoo_app_password, mailjet_api_key, mailjet_secret_key, gmail_app_password, updated_at)
+    VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(id) DO UPDATE SET brevo_api_key = excluded.brevo_api_key,
     email_sender = excluded.email_sender, email_admin = excluded.email_admin,
     email_provider = excluded.email_provider, yahoo_app_password = excluded.yahoo_app_password,
     mailjet_api_key = excluded.mailjet_api_key, mailjet_secret_key = excluded.mailjet_secret_key,
+    gmail_app_password = excluded.gmail_app_password,
     updated_at = excluded.updated_at`)
-    .run(apiKey, senderEmail, adminEmail, provider, yahooPassword, mailjetApiKey, mailjetSecretKey, nowISO());
-  // Credencial/provedor podem ter mudado: encerra a sessão SMTP em
+    .run(apiKey, senderEmail, adminEmail, provider, yahooPassword, mailjetApiKey, mailjetSecretKey, gmailPassword, nowISO());
+  // Credencial/provedor podem ter mudado: encerra as sessões SMTP em
   // cache para o próximo envio autenticar com os dados novos.
-  if (yahooSmtpSession) { try { yahooSmtpSession.close(); } catch {} yahooSmtpSession = null; }
+  closeSmtpSessions();
   sendJSON(res, 200, { ok: true, settings: emailSettingsPublic(await getAppSettings()) });
 });
 route('POST', '/api/admin/email-settings/test', async (req, res) => {
@@ -6317,7 +6366,7 @@ route('POST', '/api/admin/approved-email-notifications/send', async (req, res) =
 // ver a prévia e confirmar. Os modelos NUNCA mostram juros, valor de
 // parcela ou total ao cliente (regra atual); só valor liberado,
 // vencimento e contagens quando são dados reais do cliente.
-const EMAIL_DAILY_LIMIT = 300; // teto diário de segurança da aba E-mails (Brevo grátis: 300/dia; Yahoo também limita o envio diário)
+const EMAIL_DAILY_LIMIT = 300; // teto diário de segurança da aba E-mails (Brevo grátis: 300/dia; Gmail/Yahoo também limitam o envio diário)
 const EMAIL_TEMPLATES = [
   { id: 'boas-vindas', category: 'Cadastro', title: 'Boas-vindas', description: 'Receber um cliente novo no Agora Empréstimos.',
     subject: 'Bem-vindo(a) ao Agora Empréstimos, {{primeiro_nome}}!',

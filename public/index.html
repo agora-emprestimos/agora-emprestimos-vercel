@@ -3520,7 +3520,7 @@ function bindContractButtons(container, reload) {
   container.querySelectorAll('[data-contract-pdf]').forEach((b) => b.onclick = () => downloadContractPdf(b.dataset.contractPdf));
   container.querySelectorAll('[data-contract-resend]').forEach((b) => b.onclick = async () => {
     try {
-      const r = await api('/api/admin/contract/' + b.dataset.contractResend + '/resend-email', { method: 'POST', body: '{}' });
+      const ovEmail = document.querySelector('#ov-email'); const r = await api('/api/admin/contract/' + b.dataset.contractResend + '/resend-email', { method: 'POST', body: JSON.stringify({ email: ovEmail ? ovEmail.value : '' }) });
       showOk(r.message || 'E-mail do contrato reenviado.');
       if (reload) reload();
     } catch (err) { showErr(err.message); }
@@ -3764,6 +3764,12 @@ async function openCustomerOverview(cpf) {
     : '<p class="small">Nenhum contrato gerado ainda (o contrato é criado automaticamente quando um empréstimo é aprovado).</p>'}
   <h3>📤 Pagamentos enviados a esta cliente</h3>
   ${(ov.sentPayments || []).length === 0 ? '<p class="small">Nenhum pagamento Pix enviado ainda. Quando um empréstimo for aprovado, o envio e o comprovante aparecem aqui e na aba Enviados.</p>' : `<div id="ov-sent">${ov.sentPayments.map(sentPaymentCardHTML).join('')}</div>`}
+  <h3>✉️ Corrigir e-mail e telefone</h3>
+  <div class="row">
+    <input type="email" id="ov-email" value="${esc(p.email || '')}" placeholder="E-mail do cliente" style="width:260px">
+    <input type="tel" id="ov-phone" value="${esc(p.phone || '')}" placeholder="Telefone com DDD" style="width:180px">
+    <button class="btn sm" id="btn-ov-contact">Salvar contato</button>
+  </div>
   <h3>Limite de crédito</h3>
   <p class="small">Limite atual: ${lim && lim.amount ? BRL(lim.amount) : 'não definido'} · análise: ${lim ? (lim.approvedStatus === 'approved' ? 'Aprovado' : lim.approvedStatus === 'not_approved' ? 'Não aprovado' : 'Em análise') : 'Em análise'}</p>
   <div class="row">
@@ -3808,6 +3814,14 @@ async function openCustomerOverview(cpf) {
   const oc = $('#ov-credit');
   if (oc) bindCreditCheck(oc, ov.cpf, () => openCustomerOverview(ov.cpf));
   bindContractButtons($('#modal-box'), () => openCustomerOverview(ov.cpf));
+  const boc = $('#btn-ov-contact');
+  if (boc) boc.onclick = async () => {
+    try {
+      await api('/api/admin/client-contact', { method: 'POST', body: JSON.stringify({ cpf: ov.cpf, email: $('#ov-email').value, phone: $('#ov-phone').value }) });
+      showOk('Contato do cliente corrigido.');
+      openCustomerOverview(ov.cpf);
+    } catch (err) { const m = $('#ov-msg'); if (m) m.innerHTML = `<div class="err">${esc(err.message)}</div>`; }
+  };
   $('#btn-ov-limit').onclick = async () => {
     const v = Number($('#ov-limit').value);
     const st = $('#ov-approved').value;

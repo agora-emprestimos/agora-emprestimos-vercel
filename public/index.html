@@ -3199,6 +3199,13 @@ async function openLoanDetail(id) {
   </table>
   <h3>Pagamentos</h3>
   ${(r.payments || []).length === 0 ? '<p class="small">Nenhum pagamento registrado.</p>' : r.payments.map((p) => `<p class="small">Parcela ${p.installment} — ${BRL(p.amount)}${p.late_interest_amount > 0.005 ? ` (inclui ${BRL(p.late_interest_amount)} de juros de atraso)` : ''} · ${esc(p.method)} · ${new Date(p.paid_at).toLocaleString('pt-BR')} · <button class="btn ghost sm" data-receipt="${p.id}">Recibo</button></p>`).join('')}
+  ${r.contract ? `<h3>📸 Assinatura com leitura facial e auditoria</h3>
+  ${r.contract.status !== 'signed' ? '<p class="small"><span class="badge pending">Aguardando assinatura com leitura facial</span> O Pix só é enviado depois que o cliente assinar com a selfie ao vivo e você auditar aqui.</p>'
+    : r.contract.auditStatus === 'approved' ? '<p class="small"><span class="badge synced">Auditado e liberado ✓</span> Você conferiu a leitura facial e liberou o envio.</p>'
+    : `<p class="small"><span class="badge pending">Assinado com leitura facial — aguardando sua auditoria</span></p>
+       <div style="text-align:center"><img src="/api/admin/contract-face/${l.id}" alt="Selfie de assinatura do cliente" style="width:200px;height:200px;object-fit:cover;border-radius:50%;border:4px solid var(--green)"></div>
+       <p class="small">Confira se é o cliente e toque para liberar o envio do Pix de ${BRL(l.amount)}.</p>
+       <button class="btn" id="btn-audit-release">✅ Auditar e liberar envio do Pix</button>`}` : ''}
   ${(r.transfers || []).length ? `<h3>📤 Pagamento enviado ao cliente (com comprovante)</h3><div id="loan-sent">${r.transfers.map(sentPaymentCardHTML).join('')}</div>` : ''}
   ${(() => { const last = (r.transfers || [])[0]; const done = (r.transfers || []).some((t) => t.status === 'done'); const processing = (r.transfers || []).some((t) => t.provider === 'asaas' && t.providerTransferId && ['PENDING','PROCESSING'].includes(String(t.providerStatus || '').toUpperCase())); return last && !done && !processing && l.status !== 'cancelled' ? `<div class="row"><button class="btn sm" id="btn-retry-transfer">Tentar enviar novamente</button></div>` : ''; })()}
   <div id="loan-msg"></div>
@@ -3208,6 +3215,11 @@ async function openLoanDetail(id) {
     <button class="btn ghost" onclick="document.querySelector('#modal').classList.remove('open')">Fechar</button>
   </div>
   `, true);
+  const btnAuditRelease = $('#btn-audit-release');
+  if (btnAuditRelease) btnAuditRelease.onclick = (e) => withBusy(e.currentTarget, async () => {
+    try { await api('/api/admin/loan/' + l.id + '/audit-release', { method: 'POST', body: JSON.stringify({ confirm: true }) }); showOk('Auditoria aprovada: envio do Pix liberado.'); openLoanDetail(id); }
+    catch (err) { $('#loan-msg').innerHTML = `<div class="err">${esc(err.message)}</div>`; }
+  });
   const btnChargeEmailLoan = $('#btn-charge-email-loan');
   if (btnChargeEmailLoan) btnChargeEmailLoan.onclick = () => openChargeEmailModal({ loanId: l.id, name: l.client_name });
   const loanSent = $('#loan-sent');

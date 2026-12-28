@@ -4583,6 +4583,32 @@ route('GET', '/api/admin/contract-face/:loanId', async (req, res, params) => {
   res.end(Buffer.from(m[2], 'base64'));
 });
 
+// Administrador corrige e-mail/telefone do cliente (cadastro errado
+// impedia login e recebimento do contrato).
+route('POST', '/api/admin/client-contact', async (req, res) => {
+  const a = await adminFromSession(req, res); if (!a) return;
+  const b = await readBody(req);
+  const cpf = digits(b.cpf);
+  const email = String(b.email || '').trim().toLowerCase();
+  const phone = digits(b.phone);
+  if (!cpf) return sendError(res, 400, 'Cliente não informado.');
+  if (email && !validEmail(email)) return sendError(res, 400, 'E-mail inválido.');
+  if (phone && phone.length < 10) return sendError(res, 400, 'Telefone incompleto: informe DDD + número.');
+  if (email) {
+    const dup = await db.prepare('SELECT id FROM client_accounts WHERE email = ? AND cpf != ?').get(email, cpf);
+    if (dup) return sendError(res, 400, 'Este e-mail já está cadastrado para outro cliente.');
+    await db.prepare('UPDATE client_accounts SET email = ? WHERE cpf = ?').run(email, cpf);
+    await db.prepare('UPDATE clients SET email = ? WHERE cpf = ?').run(email, cpf);
+    await db.prepare('UPDATE loan_applications SET email = ? WHERE cpf = ?').run(email, cpf);
+  }
+  if (phone) {
+    await db.prepare('UPDATE client_accounts SET phone = ? WHERE cpf = ?').run(phone, cpf);
+    await db.prepare('UPDATE clients SET phone = ? WHERE cpf = ?').run(phone, cpf);
+    await db.prepare('UPDATE loan_applications SET phone = ? WHERE cpf = ?').run(phone, cpf);
+  }
+  sendJSON(res, 200, { ok: true, email: email || null, phone: phone || null });
+});
+
 route('POST', '/api/review-application', async (req, res) => {
   const a = await adminFromSession(req, res); if (!a) return;
   const b = await readBody(req);
@@ -4856,9 +4882,11 @@ route('POST', '/api/admin/contract/:loanId/resend-email', async (req, res, param
     ? await db.prepare('SELECT * FROM loan_applications WHERE id = ?').get(contract.application_id)
     : await db.prepare('SELECT * FROM loan_applications WHERE cpf = ? ORDER BY id DESC LIMIT 1').get(contract.client_cpf);
   const account = await db.prepare('SELECT * FROM client_accounts WHERE cpf = ?').get(contract.client_cpf);
+  const b = await readBody(req).catch(() => ({}));
+  const overrideEmail = String((b && b.email) || '').trim().toLowerCase();
   const target = {
     full_name: (app && app.full_name) || (account && account.name) || '',
-    email: (account && account.email) || (app && app.email) || null,
+    email: (overrideEmail && validEmail(overrideEmail) ? overrideEmail : null) || (account && account.email) || (app && app.email) || null,
   };
   const r = await sendContractEmail(contract, target, req);
   if (!r || !r.ok) {

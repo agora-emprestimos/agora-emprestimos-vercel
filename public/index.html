@@ -4238,7 +4238,6 @@ async function renderAdminEmails(body) {
     const p = state.emailPreview;
     if (!p) return;
     const nomes = (p.recipients || []).map((r) => r.name).join(', ');
-    if (!confirm(`Enviar o modelo "${p.templateTitle}" para ${p.recipientCount} cliente(s) agora?\n\nVai para: ${nomes}${p.skippedNoEmail ? `\n(${p.skippedNoEmail} sem e-mail válido serão pulados.)` : ''}`)) return;
     try {
       const r = await api('/api/admin/email-center/send', { method: 'POST', body: JSON.stringify({ ...payload(), confirm: true }) });
       const rep = r.report || {};

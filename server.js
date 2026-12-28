@@ -283,6 +283,8 @@ async function initDb() {
     expires_at TEXT NOT NULL
   );
   `);
+  try { await db.exec('ALTER TABLE loan_contracts ADD COLUMN signed_face_data TEXT'); } catch {}
+  try { await db.exec('ALTER TABLE loan_contracts ADD COLUMN signed_face_at TEXT'); } catch {}
   try { await db.exec('ALTER TABLE loan_applications ADD COLUMN approved_amount REAL'); } catch {}
   try { await db.exec('ALTER TABLE loan_applications ADD COLUMN proposed_amount REAL'); } catch {}
   try { await db.exec('ALTER TABLE loan_applications ADD COLUMN acceptance_choice TEXT'); } catch {}
@@ -4846,12 +4848,18 @@ route('POST', '/api/contract/:token/sign', async (req, res, params) => {
   if (b.accepted !== true && b.accepted !== 'true' && b.accepted !== 'on') {
     return sendError(res, 400, 'Marque a caixa “Li e concordo com os termos do contrato” para assinar.');
   }
+  // Assinatura com leitura facial (Diego, 27/12/2026): selfie ao vivo
+  // da câmera no ato da assinatura, guardada junto do contrato.
+  const faceData = String(b.faceImage || '');
+  if (!/^data:image\/(jpeg|png);base64,[A-Za-z0-9+/=]+$/.test(faceData) || faceData.length > 2500000) {
+    return sendError(res, 400, 'Faça a leitura facial (selfie ao vivo) para assinar o contrato.');
+  }
   const ip = String((req.headers['x-forwarded-for'] || '').split(',')[0].trim() || req.socket.remoteAddress || '');
   const signedAt = nowISO();
   const upd = await db.prepare(`UPDATE loan_contracts
-    SET status = 'signed', signed_name = ?, signed_cpf = ?, signed_at = ?, signed_ip = ?, signed_user_agent = ?
+    SET status = 'signed', signed_name = ?, signed_cpf = ?, signed_at = ?, signed_ip = ?, signed_user_agent = ?, signed_face_data = ?, signed_face_at = ?
     WHERE id = ? AND status = 'pending'`)
-    .run(name, cpf, signedAt, ip || null, String(req.headers['user-agent'] || '').slice(0, 500) || null, contract.id);
+    .run(name, cpf, signedAt, ip || null, String(req.headers['user-agent'] || '').slice(0, 500) || null, faceData, signedAt, contract.id);
   if (!upd.changes) return sendError(res, 400, 'Este contrato já foi assinado. Não é preciso assinar de novo.');
   const signed = await db.prepare('SELECT * FROM loan_contracts WHERE id = ?').get(contract.id);
   const app = contract.application_id
@@ -7144,8 +7152,11 @@ async function runAutoChargeEmails(source = 'timer') {
       for (const cpf of dueCpfs) {
         const recipient = byCpf.get(cpf);
         if (!recipient || !recipient.email || !validEmail(recipient.email)) { report.skippedNoEmail++; continue; }
+        // Diego (27/12/2026): notificação de hora em hora enquanto
+        // estiver vencida — só pula se já cobrou na última hora.
         const already = await db.prepare(`SELECT id FROM email_send_log
-          WHERE target_type = 'auto-charge' AND recipient_cpf = ? AND sent_date = ? LIMIT 1`).get(cpf, todayStr());
+          WHERE target_type = 'auto-charge' AND recipient_cpf = ? AND status = 'sent'
+          AND created_at >= ? LIMIT 1`).get(cpf, new Date(Date.now() - 60 * 60 * 1000).toISOString());
         if (already) { report.skippedAlreadyToday++; continue; }
         if ((await emailSentToday()) >= EMAIL_DAILY_LIMIT) { report.skippedDailyLimit++; continue; }
         const built = await buildChargeEmail(recipient, {});
@@ -8201,7 +8212,7 @@ function contractPageHTML(contract) {
        <p><a class="btn-pdf" href="/contrato/${contract.token}/pdf">Baixar contrato em PDF</a></p>
        <pre class="contract">${escapeHtml(contract.contract_text)}</pre>
        ${signed
-         ? `<div class="ok-box"><strong>Assinatura registrada.</strong><br>Assinado em ${escapeHtml(fmtDateTimeBR(contract.signed_at))} por ${escapeHtml(contract.signed_name || '')} (CPF ${escapeHtml(fmtCPF(contract.signed_cpf || ''))}).<br>Código de verificação (hash SHA-256): <code>${escapeHtml(contract.contract_hash)}</code></div>`
+         ? `<div class="ok-box"><strong>Assinatura registrada.</strong><br>Assinado em ${escapeHtml(fmtDateTimeBR(contract.signed_at))} por ${escapeHtml(contract.signed_name || '')} (CPF ${escapeHtml(fmtCPF(contract.signed_cpf || ''))}).<br>Código de verificação (hash SHA-256): <code>${escapeHtml(contract.contract_hash)}</code>${contract.signed_face_data ? '<br>📸 Assinatura com leitura facial registrada.' : ''}</div>`
          : `<h2>Assinar digitalmente</h2>
             <div id="msg"></div>
             <form id="f-sign">
@@ -8209,11 +8220,58 @@ function contractPageHTML(contract) {
               <input name="name" required autocomplete="name" placeholder="Seu nome completo">
               <label>CPF</label>
               <input name="cpf" required inputmode="numeric" placeholder="000.000.000-00">
+              <label>📸 Leitura facial (selfie ao vivo)</label>
+              <p class="small">Toque em abrir a câmera, enquadre seu rosto no círculo e capture. A foto fica registrada junto da assinatura do contrato.</p>
+              <div style="text-align:center">
+                <video id="face-video" autoplay playsinline muted style="display:none;width:260px;height:260px;object-fit:cover;border-radius:50%;border:4px solid var(--green)"></video>
+                <img id="face-preview" alt="Sua selfie de assinatura" style="display:none;width:260px;height:260px;object-fit:cover;border-radius:50%;border:4px solid var(--green)">
+                <canvas id="face-canvas" width="480" height="480" style="display:none"></canvas>
+              </div>
+              <div id="face-status" class="small" style="text-align:center;margin:8px 0"></div>
+              <button class="btn" type="button" id="btn-face-open">📸 Abrir câmera para leitura facial</button>
+              <button class="btn" type="button" id="btn-face-capture" style="display:none;margin-top:8px">Capturar meu rosto</button>
+              <button class="btn" type="button" id="btn-face-retake" style="display:none;margin-top:8px;background:#fff;color:var(--green-d);border:2px solid var(--green)">Refazer selfie</button>
               <label class="check"><input type="checkbox" name="accepted" required> Li e concordo com os termos do contrato</label>
-              <button class="btn" type="submit">Assinar digitalmente</button>
-              <p class="small">A assinatura eletrônica registra nome, CPF, data e hora, endereço IP e navegador, junto do código de verificação do documento (art. 10, § 2º, da MP nº 2.200-2/2001).</p>
+              <button class="btn" type="submit">Assinar com leitura facial</button>
+              <p class="small">A assinatura eletrônica registra nome, CPF, selfie ao vivo (leitura facial), data e hora, endereço IP e navegador, junto do código de verificação do documento (art. 10, § 2º, da MP nº 2.200-2/2001).</p>
             </form>
             <script>
+            var faceImage = '';
+            var faceStream = null;
+            var vEl = document.getElementById('face-video');
+            var pEl = document.getElementById('face-preview');
+            var stEl = document.getElementById('face-status');
+            document.getElementById('btn-face-open').addEventListener('click', async function () {
+              try {
+                faceStream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'user' }, audio: false });
+                vEl.srcObject = faceStream; vEl.style.display = 'inline-block'; pEl.style.display = 'none';
+                this.style.display = 'none';
+                document.getElementById('btn-face-capture').style.display = 'block';
+                stEl.textContent = 'Enquadre seu rosto no círculo e toque em Capturar.';
+              } catch (err) { stEl.textContent = 'Não foi possível abrir a câmera. Permita o acesso à câmera no navegador e tente de novo.'; }
+            });
+            document.getElementById('btn-face-capture').addEventListener('click', async function () {
+              var c = document.getElementById('face-canvas'); var ctx = c.getContext('2d');
+              var side = Math.min(vEl.videoWidth, vEl.videoHeight);
+              ctx.drawImage(vEl, (vEl.videoWidth - side) / 2, (vEl.videoHeight - side) / 2, side, side, 0, 0, 480, 480);
+              if ('FaceDetector' in window) {
+                try {
+                  var faces = await new FaceDetector({ fastMode: true }).detect(c);
+                  if (!faces.length) { stEl.textContent = 'Não detectei um rosto. Centralize o rosto, melhore a luz e capture de novo.'; return; }
+                } catch (e) {}
+              }
+              faceImage = c.toDataURL('image/jpeg', 0.82);
+              pEl.src = faceImage; pEl.style.display = 'inline-block'; vEl.style.display = 'none';
+              this.style.display = 'none';
+              document.getElementById('btn-face-retake').style.display = 'block';
+              stEl.textContent = '✅ Leitura facial capturada. Agora marque o aceite e assine.';
+              if (faceStream) faceStream.getTracks().forEach(function (t) { t.stop(); });
+            });
+            document.getElementById('btn-face-retake').addEventListener('click', function () {
+              faceImage = ''; pEl.style.display = 'none'; this.style.display = 'none';
+              document.getElementById('btn-face-open').style.display = 'block';
+              stEl.textContent = '';
+            });
             document.getElementById('f-sign').addEventListener('submit', async function (e) {
               e.preventDefault();
               var fd = new FormData(e.target);
@@ -8223,9 +8281,10 @@ function contractPageHTML(contract) {
               try {
                 var res = await fetch('/api/contract/${contract.token}/sign', {
                   method: 'POST', headers: { 'Content-Type': 'application/json' },
-                  body: JSON.stringify({ name: fd.get('name'), cpf: fd.get('cpf'), accepted: !!fd.get('accepted') }),
+                  body: JSON.stringify({ name: fd.get('name'), cpf: fd.get('cpf'), accepted: !!fd.get('accepted'), faceImage: faceImage }),
                 });
                 var data = await res.json().catch(function () { return {}; });
+                if (!faceImage) throw new Error('Faça a leitura facial (selfie ao vivo) antes de assinar.');
                 if (!res.ok || !data.ok) throw new Error(data.error || 'Não foi possível assinar agora. Tente de novo.');
                 msg.innerHTML = '<div class="ok-box"><strong>Contrato assinado com sucesso!</strong> Recarregando a confirmação…</div>';
                 setTimeout(function () { location.reload(); }, 900);

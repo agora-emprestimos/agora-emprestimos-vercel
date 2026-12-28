@@ -285,6 +285,8 @@ async function initDb() {
   `);
   try { await db.exec('ALTER TABLE loan_contracts ADD COLUMN signed_face_data TEXT'); } catch {}
   try { await db.exec('ALTER TABLE loan_contracts ADD COLUMN signed_face_at TEXT'); } catch {}
+  try { await db.exec('ALTER TABLE loan_contracts ADD COLUMN audit_status TEXT'); } catch {}
+  try { await db.exec('ALTER TABLE loan_contracts ADD COLUMN audited_at TEXT'); } catch {}
   try { await db.exec('ALTER TABLE loan_applications ADD COLUMN approved_amount REAL'); } catch {}
   try { await db.exec('ALTER TABLE loan_applications ADD COLUMN proposed_amount REAL'); } catch {}
   try { await db.exec('ALTER TABLE loan_applications ADD COLUMN acceptance_choice TEXT'); } catch {}
@@ -2202,6 +2204,9 @@ function contractPublic(row, { withText = false } = {}) {
     signedName: row.signed_name || null,
     signedCpf: row.signed_cpf || null,
     signedAt: row.signed_at || null,
+    faceSigned: !!row.signed_face_data,
+    auditStatus: row.audit_status || null,
+    auditedAt: row.audited_at || null,
     createdAt: row.created_at,
   };
   if (withText) out.contractText = row.contract_text;
@@ -4522,10 +4527,10 @@ async function createLoanFromApproval(app, chosenAmount, chosenInstallments, req
   const loanId = Number(loanInfo.lastInsertRowid);
   await db.prepare('UPDATE loan_applications SET status = ?, loan_id = ?, approved_amount = ?, approved_installments = ? WHERE id = ?').run('approved', loanId, chosenAmount, installments, app.id);
   const loan = await db.prepare('SELECT * FROM loans WHERE id = ?').get(loanId);
-  // Saída no caixa (valor liberado) — o envio ao cliente é tentado via Asaas.
-  await db.prepare("INSERT INTO cash_entries (type, amount, method, description, date, loan_id, created_at) VALUES ('out', ?, 'Transferência', ?, ?, ?, ?)")
-    .run(chosenAmount, `Empréstimo liberado — ${app.full_name}`, todayStr(), loanId, nowISO());
-  const disb = await attemptDisbursement(loan, app);
+  // Diego (27/12/2026): o Pix só é enviado depois da assinatura com
+  // leitura facial E da auditoria do administrador (botão na ficha do
+  // empréstimo). Na aprovação, nada é enviado ainda.
+  const disb = { ok: false, pending: true, awaitingFacialAudit: true };
   // Sincroniza o cliente no Asaas. É aguardado (await): sem await, na
   // Vercel serverless a migração podia ser interrompida quando a resposta
   // era enviada. Erros não travam a aprovação.
@@ -4543,6 +4548,40 @@ async function createLoanFromApproval(app, chosenAmount, chosenInstallments, req
   const contract = await ensureContractForLoan(app, loan, req);
   return { loanId, loan, disbursement: disb, contract: contractPublic(contract) };
 }
+
+// Auditoria do administrador: confere a selfie da assinatura e libera
+// o envio do Pix do empréstimo (só depois da leitura facial).
+route('POST', '/api/admin/loan/:id/audit-release', async (req, res, params) => {
+  const a = await adminFromSession(req, res); if (!a) return;
+  const loan = await db.prepare('SELECT * FROM loans WHERE id = ?').get(params.id);
+  if (!loan) return sendError(res, 404, 'Empréstimo não encontrado.');
+  const contract = await db.prepare('SELECT * FROM loan_contracts WHERE loan_id = ?').get(loan.id);
+  if (!contract || contract.status !== 'signed' || !contract.signed_face_data) {
+    return sendError(res, 400, 'O cliente ainda não assinou o contrato com leitura facial. O Pix só é liberado depois dessa etapa.');
+  }
+  const done = await db.prepare("SELECT id FROM loan_transfers WHERE loan_id = ? AND status = 'done' LIMIT 1").get(loan.id);
+  if (done) return sendError(res, 400, 'Este empréstimo já foi enviado ao cliente.');
+  await db.prepare("UPDATE loan_contracts SET audit_status = 'approved', audited_at = ? WHERE id = ?").run(nowISO(), contract.id);
+  const cash = await db.prepare("SELECT id FROM cash_entries WHERE loan_id = ? AND type = 'out' LIMIT 1").get(loan.id);
+  if (!cash) {
+    await db.prepare("INSERT INTO cash_entries (type, amount, method, description, date, loan_id, created_at) VALUES ('out', ?, 'Transferência', ?, ?, ?, ?)")
+      .run(loan.amount, `Empréstimo liberado — ${loan.client_name}`, todayStr(), loan.id, nowISO());
+  }
+  const app = contract.application_id
+    ? await db.prepare('SELECT * FROM loan_applications WHERE id = ?').get(contract.application_id)
+    : await db.prepare('SELECT * FROM loan_applications WHERE loan_id = ? ORDER BY id DESC LIMIT 1').get(loan.id);
+  const disb = await attemptDisbursement(loan, app || { id: null, pix_key: null });
+  sendJSON(res, 200, { ok: true, disbursement: disb });
+});
+route('GET', '/api/admin/contract-face/:loanId', async (req, res, params) => {
+  const a = await adminFromSession(req, res); if (!a) return;
+  const contract = await db.prepare('SELECT signed_face_data FROM loan_contracts WHERE loan_id = ?').get(params.loanId);
+  if (!contract || !contract.signed_face_data) return sendError(res, 404, 'Selfie de assinatura não encontrada.');
+  const m = /^data:(image\/(?:jpeg|png));base64,(.+)$/.exec(contract.signed_face_data);
+  if (!m) return sendError(res, 404, 'Selfie de assinatura inválida.');
+  res.writeHead(200, { 'Content-Type': m[1], 'Cache-Control': 'private, no-store' });
+  res.end(Buffer.from(m[2], 'base64'));
+});
 
 route('POST', '/api/review-application', async (req, res) => {
   const a = await adminFromSession(req, res); if (!a) return;
@@ -4643,7 +4682,8 @@ route('GET', '/api/loan/:id', async (req, res, params) => {
   const payments = await db.prepare('SELECT * FROM payments WHERE loan_id = ? ORDER BY paid_at DESC').all(loan.id);
   const transfers = (await db.prepare(`SELECT lt.*, l.client_name AS clientName, l.client_cpf AS clientCpf
     FROM loan_transfers lt JOIN loans l ON l.id = lt.loan_id WHERE lt.loan_id = ? ORDER BY lt.id DESC`).all(loan.id)).map(transferPublic);
-  sendJSON(res, 200, { ok: true, loan: await loanSummary(loan), payments, transfers });
+  const contractRow = await db.prepare('SELECT * FROM loan_contracts WHERE loan_id = ?').get(loan.id);
+  sendJSON(res, 200, { ok: true, loan: await loanSummary(loan), payments, transfers, contract: contractPublic(contractRow) });
 });
 
 route('POST', '/api/create-loan', async (req, res) => {

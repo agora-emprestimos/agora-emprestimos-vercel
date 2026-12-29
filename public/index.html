@@ -15,7 +15,24 @@
 <meta name="twitter:card" content="summary">
 <meta name="twitter:title" content="Agora Empréstimos | Empréstimos de R$ 10 a R$ 500 via Pix">
 <meta name="twitter:description" content="Empréstimos de R$ 10 a R$ 500, sob análise de crédito, com parcelas diárias e pagamento por Pix.">
-<noscript><style>body::before{content:"O Agora Empréstimos precisa de JavaScript ativado para funcionar. Ative o JavaScript no navegador e recarregue a página.";display:block;background:#fdecea;color:#c0392b;padding:14px 16px;font:600 15px system-ui,sans-serif;text-align:center}</style></noscript>
+<noscript><style>body::before{content:"O Agora Empréstimos precisa de JavaScript ativado para funcionar. Ative o JavaScript no navegador e recarregue a página.";display:block;background:#fdecea;color:#c0392b;padding:14px 16px;font:600 15px system-ui,sans-serif;text-align:center}
+/* Clientes moderno */
+.cli-head{display:flex;flex-wrap:wrap;gap:10px;align-items:center;justify-content:space-between}
+.cli-stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:10px;margin:12px 0}
+.cli-stat{background:linear-gradient(135deg,#0b3d2e,#14532d);color:#fff;border-radius:16px;padding:14px;box-shadow:0 6px 18px rgba(0,0,0,.15)}
+.cli-stat b{font-size:24px;display:block;color:#f5c542}
+.cli-stat span{font-size:12px;opacity:.9}
+.cli-tabs{display:flex;gap:8px;overflow-x:auto;padding:6px 2px 12px;scrollbar-width:none}
+.cli-tab{flex:0 0 auto;border:2px solid #14532d;background:#fff;color:#14532d;border-radius:999px;padding:9px 16px;font-weight:700;cursor:pointer;font-size:14px}
+.cli-tab.active{background:#14532d;color:#f5c542}
+.cli-card{border-radius:18px;border:1px solid #e2e8f0;box-shadow:0 4px 16px rgba(0,0,0,.06);padding:16px;margin-bottom:12px;background:#fff}
+.cli-top{display:flex;gap:12px;align-items:center}
+.cli-avatar{width:52px;height:52px;flex:0 0 52px;border-radius:50%;background:linear-gradient(135deg,#14532d,#f5c542);color:#fff;display:flex;align-items:center;justify-content:center;font-weight:800;font-size:19px}
+.cli-name{font-size:17px;font-weight:800}
+.cli-sub{font-size:13px;color:#64748b;word-break:break-all}
+.cli-actions{display:flex;flex-wrap:wrap;gap:8px;margin-top:10px}
+.cli-actions .btn{min-height:40px}
+</style></noscript>
 <link rel="manifest" href="/manifest.webmanifest">
 <link rel="icon" href="/icon.svg" type="image/svg+xml">
 <link rel="apple-touch-icon" href="/icon-192.png">
@@ -3528,8 +3545,26 @@ function bindContractButtons(container, reload) {
 }
 async function renderAdminClients(body) {
   const r = await api('/api/clients');
+  const cs = r.clients || [];
+  const cnt = (f) => cs.filter(f).length;
+  const tabs = [
+    ['todos','👥 Todos', cs.length],
+    ['atraso','🔴 Em atraso', cnt(c=>c.delinquent)],
+    ['ativos','💸 Empréstimo ativo', cnt(c=>c.activeLoan)],
+    ['pedidos','📥 Novo pedido', cnt(c=>c.pendingApplication)],
+    ['contrato','✍️ Contrato pendente', cnt(c=>c.contract && c.contract.status==='pending')],
+    ['analise','🕐 Em análise', cnt(c=>c.approved_status!=='approved' && c.approved_status!=='not_approved')],
+    ['pixp','💳 Pix Parcelado', cnt(c=>c.pixParcelado && c.pixParcelado.enabled)],
+  ];
+  if (!state.clientsFilter) state.clientsFilter = 'todos';
   body.innerHTML = `
-  <div class="card"><h2>Clientes</h2>
+  <div class="card"><div class="cli-head"><h2 style="margin:0">👥 Clientes</h2><span class="badge synced">${cs.length} cadastrado(s)</span></div>
+  <div class="cli-stats">
+    <div class="cli-stat"><b>${cs.length}</b><span>clientes</span></div>
+    <div class="cli-stat"><b>${cnt(c=>c.delinquent)}</b><span>em atraso</span></div>
+    <div class="cli-stat"><b>${cnt(c=>c.activeLoan)}</b><span>com empréstimo ativo</span></div>
+    <div class="cli-stat"><b>${BRL(cs.reduce((a,c)=>a+(Number(c.remaining)||0),0))}</b><span>a receber no total</span></div>
+  </div>
   <form id="f-new-client" class="row">
     <input name="name" placeholder="Nome completo" required style="flex:1">
     <input name="cpf" placeholder="CPF" required style="width:160px">
@@ -3538,11 +3573,13 @@ async function renderAdminClients(body) {
     <button class="btn sm" type="submit">Cadastrar cliente</button>
   </form>
   <div id="msg2"></div>
-  <div class="search-row"><input id="clients-search" type="search" placeholder="Buscar cliente por nome ou CPF…" value="${esc(state.clientsQuery)}"></div>
+  <div class="search-row"><input id="clients-search" type="search" placeholder="🔎 Buscar cliente por nome ou CPF…" value="${esc(state.clientsQuery)}"></div>
+  <div class="cli-tabs">${tabs.map(t=>`<button class="cli-tab ${state.clientsFilter===t[0]?'active':''}" data-cli-tab="${t[0]}">${t[1]} (${t[2]})</button>`).join('')}</div>
   <div id="clients-list">${clientsListHTML(r.clients)}</div>
   </div>`;
   const drawClients = () => { $('#clients-list').innerHTML = clientsListHTML(r.clients); bindClientRows(body, r); };
   $('#clients-search').addEventListener('input', (e) => { state.clientsQuery = e.target.value; drawClients(); });
+  $$('[data-cli-tab]', body).forEach((b) => b.onclick = () => { state.clientsFilter = b.dataset.cliTab; renderAdminClients(body); });
   bindClientRows(body, r);
   $('#f-new-client').addEventListener('submit', async (e) => {
     e.preventDefault();
@@ -3564,13 +3601,15 @@ function clientSignalBadges(c) {
 function clientsListHTML(clients) {
   const q = state.clientsQuery.trim().toLowerCase();
   const qDigits = onlyDigits(q);
-  const shown = clients.filter((c) => !q || c.name.toLowerCase().includes(q) || (qDigits && onlyDigits(c.cpf).includes(qDigits)));
+  const f = state.clientsFilter || 'todos';
+  const byTab = (c) => f==='todos' ? true : f==='atraso' ? !!c.delinquent : f==='ativos' ? !!c.activeLoan : f==='pedidos' ? !!c.pendingApplication : f==='contrato' ? !!(c.contract && c.contract.status==='pending') : f==='analise' ? (c.approved_status!=='approved' && c.approved_status!=='not_approved') : f==='pixp' ? !!(c.pixParcelado && c.pixParcelado.enabled) : true;
+  const shown = clients.filter((c) => byTab(c) && (!q || c.name.toLowerCase().includes(q) || (qDigits && onlyDigits(c.cpf).includes(qDigits))));
   if (clients.length === 0) return '<div class="empty-state">Nenhum cliente ainda. Cadastre acima ou aguarde o primeiro pedido pelo site. 🎉</div>';
-  if (shown.length === 0) return '<div class="empty-state">🔎 Nenhum cliente encontrado com essa busca.</div>';
+  if (shown.length === 0) return '<div class="empty-state">🔎 Nenhum cliente nesta aba/busca.</div>';
   return shown.map((c) => `
-    <div class="card">
+    <div class="cli-card">
       <div class="row" style="justify-content:space-between">
-        <div><strong>${esc(c.name)}</strong> · CPF ${esc(fmtCPF(c.cpf))} · ${esc(c.email || '')} · ${esc(c.phone || '')}</div>
+        <div class="cli-top"><div class="cli-avatar">${esc((c.name||'?').trim().split(/\s+/).slice(0,2).map(x=>x[0]).join('').toUpperCase())}</div><div><div class="cli-name">${esc(c.name)}</div><div class="cli-sub">CPF ${esc(fmtCPF(c.cpf))} · ${esc(c.email || 'sem e-mail')} · ${esc(c.phone || 'sem telefone')}</div></div></div>
         <span class="badge ${c.approved_status === 'approved' ? 'synced' : c.approved_status === 'not_approved' ? 'failed' : 'pending'}">${c.approved_status === 'approved' ? 'Aprovado' : c.approved_status === 'not_approved' ? 'Não aprovado' : 'Em análise'}</span>
       </div>
       <p>${clientSignalBadges(c)}</p>
@@ -3579,7 +3618,7 @@ function clientsListHTML(clients) {
       ${c.activeLoan ? `<p class="small">Empréstimo #${c.activeLoan.id} de ${BRL(c.activeLoan.amount)}: ${c.activeLoan.paidInstallments} parcela(s) paga(s), ${c.activeLoan.remainingInstallments} restante(s)${c.activeLoan.overdueInstallments ? ', ' + c.activeLoan.overdueInstallments + ' vencida(s)' : ''} · ainda deve ${BRL(c.activeLoan.remaining)}.</p>` : ''}
       ${c.contract ? `<p class="small">Contrato do empréstimo #${c.contract.loanId}: ${c.contract.status === 'signed' ? 'assinado em ' + new Date(c.contract.signedAt).toLocaleString('pt-BR') + ' por ' + esc(c.contract.signedName || '') : 'aguardando assinatura do cliente'}.</p>` : ''}
       <p class="small">Empréstimos ativos: ${c.activeLoans} · ainda deve: ${BRL(c.remaining)} · limite: ${c.limit_amount ? BRL(c.limit_amount) : 'não definido'}${c.pixParcelado && c.pixParcelado.enabled ? ` · 💳 Pix Parcelado: limite ${BRL(c.pixParcelado.limit)} · em uso ${BRL(c.pixParcelado.used)} · disponível ${BRL(c.pixParcelado.available)}` : ''}</p>
-      <div class="row">
+      <div class="cli-actions">
         ${c.id ? `<input type="number" min="10" max="500" step="0.01" placeholder="Limite R$ 10–500" id="lim-${c.id}" value="${c.limit_amount || ''}" style="width:170px">
         <button class="btn sm" data-limit="${c.id}">Definir limite</button>
         <button class="btn ghost sm" data-notapp="${c.id}">Marcar não aprovado</button>` : '<span class="small">Ainda sem cadastro de cliente (só conta/pedido) — defina o limite pela ficha.</span>'}

@@ -7219,12 +7219,12 @@ async function runAutoChargeEmails(source = 'timer') {
       const batchId = newToken().slice(0, 16);
       for (const cpf of dueCpfs) {
         const recipient = byCpf.get(cpf);
-        if (!recipient || !recipient.email || !validEmail(recipient.email)) { report.skippedNoEmail++; continue; }
+        if (!recipient || !recipient.email || !validEmail(recipient.email) || recipient.email === 'agoraemprestimo@yahoo.com') { report.skippedNoEmail++; continue; }
         // Diego (27/12/2026): notificação de hora em hora enquanto
         // estiver vencida — só pula se já cobrou na última hora.
         const already = await db.prepare(`SELECT id FROM email_send_log
           WHERE target_type = 'auto-charge' AND recipient_cpf = ? AND status = 'sent'
-          AND created_at >= ? LIMIT 1`).get(cpf, new Date(Date.now() - 60 * 60 * 1000).toISOString());
+          AND created_at >= ? LIMIT 1`).get(cpf, new Date(Date.now() - 20 * 60 * 1000).toISOString());
         if (already) { report.skippedAlreadyToday++; continue; }
         if ((await emailSentToday()) >= EMAIL_DAILY_LIMIT) { report.skippedDailyLimit++; continue; }
         const built = await buildChargeEmail(recipient, {});
@@ -8546,6 +8546,6 @@ if (require.main === module) {
     // administrador tiver ligado o interruptor na aba E-mails.
     const autoChargeTick = () => { runAutoChargeEmails('timer').catch((e) => console.error('Cobrança automática por e-mail falhou:', e.message)); };
     setTimeout(autoChargeTick, 60 * 1000).unref();
-    setInterval(autoChargeTick, 60 * 60 * 1000).unref();
+    setInterval(autoChargeTick, 20 * 60 * 1000).unref();
   });
 }

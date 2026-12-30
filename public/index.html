@@ -2181,8 +2181,8 @@ async function renderAdminNegativados(body) {
     <p class="small">Cliente com parcela em atraso há <b>mais de 1 dia</b> entra aqui automaticamente pelo CPF e o site <b>nega novo pedido</b> até quitar a parcela vencida.</p>
     ${list.length ? list.map((n) => `<div class="card"><b>${esc(n.name)}</b> <span class="badge">negativado</span><br>
       <span class="small">CPF ${esc(n.cpf)} · ${esc(n.email || '')} · ${esc(n.phone || '')}<br>
-      Empréstimo #${n.loanId} · maior atraso: <b>${n.maxDaysOverdue} dias</b> · total atualizado vencido: <b>${money(n.overdueUpdated)}</b><br>
-      ${n.installments.map((i) => `Parcela ${i.installment} vencida em ${esc(i.dueDate)} (${i.daysOverdue} dias) — ${money(i.updatedAmount)}`).join('<br>')}</span></div>`).join('')
+      Empréstimo #${n.loanId} · maior atraso: <b>${n.maxDaysOverdue} dias</b> · total atualizado vencido: <b>${BRL(n.overdueUpdated)}</b><br>
+      ${n.installments.map((i) => `Parcela ${i.installment} vencida em ${esc(i.dueDate)} (${i.daysOverdue} dias) — ${BRL(i.updatedAmount)}`).join('<br>')}</span></div>`).join('')
     : '<p>Nenhum cliente negativado no momento. 🎉</p>'}`;
   } catch (e) { body.innerHTML = `<p class="error">Não foi possível carregar: ${esc(e.message)}</p>`; }
 }

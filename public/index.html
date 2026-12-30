@@ -2084,6 +2084,7 @@ const ADMIN_TABS = [
   ['emprestimos', '💸', 'Empréstimos', 'Parcelas, pagamentos, Pix/boleto e cancelamentos.'],
   ['enviados', '📤', 'Enviados', 'Pagamentos Pix enviados aos clientes, com o comprovante de cada envio.'],
   ['clientes', '👥', 'Clientes', 'Ficha completa, limite de cada cliente e cadastro manual.'],
+  ['negativados', '🚫', 'Negativados', 'CPF com parcela em atraso há mais de 1 dia: novo pedido negado automaticamente.'],
   ['caixa', '💰', 'Caixa', 'Entradas, saídas e a chave Pix que recebe os pagamentos.'],
   ['asaas', '🏦', 'Asaas', 'Conexão, cobranças, envios e consulta Serasa.'],
   ['atendimento', '💬', 'Atendimento', 'Conversas do chat e pedidos de devolução aguardando análise.'],
@@ -2164,12 +2165,27 @@ async function renderAdmin(app) {
   else if (state.adminTab === 'enviados') renderAdminSent(body);
   else if (state.adminTab === 'caixa') renderAdminCash(body);
   else if (state.adminTab === 'clientes') renderAdminClients(body);
+  else if (state.adminTab === 'negativados') renderAdminNegativados(body);
   else if (state.adminTab === 'asaas') renderAdminAsaas(body);
   else if (state.adminTab === 'atendimento') renderAdminSupport(body);
   else if (state.adminTab === 'emails') renderAdminEmails(body);
   else renderAdminAccount(body);
 }
 
+async function renderAdminNegativados(body) {
+  body.innerHTML = '<p class="small">Carregando negativados…</p>';
+  try {
+    const d = await api('/api/admin/negativados');
+    const list = d.negativados || [];
+    body.innerHTML = `<h2>🚫 Negativados (${list.length})</h2>
+    <p class="small">Cliente com parcela em atraso há <b>mais de 1 dia</b> entra aqui automaticamente pelo CPF e o site <b>nega novo pedido</b> até quitar a parcela vencida.</p>
+    ${list.length ? list.map((n) => `<div class="card"><b>${esc(n.name)}</b> <span class="badge">negativado</span><br>
+      <span class="small">CPF ${esc(n.cpf)} · ${esc(n.email || '')} · ${esc(n.phone || '')}<br>
+      Empréstimo #${n.loanId} · maior atraso: <b>${n.maxDaysOverdue} dias</b> · total atualizado vencido: <b>${money(n.overdueUpdated)}</b><br>
+      ${n.installments.map((i) => `Parcela ${i.installment} vencida em ${esc(i.dueDate)} (${i.daysOverdue} dias) — ${money(i.updatedAmount)}`).join('<br>')}</span></div>`).join('')
+    : '<p>Nenhum cliente negativado no momento. 🎉</p>'}`;
+  } catch (e) { body.innerHTML = `<p class="error">Não foi possível carregar: ${esc(e.message)}</p>`; }
+}
 // Selos ao vivo em TODOS os blocos: pedidos pendentes, parcelas vencidas,
 // contratos aguardando assinatura, mensagens/devoluções aguardando e
 // pendências do Asaas. Atualizados a cada ciclo do polling, mesmo com

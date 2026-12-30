@@ -2040,8 +2040,20 @@ async function getClientLimit(cpf) {
 // ('awaiting_acceptance') ou empréstimo ativo ainda não quitado. Libera
 // quando o pedido é recusado pelo administrador, recusado/cancelado pelo
 // cliente (contraproposta recusada) ou o empréstimo é quitado/cancelado.
+async function negativadoForCpf(cpfRaw) {
+  const cpf = digits(cpfRaw);
+  const loans = await db.prepare("SELECT * FROM loans WHERE client_cpf = ? AND status = 'active'").all(cpf);
+  for (const loan of loans) {
+    const inst = await loanInstallments(loan);
+    const bad = inst.find((x) => x.status === 'overdue' && x.remaining > 0.005 && x.daysOverdue > 1);
+    if (bad) return { negativado: true, loanId: loan.id, installment: bad.installment, dueDate: bad.dueDate, daysOverdue: bad.daysOverdue, updatedAmount: bad.updatedAmount };
+  }
+  return { negativado: false };
+}
 async function requestBlockForCpf(cpfRaw) {
   const cpf = digits(cpfRaw);
+  const neg = await negativadoForCpf(cpf);
+  if (neg.negativado) return { blocked: true, type: 'negativado', loanId: neg.loanId, daysOverdue: neg.daysOverdue, reason: 'Seu CPF está negativado no Agora Empréstimos por parcela em atraso há mais de 1 dia. Quite a parcela vencida para voltar a pedir.' };
   const open = await db.prepare(
     "SELECT * FROM loan_applications WHERE cpf = ? AND status IN ('pending', 'awaiting_acceptance') ORDER BY id DESC LIMIT 1"
   ).get(cpf);
@@ -7640,6 +7652,19 @@ async function adminLiveSummary() {
 route('GET', '/api/admin/badges', async (req, res) => {
   const a = await adminFromSession(req, res); if (!a) return;
   sendJSON(res, 200, await adminLiveSummary());
+});
+route('GET', '/api/admin/negativados', async (req, res) => {
+  const a = await adminFromSession(req, res); if (!a) return;
+  const loans = await db.prepare("SELECT * FROM loans WHERE status = 'active' ORDER BY id ASC").all();
+  const out = [];
+  for (const loan of loans) {
+    const inst = await loanInstallments(loan);
+    const bad = inst.filter((x) => x.status === 'overdue' && x.remaining > 0.005 && x.daysOverdue > 1);
+    if (!bad.length) continue;
+    const acc = await db.prepare('SELECT name, email, phone FROM client_accounts WHERE cpf = ?').get(loan.client_cpf);
+    out.push({ cpf: loan.client_cpf, name: (acc && acc.name) || loan.client_name || '', email: (acc && acc.email) || '', phone: (acc && acc.phone) || '', loanId: loan.id, maxDaysOverdue: Math.max(...bad.map((x) => x.daysOverdue)), overdueUpdated: round2(bad.reduce((x, y) => x + y.updatedAmount, 0)), installments: bad.map((x) => ({ installment: x.installment, dueDate: x.dueDate, daysOverdue: x.daysOverdue, updatedAmount: x.updatedAmount })) });
+  }
+  sendJSON(res, 200, { ok: true, negativados: out });
 });
 route('GET', '/api/admin/live-summary', async (req, res) => {
   const a = await adminFromSession(req, res); if (!a) return;

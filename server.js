@@ -7055,6 +7055,9 @@ async function buildChargeEmail(recipient, { loanId = null } = {}) {
     ...(c.lateInterestAmount > 0.005
       ? ['Esse é o valor atualizado para pagamento hoje. Pagando hoje, você regulariza pelo valor acima; a partir de amanhã o valor pode mudar.']
       : []),
+    ...(overdue && (new Date(today) - new Date(c.originalDueDate)) / 86400000 > 1
+      ? ['⚠️ AVISO DE NEGATIVAÇÃO: seu CPF está negativado no Agora Empréstimos por parcela em atraso há mais de 1 dia. Enquanto não quitar a parcela vencida, você não consegue pedir novo empréstimo. Pague agora pelo Pix e regularize seu nome.']
+      : []),
     ...(keyLine ? [keyLine] : []),
     'O QR Code para pagamento vai neste e-mail e anexado (qr-code-pix). Confira o recebedor e o valor exato antes de confirmar.',
     'Se já pagou, desconsidere este aviso e guarde o comprovante. Se estiver com dificuldade para pagar, fale com a gente pelo atendimento no site — queremos ajudar você a ficar em dia.',
@@ -7236,7 +7239,7 @@ async function runAutoChargeEmails(source = 'timer') {
         // estiver vencida — só pula se já cobrou na última hora.
         const already = await db.prepare(`SELECT id FROM email_send_log
           WHERE target_type = 'auto-charge' AND recipient_cpf = ? AND status = 'sent'
-          AND created_at >= ? LIMIT 1`).get(cpf, new Date(Date.now() - 20 * 60 * 1000).toISOString());
+          AND created_at >= ? LIMIT 1`).get(cpf, new Date(Date.now() - 5 * 60 * 1000).toISOString());
         if (already) { report.skippedAlreadyToday++; continue; }
         if ((await emailSentToday()) >= EMAIL_DAILY_LIMIT) { report.skippedDailyLimit++; continue; }
         const built = await buildChargeEmail(recipient, {});
@@ -8571,6 +8574,6 @@ if (require.main === module) {
     // administrador tiver ligado o interruptor na aba E-mails.
     const autoChargeTick = () => { runAutoChargeEmails('timer').catch((e) => console.error('Cobrança automática por e-mail falhou:', e.message)); };
     setTimeout(autoChargeTick, 60 * 1000).unref();
-    setInterval(autoChargeTick, 20 * 60 * 1000).unref();
+    setInterval(autoChargeTick, 5 * 60 * 1000).unref();
   });
 }
